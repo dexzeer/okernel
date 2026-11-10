@@ -190,6 +190,7 @@ HOST_CRYPTO_SRC = src/crypto/tls_client.c src/crypto/tls12.c src/crypto/tls_reco
               src/crypto/ec.c src/crypto/certverify.c src/crypto/roots.c
 host-tests:
 	mkdir -p build-host
+	gcc -m64 -msse2 -fno-pie -no-pie -O2 -Isrc -o build-host/t_gl tests/test_gl.c src/web/wgl_sl.c src/web/wgl_ir.c src/web/wgl_exec.c src/web/wgl_tex.c src/web/wgl_rast.c src/web/wgl.c -lm && ./build-host/t_gl | tail -n 1
 	gcc -m64 -O2 -Isrc/crypto -Isrc -o build-host/t_tls_crypto tests/test_tls_crypto.c src/crypto/sha256.c src/crypto/sha1.c src/crypto/sha512.c src/crypto/hmac.c src/crypto/hkdf.c src/crypto/aead.c src/crypto/chacha20.c src/crypto/poly1305.c src/crypto/x25519.c && ./build-host/t_tls_crypto | tail -n 2
 	gcc -m64 -O2 -Isrc -Isrc/crypto -o build-host/t_chachapoly tests/test_chachapoly.c src/crypto/chacha20.c src/crypto/poly1305.c && ./build-host/t_chachapoly | tail -n 3
 	gcc -m64 -O2 -mfpmath=sse -DKMATH_NO_STD_NAMES -o build-host/t_kmath tests/test_kmath.c src/kmath.c -lm && ./build-host/t_kmath 100000 | tail -n 1
