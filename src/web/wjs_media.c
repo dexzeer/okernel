@@ -359,6 +359,7 @@ int wjs_media_poll(struct wjs* js, struct wjs_rect* out, int max, int* nout) {
     if (!js || js->dead) return 0;
     if (!js->media) {
         relayout = wjs_canvas_poll(js, out, max, &n);
+        if (wjs_gl_poll(js, out + n, max - n, &n)) relayout = 1;
         if (nout) *nout = n;
         return relayout;
     }
@@ -422,6 +423,7 @@ int wjs_media_poll(struct wjs* js, struct wjs_rect* out, int max, int* nout) {
     {
         int cn = 0, t_c = wjs_now();
         if (wjs_canvas_poll(js, out + n, max - n, &cn)) relayout = 1;
+        if (wjs_gl_poll(js, out + n, max - n, &cn)) relayout = 1;
         n += cn;
         if (wjs_now() - t_c >= 20) {
             static int ncs;

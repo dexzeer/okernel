@@ -1462,6 +1462,7 @@ struct wjs* wjs_new(struct wdoc* doc) {
     wjs_dom_install(js, natives);
     wjs_media_install(js, natives);
     wjs_canvas_install(js, natives);
+    wjs_gl_install(js, natives);
     wjs_crypto_install(js, natives);
     wjs_wasm_install(js, natives);
     js->deadline = wjs_now() + SCRIPT_BUDGET_MS;
@@ -1536,6 +1537,7 @@ void wjs_free(struct wjs* js) {
     wjs_wasm_free(js);
     wjs_media_free(js);
     wjs_canvas_free(js);
+    wjs_gl_free(js);
     if (js->J) ojs_free(js->J);
     js->J = 0;
     for (int i = 0; i < js->ndyn; i++) dyn_free(&js->dyn[i]);

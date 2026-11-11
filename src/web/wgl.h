@@ -14,13 +14,37 @@ extern "C" {
 
 #ifdef KERNEL
 double sqrt(double), fabs(double), floor(double), ceil(double), sin(double), cos(double), tan(double);
-double pow(double, double), exp(double), log(double), log2(double), exp2(double), atan2(double, double);
+double pow(double, double), exp(double), log(double), log2(double), atan2(double, double);
 double asin(double), acos(double), atan(double), fmod(double, double), trunc(double), round(double);
 void* memset(void*, int, size_t);
 void* memcpy(void*, const void*, size_t);
 void* memmove(void*, const void*, size_t);
 int memcmp(const void*, const void*, size_t);
 size_t strlen(const char*);
+// the engine writes float math in the C f-suffix names; the kernel libm has the double
+// names only, so map the float names onto them (SSE2 doubles; this engine only ever runs
+// in thread context)
+static inline double exp2(double x) { return pow(2.0, x); }
+static inline float sqrtf(float x) { return (float)sqrt((double)x); }
+static inline float fabsf(float x) { return (float)fabs((double)x); }
+static inline float floorf(float x) { return (float)floor((double)x); }
+static inline float ceilf(float x) { return (float)ceil((double)x); }
+static inline float fminf(float a, float b) { return a < b ? a : b; }
+static inline float fmaxf(float a, float b) { return a > b ? a : b; }
+static inline float truncf(float x) { return (float)trunc((double)x); }
+static inline float powf(float a, float b) { return (float)pow((double)a, (double)b); }
+static inline float expf(float x) { return (float)exp((double)x); }
+static inline float logf(float x) { return (float)log((double)x); }
+static inline float log2f(float x) { return (float)log2((double)x); }
+static inline float exp2f(float x) { return (float)exp2((double)x); }
+static inline float sinf(float x) { return (float)sin((double)x); }
+static inline float cosf(float x) { return (float)cos((double)x); }
+static inline float tanf(float x) { return (float)tan((double)x); }
+static inline float atanf(float x) { return (float)atan((double)x); }
+static inline float atan2f(float a, float b) { return (float)atan2((double)a, (double)b); }
+static inline float asinf(float x) { return (float)asin((double)x); }
+static inline float acosf(float x) { return (float)acos((double)x); }
+static inline float ldexpf(float x, int e) { return (float)((double)x * exp2((double)e)); }
 #else
 #include <math.h>
 #include <string.h>
@@ -412,6 +436,7 @@ void wgl_rast_resolve(struct wgl_ctx* c, struct wgl_fbo* f, struct wgl_att* a, s
 struct wgl_ctx* wgl_new(int w, int h, int alpha, int depth, int stencil, int premul, int preserve);
 void wgl_free(struct wgl_ctx* c);
 struct wgl_shader* wgl_new_shader(struct wgl_ctx* c, int type);
+void wgl_delete_shader(struct wgl_ctx* c, struct wgl_shader* s);
 struct wgl_program* wgl_new_program(struct wgl_ctx* c);
 struct wgl_buf* wgl_new_buf(struct wgl_ctx* c);
 struct wgl_tex* wgl_new_tex(struct wgl_ctx* c);
@@ -544,6 +569,10 @@ void wgl_uniformmatrix3x4fv(struct wgl_ctx* c, int loc, int n, int tr, const flo
 void wgl_uniformmatrix4x3fv(struct wgl_ctx* c, int loc, int n, int tr, const float* v);
 int  wgl_getunifloc(struct wgl_ctx* c, struct gl_prog* p, const char* name);
 int  wgl_getattribloc(struct wgl_ctx* c, struct gl_prog* p, const char* name);
+// bridge-facing forms used by the WebGL bindings (wjs_gl.c)
+void uniform_set_pub(struct wgl_ctx* c, int loc, int comps, int count, int transpose,
+                     const float* v, const int* iv, int isint);
+int  wgl_get_parameter_i(struct wgl_ctx* c, int pname);
 void wgl_begin_query(struct wgl_ctx* c, struct wgl_query* q, int target);
 void wgl_end_query(struct wgl_ctx* c, struct wgl_query* q);
 void wgl_read_pixels(struct wgl_ctx* c, int x, int y, int w, int h, int fmt, int type, uint8_t* out);

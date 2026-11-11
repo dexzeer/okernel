@@ -129,7 +129,19 @@ static void attrib_fetch(struct wgl_vaoatt* at, int index, float* out) {
         out[0] = at->curf[0]; out[1] = at->curf[1]; out[2] = at->curf[2]; out[3] = at->curf[3];
         return;
     }
-    const uint8_t* p = at->ptr ? at->ptr + (size_t)index * at->stride + at->offset : 0;
+    // stride 0 = tightly packed (GL default): elements are size * bytes(type) apart
+    int stride = at->stride;
+    if (stride == 0) {
+        int bs = 1;
+        switch (at->type) {
+        case 0x1406: case 0x1404: case 0x1405: bs = 4; break;   // FLOAT, INT, UINT
+        case 0x140B: bs = 2; break;                             // HALF_FLOAT
+        case 0x1402: case 0x1403: bs = 2; break;                // SHORT, UNSIGNED_SHORT
+        default: bs = 1; break;                                 // BYTE / UNSIGNED_BYTE
+        }
+        stride = at->size * bs;
+    }
+    const uint8_t* p = at->ptr ? at->ptr + (size_t)index * stride + at->offset : 0;
     if (!p) return;
     int n = at->size;
     if (n > 4) n = 4;
@@ -872,14 +884,12 @@ static void emit_tri(struct wgl_ctx* c, struct gl_prog* p, struct wgl_execs* ex,
     if (n < 3) return;
     struct primv pv[8];
     for (int k = 0; k < n && k < 8; k++) project(c, clipped + (size_t)k * stride, &pv[k]);
-    // winding from the first triangle (window coords)
+    // winding from the first triangle (window coords; project() keeps the NDC orientation,
+    // so the sign here matches GL window-space winding: CCW (area > 0) is the default front)
     float area = (pv[1].x - pv[0].x) * (pv[2].y - pv[0].y) - (pv[1].y - pv[0].y) * (pv[2].x - pv[0].x);
     int front = (area > 0) == (c->frontface == 0x0901);
     if (c->cap_cull) {
-        int cullfront = c->cullface == 0x0404 ? 1 : c->cullface == 0x0405 ? 0 : 1;  // FRONT->drop front
-        int isfront = area > 0;
-        if ((c->cullface == 0x0404 && isfront) || (c->cullface == 0x0405 && !isfront)) return;
-        (void)cullfront;
+        if ((c->cullface == 0x0405 && !front) || (c->cullface == 0x0404 && front)) return;
     }
     // build a local vb in the standard layout for the fan triangles over the clipped polygon
     int vs = 6 + vslots * 4;

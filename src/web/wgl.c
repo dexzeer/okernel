@@ -278,11 +278,11 @@ static void uniform_set(struct wgl_ctx* c, int loc, int comps, int count, int tr
     if (!p || !p->linked) return;
     int idx = loc & 0xFFFF;
     int elem = loc >> 16;               // (JS packs elem<<16 when needed; plain loc = idx)
-    (void)elem;
     struct gl_uni* u = uni_at(p, idx);
     if (!u) return;
     if (u->sampler && isint) {
-        if (u->ioff >= 0 && u->ioff < WGL_MAX_UNIFORM) p->idata[u->ioff] = iv[0];
+        if (u->ioff >= 0 && u->ioff + elem * u->stride < WGL_MAX_UNIFORM)
+            p->idata[u->ioff + elem * u->stride] = iv[0];
         return;
     }
     if (u->cols) {
@@ -291,7 +291,7 @@ static void uniform_set(struct wgl_ctx* c, int loc, int comps, int count, int tr
         int nmats = count;
         for (int m = 0; m < nmats; m++) {
             const float* src = v + (size_t)m * cols * rows;
-            int foff = u->foff + m * u->stride;
+            int foff = u->foff + (elem + m) * u->stride;
             if (foff + cols * 4 > WGL_MAX_UNIFORM) return;
             for (int j = 0; j < cols; j++)
                 for (int i = 0; i < rows; i++) {
@@ -301,9 +301,8 @@ static void uniform_set(struct wgl_ctx* c, int loc, int comps, int count, int tr
         }
         return;
     }
-    int base = isint ? u->ioff : u->foff;
-    int fbase = u->foff, ibase = u->ioff;
-    (void)base;
+    int fbase = u->foff + elem * u->stride;
+    int ibase = u->ioff + elem * u->stride;
     for (int e = 0; e < count; e++) {
         for (int k = 0; k < comps; k++) {
             float val = v ? v[(size_t)e * comps + k] : (float)iv[(size_t)e * comps + k];
@@ -766,22 +765,34 @@ static int strncmp_ok(const char* a, const char* b) {
     return *a == *b;
 }
 int wgl_getunifloc(struct wgl_ctx* c, struct gl_prog* p, const char* name) {
-    // handle "arr[2]" and "s.member" forms
-    char base[64];
-    int elem = -1;
-    int bl = 0;
-    for (const char* q = name; *q && bl < 63; q++) {
-        if (*q == '[') {
-            base[bl] = 0;
-            elem = 0;
-            for (q++; *q >= '0' && *q <= '9'; q++) elem = elem * 10 + (*q - '0');
-            break;
+    // queries come in "u", "arr[2]", "s.member", "arr[2].member" forms; the table stores the
+    // canonical GLES names ("arr[0]", "arr[0].member"). Normalize: drop every [i] marker
+    // (the first one selects the element, packed into the high half of the location).
+    char q[64];
+    int ql = 0, elem = -1, seen = 0;
+    for (const char* r = name; *r && ql < 63; r++) {
+        if (*r == '[') {
+            int idx = 0, any = 0;
+            r++;
+            while (*r >= '0' && *r <= '9') { idx = idx * 10 + (*r - '0'); r++; any = 1; }
+            if (*r == ']') r++;
+            if (!seen && any) { elem = idx; seen = 1; }
+            r--;   // the loop's r++ restores position after the dropped marker
+            continue;
         }
-        base[bl++] = *q;
+        q[ql++] = *r;
     }
-    if (!bl) { for (int i = 0; name[i] && i < 63; i++) base[i] = name[i]; base[bl] = 0; } else base[bl] = 0;
+    q[ql] = 0;
     for (int i = 0; i < p->nun; i++) {
-        if (strncmp_ok(p->uni[i].name, base)) {
+        // strip the record's [0] markers and compare
+        char un[64];
+        int ul = 0;
+        for (const char* r = p->uni[i].name; *r && ul < 63; r++) {
+            if (*r == '[') { while (*r && *r != ']') r++; if (!*r) break; continue; }
+            un[ul++] = *r;
+        }
+        un[ul] = 0;
+        if (strncmp_ok(un, q)) {
             if (elem >= 0 && elem >= p->uni[i].size) return -1;
             return elem > 0 ? i + (elem << 16) : i;
         }
@@ -917,6 +928,13 @@ struct wgl_shader* wgl_new_shader(struct wgl_ctx* c, int type) {
     if (s) s->type = type;
     return s;
 }
+void wgl_delete_shader(struct wgl_ctx* c, struct wgl_shader* s) {
+    (void)c;
+    if (!s) return;
+    s->used = 0;
+    if (s->src) { w_free(s->src); s->src = 0; }
+    if (s->ast) { glsl_ast_free((struct gl_ast*)s->ast); s->ast = 0; }
+}
 struct wgl_program* wgl_new_program(struct wgl_ctx* c) { return tab_prog(c); }
 struct wgl_buf* wgl_new_buf(struct wgl_ctx* c) { return tab_buf(c); }
 struct wgl_tex* wgl_new_tex(struct wgl_ctx* c) {
@@ -950,4 +968,28 @@ void wgl_use_program(struct wgl_ctx* c, uint32_t name) {
     struct wgl_program* p = name ? wgl_prog_of(c, name) : 0;
     if (name && !p) return;
     c->prog = p;
+}
+
+// used by the WebGL bindings for the *fv setters
+void uniform_set_pub(struct wgl_ctx* c, int loc, int comps, int count, int transpose,
+                     const float* v, const int* iv, int isint) {
+    uniform_set(c, loc, comps, count, transpose, v, iv, isint);
+}
+
+int wgl_get_parameter_i(struct wgl_ctx* c, int pname) {
+    switch (pname) {
+    case 0x0D33: return 4096;            // MAX_TEXTURE_SIZE
+    case 0x851C: return 4096;            // MAX_CUBE_MAP_TEXTURE_SIZE
+    case 0x8824: return WGL_MAX_ATTS;    // MAX_DRAW_BUFFERS
+    case 0x8869: return WGL_MAX_ATTRIBS; // MAX_VERTEX_ATTRIBS
+    case 0x8872: return 16;              // MAX_TEXTURE_IMAGE_UNITS
+    case 0x8B4C: return 16;              // MAX_VERTEX_TEXTURE_IMAGE_UNITS
+    case 0x8B4D: return 32;              // MAX_COMBINED_TEXTURE_IMAGE_UNITS
+    case 0x8DFB: return 128;             // MAX_VARYING_COMPONENTS
+    case 0x8B49: return 1024;            // MAX_FRAGMENT_UNIFORM_VECTORS
+    case 0x8B4B: return 1024;            // MAX_VERTEX_UNIFORM_VECTORS
+    case 0x84E8: return 4096;            // MAX_RENDERBUFFER_SIZE
+    case 0x0D32: return 4;               // MAX_SAMPLES
+    }
+    return 0;
 }

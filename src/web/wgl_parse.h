@@ -43,7 +43,8 @@ struct gnode {
     uint8_t op;
     int line;
     struct gtype t;
-    struct gnode *c1, *c2, *c3, *c4;   // children; lists use c1 = first, c2 = rest
+    struct gnode *c1, *c2, *c3, *c4;   // semantic children only (BIN rhs, IF then, DECLR init, ...)
+    struct gnode* next;                // list chain: stmts/args/declarators/items/params (never a child slot)
     int ival, loc, bind;               // int const / layout location / binding
     int16_t sid;                       // name intern index / struct id (call ctor: op=1)
     double fval;
@@ -62,13 +63,22 @@ struct gl_cu { char name[64]; struct gtype t; float fv[4]; int iv[4]; };   // co
 struct gl_unidecl { char name[64]; struct gtype t; };
 struct gl_ubodecl { char name[64]; int binding, sid, named; };
 
+// chunked arenas: nodes/structs/fns live in blocks that NEVER move (held gnode* across nested
+// parsing must stay valid — a realloc+memcpy pool corrupted constants under real shaders)
+#define GN_ARENA 512
+struct gnblock { struct gnblock* next; int n; struct gnode nodes[GN_ARENA]; };
+struct gstblock { struct gstblock* next; int n; struct gl_struct structs[16]; };
+struct gfblock { struct gfblock* next; int n; struct gl_fndecl fns[16]; };
+
 struct gl_ast {
     int version;                          // 100 or 300
     char log[512];
     int nerrs;
-    struct gnode* pool; int npool, pool_cap;
-    struct gl_struct* structs; int nstructs, structs_cap;
-    struct gl_fndecl* fns; int nfns, fns_cap;
+    struct gnblock* pool;                 // node arena (blocks, never moved)
+    struct gstblock* sblocks;
+    struct gfblock* fblocks;
+    int npool;                            // total nodes allocated (stats)
+    int nstructs, nfns;                   // totals across the arenas
     struct gnode* unit;
     struct gl_io io[160]; int n_io;
     struct gl_unidecl u[128]; int n_u;
@@ -80,6 +90,9 @@ struct gl_ast {
 
 struct gl_ast* glsl_parse(const char* src, size_t len, char* log, int logn);
 void glsl_ast_free(struct gl_ast* a);
+// indexed access into the chunked arenas (i < a->nstructs / a->nfns)
+struct gl_struct* glsl_struct(struct gl_ast* a, int i);
+struct gl_fndecl* glsl_fn(struct gl_ast* a, int i);
 // const-eval (scalar; vectors fill outv/outi with the first components); 0 on failure
 int glsl_const_eval(struct gl_ast* a, struct gnode* n, float* outv, int* outi, struct gtype* outt);
 

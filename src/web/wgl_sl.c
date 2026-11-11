@@ -119,22 +119,25 @@ static const struct opdef sl_ops[] = {
 static void sl_lex(struct sl* s, const char* src, size_t len) {
     size_t i = 0;
     s->line = 1;
+    int hadws = 0;   // whitespace/comment before the next token ('#define F(x)' vs 'F (x)')
     while (i < len) {
         char c = src[i];
         if (c == '\n') {
             struct tok t; memset(&t, 0, sizeof t);
             t.k = T_NL; t.line = s->line++;
             sl_push(s, t);
+            hadws = 0;
             i++;
             continue;
         }
-        if (c == ' ' || c == '\t' || c == '\r' || c == '\v' || c == '\f') { i++; continue; }
-        if (c == '\\' && i + 1 < len && src[i + 1] == '\n') { i += 2; s->line++; continue; }
-        if (c == '/' && i + 1 < len && src[i + 1] == '/') { while (i < len && src[i] != '\n') i++; continue; }
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\v' || c == '\f') { i++; hadws = 1; continue; }
+        if (c == '\\' && i + 1 < len && src[i + 1] == '\n') { i += 2; s->line++; hadws = 1; continue; }
+        if (c == '/' && i + 1 < len && src[i + 1] == '/') { while (i < len && src[i] != '\n') i++; hadws = 1; continue; }
         if (c == '/' && i + 1 < len && src[i + 1] == '*') {
             i += 2;
             while (i + 1 < len && !(src[i] == '*' && src[i + 1] == '/')) { if (src[i] == '\n') s->line++; i++; }
             i = i + 2 <= len ? i + 2 : len;
+            hadws = 1;
             continue;
         }
         if (sl_isid0(c)) {
@@ -142,7 +145,8 @@ static void sl_lex(struct sl* s, const char* src, size_t len) {
             while (j < len && sl_isid(src[j])) j++;
             struct tok t; memset(&t, 0, sizeof t);
             t.k = T_ID;
-            t.ws = 1;
+            t.ws = hadws;
+            hadws = 0;
             t.si = sl_intern(s, src + i, (int)(j - i));
             t.line = s->line;
             sl_push(s, t);
@@ -167,7 +171,7 @@ static void sl_lex(struct sl* s, const char* src, size_t len) {
             if (j < len && (src[j] == 'f' || src[j] == 'F')) { isf = 1; j++; }
             if (j < len && (src[j] == 'u' || src[j] == 'U')) { isu = 1; j++; }
             struct tok t; memset(&t, 0, sizeof t);
-            t.ws = 1; t.line = s->line;
+            t.ws = hadws; hadws = 0; t.line = s->line;
             if (isu) {
                 t.k = T_NUMU; t.iv = 0;
                 if (ishex) { for (size_t k = i + 2; k < j; k++) { int d = src[k]; int v = d >= '0' && d <= '9' ? d - '0' : (d | 32) - 'a' + 10; t.iv = t.iv * 16 + v; } }
@@ -207,7 +211,7 @@ static void sl_lex(struct sl* s, const char* src, size_t len) {
             }
             if (!oplen) { op = (unsigned char)c; oplen = 1; }
             struct tok t; memset(&t, 0, sizeof t);
-            t.k = T_OP; t.op = op; t.ws = 1; t.line = s->line;
+            t.k = T_OP; t.op = op; t.ws = hadws; hadws = 0; t.line = s->line;
             sl_push(s, t);
             i += (size_t)oplen;
         }
@@ -561,16 +565,17 @@ static int pn_type_spec(struct pars* P, struct gtype* out, int allow_void);
 static int pn_prec(struct pars* P, struct gtype* t);
 
 static struct gnode* node(struct pars* P, int k) {
-    if (P->a->npool >= P->a->pool_cap) {
-        int nc = P->a->pool_cap * 2 + 256;
-        struct gnode* np = (struct gnode*)w_malloc((size_t)nc * sizeof(struct gnode));
-        if (!np) { P->a->nerrs++; return 0; }
-        memcpy(np, P->a->pool, (size_t)P->a->npool * sizeof(struct gnode));
-        w_free(P->a->pool);
-        P->a->pool = np;
-        P->a->pool_cap = nc;
+    // chunked arena: blocks are never moved, so gnode* held across nested parsing stay valid
+    struct gnblock* b = P->a->pool;
+    if (!b || b->n >= GN_ARENA) {
+        b = (struct gnblock*)w_malloc(sizeof(struct gnblock));
+        if (!b) { P->a->nerrs++; return 0; }
+        memset(b, 0, sizeof *b);
+        b->next = P->a->pool;
+        P->a->pool = b;
     }
-    struct gnode* n = &P->a->pool[P->a->npool++];
+    struct gnode* n = &b->nodes[b->n++];
+    P->a->npool++;
     memset(n, 0, sizeof *n);
     n->k = (uint8_t)k;
     n->line = P->t[P->p].line;
@@ -602,6 +607,30 @@ static int pn_isname_at(struct pars* P, int ahead) {
     for (int i = 0; i < KW_NK; i++) if (t->si == P->kwtab[i]) return 0;
     for (int i = 0; i < TY_NTY; i++) if (t->si == P->tytab[i]) return 0;
     return 1;
+}
+
+// the chunk lists are LIFO (new blocks pushed at the head) while indexes fill in
+// allocation order, so the block holding index i is the (nblocks-1-i/16)-th from the head
+static int gl_blocks(void* head, size_t goff) {
+    int n = 0;
+    for (void* b = head; b; b = *(void**)((char*)b + goff)) n++;
+    return n;
+}
+struct gl_struct* glsl_struct(struct gl_ast* a, int i) {
+    if (i < 0 || i >= a->nstructs) return 0;
+    int skip = gl_blocks(a->sblocks, offsetof(struct gstblock, next)) - 1 - i / 16;
+    if (skip < 0) return 0;
+    struct gstblock* b = a->sblocks;
+    while (skip-- > 0) b = b->next;
+    return &b->structs[i % 16];
+}
+struct gl_fndecl* glsl_fn(struct gl_ast* a, int i) {
+    if (i < 0 || i >= a->nfns) return 0;
+    int skip = gl_blocks(a->fblocks, offsetof(struct gfblock, next)) - 1 - i / 16;
+    if (skip < 0) return 0;
+    struct gfblock* b = a->fblocks;
+    while (skip-- > 0) b = b->next;
+    return &b->fns[i % 16];
 }
 
 static struct gnode* pn_newconst(struct pars* P, int k, double f, long long iv) {
@@ -679,7 +708,7 @@ static struct gnode* pn_initlist(struct pars* P) {
         struct gnode* e = pn_assign(P);
         if (!e) return 0;
         *tail = e;
-        tail = &e->c2;
+        tail = &e->next;
         if (pact(P, ',')) { if (pact(P, '}')) break; continue; }
         if (pact(P, '}')) break;
         sl_err(P->a, tk(P)->line, "expected , or }");
@@ -719,10 +748,10 @@ static struct gnode* pn_primary(struct pars* P) {
                     struct gnode* e = pn_assign(P);
                     if (!e) return 0;
                     *tail = e;
-                    tail = &e->c2;
+                    tail = &e->next;
                     if (pact(P, ',')) continue;
                     if (pact(P, ')')) break;
-                    sl_err(P->a, tk(P)->line, "expected , or ) in call");
+                    sl_err(P->a, tk(P)->line, "expected , or ) in TYPE-CTOR-call");
                     return 0;
                 }
             }
@@ -730,7 +759,7 @@ static struct gnode* pn_primary(struct pars* P) {
         }
         // struct-name constructor?
         for (int i = 0; i < P->a->nstructs; i++) {
-            if (P->a->structs[i].name && P->t[P->p].si >= 0 && sl_str_eq(P->a->structs[i].name, STRS(P->s, P->t[P->p].si))) {
+            if (glsl_struct(P->a, i)->name && P->t[P->p].si >= 0 && sl_str_eq(glsl_struct(P->a, i)->name, STRS(P->s, P->t[P->p].si))) {
                 if (peek_op(P, 1) == '(') {
                     struct gnode* call = node(P, GN_CALL);
                     if (!call) return 0;
@@ -746,10 +775,10 @@ static struct gnode* pn_primary(struct pars* P) {
                             struct gnode* e = pn_assign(P);
                             if (!e) return 0;
                             *tail = e;
-                            tail = &e->c2;
+                            tail = &e->next;
                             if (pact(P, ',')) continue;
                             if (pact(P, ')')) break;
-                            sl_err(P->a, tk(P)->line, "expected , or ) in call");
+                            sl_err(P->a, tk(P)->line, "expected , or ) in STRUCT-CTOR-call");
                             return 0;
                         }
                     }
@@ -796,10 +825,10 @@ static struct gnode* pn_postfix(struct pars* P) {
                     struct gnode* a2 = pn_assign(P);
                     if (!a2) return 0;
                     *tail = a2;
-                    tail = &a2->c2;
+                    tail = &a2->next;
                     if (pact(P, ',')) continue;
                     if (pact(P, ')')) break;
-                    sl_err(P->a, tk(P)->line, "expected , or ) in call");
+                    sl_err(P->a, tk(P)->line, "expected , or ) in FN-call");
                     return 0;
                 }
             }
@@ -920,6 +949,7 @@ static struct gnode* pn_expr(struct pars* P) {
 
 static int pn_type_spec(struct pars* P, struct gtype* out, int allow_void) {
     memset(out, 0, sizeof *out);
+    pn_prec(P, out);              // leading precision qualifier: "highp float f(...)"
     int ty = pty(P);
     if (ty >= 0) return pn_base_type(P, ty, out) ? (padv(P), 1) : 0;
     if (pkw(P) == KW_VOID) {
@@ -935,20 +965,17 @@ static int pn_type_spec(struct pars* P, struct gtype* out, int allow_void) {
         int sid = -1;
         if (pn_isname(P)) { name = STRS(P->s, tk(P)->si); padv(P); }
         if (pact(P, '{')) {
-            if (!name && P->a->nstructs > 0 && P->a->structs[P->a->nstructs - 1].name == 0) {
-                // reuse trailing anonymous struct (interface block slot pre-reserved) — rare; just push
-            }
-            if (P->a->nstructs >= P->a->structs_cap) {
-                int nc = P->a->structs_cap * 2 + 16;
-                struct gl_struct* np2 = (struct gl_struct*)w_malloc((size_t)nc * sizeof(struct gl_struct));
-                if (!np2) { P->a->nerrs++; return 0; }
-                if (P->a->structs) { memcpy(np2, P->a->structs, (size_t)P->a->nstructs * sizeof(struct gl_struct)); w_free(P->a->structs); }
-                P->a->structs = np2;
-                P->a->structs_cap = nc;
+            struct gstblock* sb = P->a->sblocks;
+            if (!sb || sb->n >= 16) {
+                sb = (struct gstblock*)w_malloc(sizeof(struct gstblock));
+                if (!sb) { P->a->nerrs++; return 0; }
+                memset(sb, 0, sizeof *sb);
+                sb->next = P->a->sblocks;
+                P->a->sblocks = sb;
             }
             if (P->a->nstructs >= 256) { sl_err(P->a, tk(P)->line, "too many structs"); return 0; }
             sid = P->a->nstructs++;
-            struct gl_struct* st = &P->a->structs[sid];
+            struct gl_struct* st = &sb->structs[sb->n++];
             memset(st, 0, sizeof *st);
             st->name = name;
             struct gl_structf* flds = 0;
@@ -987,7 +1014,7 @@ static int pn_type_spec(struct pars* P, struct gtype* out, int allow_void) {
         }
         if (name) {
             for (int i = 0; i < P->a->nstructs; i++)
-                if (P->a->structs[i].name && sl_str_eq(P->a->structs[i].name, name)) {
+                if (glsl_struct(P->a, i)->name && sl_str_eq(glsl_struct(P->a, i)->name, name)) {
                     out->base = TB_STRUCT; out->dim = 1; out->struct_id = (int16_t)i;
                     return 1;
                 }
@@ -998,7 +1025,7 @@ static int pn_type_spec(struct pars* P, struct gtype* out, int allow_void) {
     // named struct type
     if (pn_isname(P)) {
         for (int i = 0; i < P->a->nstructs; i++)
-            if (P->a->structs[i].name && sl_str_eq(P->a->structs[i].name, STRS(P->s, tk(P)->si))) {
+            if (glsl_struct(P->a, i)->name && sl_str_eq(glsl_struct(P->a, i)->name, STRS(P->s, tk(P)->si))) {
                 out->base = TB_STRUCT; out->dim = 1; out->struct_id = (int16_t)i;
                 padv(P);
                 return 1;
@@ -1068,7 +1095,7 @@ static struct gnode* pn_declaration(struct pars* P, int semicolon_required) {
         padv(P);
         if (P->a->nstructs >= 256) { sl_err(P->a, tk(P)->line, "too many structs"); return 0; }
         int sid = P->a->nstructs++;
-        struct gl_struct* st = &P->a->structs[sid];
+        struct gl_struct* st = glsl_struct(P->a, sid);
         memset(st, 0, sizeof *st);
         const char* bname = 0;
         if (pn_isname(P)) { bname = STRS(P->s, tk(P)->si); padv(P); }
@@ -1181,7 +1208,7 @@ static struct gnode* pn_declaration(struct pars* P, int semicolon_required) {
             d->c2 = in;
         }
         *tail = d;
-        tail = &d->c2;
+        tail = &d->next;
         if (stor == 1) uni_add(P, d->name, d->t);
         else if (iokind >= 0) io_add(P, d->name, d->t, d->loc, iokind);
         else if (stor == 0 && d->c2) {
@@ -1212,11 +1239,14 @@ static struct gnode* pn_function(struct pars* P) {
     if (pkw(P) == KW_VOID && peek_op(P, 1) == ')') padv(P);
     if (pop(P) != ')') {
         for (;;) {
+            // qualifiers in either order: [const] [in|out|inout] type [const] is not legal but
+            // three.js emits "const in float x", so both slots accept const here
+            if (pkw(P) == KW_CONST) padv(P);
             int q = pkw(P), pq = 0;
             if (q == KW_IN) { padv(P); q = pkw(P); }
             else if (q == KW_OUT) { pq = 1; padv(P); q = pkw(P); }
             else if (q == KW_INOUT) { pq = 2; padv(P); q = pkw(P); }
-            if (q == KW_CONST) padv(P);
+            if (pkw(P) == KW_CONST) padv(P);
             struct gtype pt;
             if (!pn_type_spec(P, &pt, 0)) return 0;
             pn_prec(P, &pt);
@@ -1233,7 +1263,7 @@ static struct gnode* pn_function(struct pars* P) {
             prm->op = (uint8_t)pq;
             prm->name = pname;
             *tail = prm;
-            tail = &prm->c2;
+            tail = &prm->next;
             if (pact(P, ',')) continue;
             break;
         }
@@ -1242,32 +1272,32 @@ static struct gnode* pn_function(struct pars* P) {
     // record/merge prototype
     int fi = -1;
     for (int i = 0; i < P->a->nfns; i++) {
-        if (sl_str_eq(P->a->fns[i].name, n->name) && P->a->fns[i].np == -1) fi = i;
+        if (sl_str_eq(glsl_fn(P->a, i)->name, n->name) && glsl_fn(P->a, i)->np == -1) fi = i;
     }
     // count params
     int np = 0;
-    for (struct gnode* q2 = n->c1; q2; q2 = q2->c2) np++;
+    for (struct gnode* q2 = n->c1; q2; q2 = q2->next) np++;
     for (int i = 0; i < P->a->nfns && fi < 0; i++) {
-        struct gl_fndecl* fd = &P->a->fns[i];
+        struct gl_fndecl* fd = glsl_fn(P->a, i);
         if (!sl_str_eq(fd->name, n->name)) continue;
         if (fd->np != np) continue;
         int same = 1;
         struct gnode* q2 = n->c1;
-        for (int p2 = 0; p2 < np && same; p2++, q2 = q2->c2) if (!gt_same(&fd->ps[p2].t, &q2->t)) same = 0;
+        for (int p2 = 0; p2 < np && same; p2++, q2 = q2->next) if (!gt_same(&fd->ps[p2].t, &q2->t)) same = 0;
         if (same) fi = i;
     }
     if (fi < 0) {
-        if (P->a->nfns >= P->a->fns_cap) {
-            int nc = P->a->fns_cap * 2 + 16;
-            struct gl_fndecl* np2 = (struct gl_fndecl*)w_malloc((size_t)nc * sizeof(struct gl_fndecl));
-            if (!np2) { P->a->nerrs++; return 0; }
-            if (P->a->fns) { memcpy(np2, P->a->fns, (size_t)P->a->nfns * sizeof(struct gl_fndecl)); w_free(P->a->fns); }
-            P->a->fns = np2;
-            P->a->fns_cap = nc;
+        struct gfblock* fb = P->a->fblocks;
+        if (!fb || fb->n >= 16) {
+            fb = (struct gfblock*)w_malloc(sizeof(struct gfblock));
+            if (!fb) { P->a->nerrs++; return 0; }
+            memset(fb, 0, sizeof *fb);
+            fb->next = P->a->fblocks;
+            P->a->fblocks = fb;
         }
         if (P->a->nfns >= 256) { sl_err(P->a, n->line, "too many functions"); return 0; }
         fi = P->a->nfns++;
-        struct gl_fndecl* fd = &P->a->fns[fi];
+        struct gl_fndecl* fd = &fb->fns[fb->n++];
         memset(fd, 0, sizeof *fd);
         fd->name = n->name;
         fd->ret = ret;
@@ -1276,14 +1306,14 @@ static struct gnode* pn_function(struct pars* P) {
         fd->ps = (struct gl_fnparam*)w_malloc((size_t)(np ? np : 1) * sizeof(struct gl_fnparam));
         if (!fd->ps) { P->a->nerrs++; return 0; }
         int i2 = 0;
-        for (struct gnode* q2 = n->c1; q2; q2 = q2->c2, i2++) { fd->ps[i2].name = q2->name; fd->ps[i2].t = q2->t; fd->ps[i2].qual = q2->op; }
+        for (struct gnode* q2 = n->c1; q2; q2 = q2->next, i2++) { fd->ps[i2].name = q2->name; fd->ps[i2].t = q2->t; fd->ps[i2].qual = q2->op; }
     } else {
-        struct gl_fndecl* fd = &P->a->fns[fi];
+        struct gl_fndecl* fd = glsl_fn(P->a, fi);
         if (!fd->body) { fd->ret = ret; fd->np = np; }
     }
     if (pop(P) == '{') {
-        P->a->fns[fi].body = pn_stmt(P);
-        if (!P->a->fns[fi].body) return 0;
+        glsl_fn(P->a, fi)->body = pn_stmt(P);
+        if (!glsl_fn(P->a, fi)->body) return 0;
     } else if (!pact(P, ';')) { sl_err(P->a, tk(P)->line, "expected ; or { after prototype"); return 0; }
     return n;
 }
@@ -1299,7 +1329,7 @@ static struct gnode* pn_stmt(struct pars* P) {
             struct gnode* st = pn_stmt(P);
             if (!st) return 0;
             *tail = st;
-            tail = &st->c2;
+            tail = &st->next;
         }
         if (!pact(P, '}')) { sl_err(P->a, tk(P)->line, "expected }"); return 0; }
         return n;
@@ -1416,7 +1446,7 @@ static struct gnode* pn_stmt(struct pars* P) {
                 if (!item) return 0;
             }
             *tail = item;
-            tail = &item->c2;
+            tail = &item->next;
         }
         padv(P);
         return n;
@@ -1425,6 +1455,14 @@ static struct gnode* pn_stmt(struct pars* P) {
     int ty = pty(P), kw = pkw(P);
     if (ty >= 0 || kw == KW_CONST || kw == KW_STRUCT || kw == KW_HIGH || kw == KW_MED || kw == KW_LOW) {
         return pn_declaration(P, 1);
+    }
+    // a user struct's name leading "Name ident" is a declaration (local "ReflectedLight rl;")
+    if (pk(P) == T_ID && pn_isname(P) && pn_isname_at(P, 1)) {
+        for (int i = 0; i < P->a->nstructs; i++) {
+            struct gl_struct* st = glsl_struct(P->a, i);
+            if (st->name && P->t[P->p].si >= 0 && sl_str_eq(st->name, STRS(P->s, P->t[P->p].si)))
+                return pn_declaration(P, 1);
+        }
     }
     struct gnode* e = pn_expr(P);
     if (!e) return 0;
@@ -1464,7 +1502,7 @@ static void pn_toplevel(struct pars* P) {
         struct gnode* d = pn_decl(P, 1);
         if (!d) { sl_err(P->a, P->t[P->p].line, "parse error at top level"); return; }
         *tail = d;
-        tail = &d->c2;
+        tail = &d->next;
     }
 }
 
@@ -1579,7 +1617,7 @@ int glsl_const_eval(struct gl_ast* a, struct gnode* n, float* outv, int* outi, s
     case GN_CALL: {
         struct gtype t = n->t;
         float vals[16]; int ivals[16]; int nvals = 0;
-        for (struct gnode* q = n->c1; q; q = q->c2) {
+        for (struct gnode* q = n->c1; q; q = q->next) {
             float v[4] = { 0, 0, 0, 0 };
             int iv[4] = { 0, 0, 0, 0 };
             struct gtype vt;
@@ -1633,6 +1671,16 @@ struct gl_ast* glsl_parse(const char* src, size_t len, char* log, int logn) {
         for (int r2 = 0; r2 < s->ntok; r2++)
             if (s->toks[r2].k != T_NL) s->toks[w2++] = s->toks[r2];
         s->ntok = w2;
+        // pad with T_EOF so the parser's short look-aheads (peek_op / pn_isname_at) never
+        // read past the array on nearly-consumed streams
+        if (s->ntok + 8 > s->toks_cap) {
+            int nc = s->ntok + 8;
+            struct tok* nt = (struct tok*)w_malloc((size_t)nc * sizeof(struct tok));
+            if (!nt) a->nerrs++;
+            else { memcpy(nt, s->toks, (size_t)s->ntok * sizeof(struct tok)); w_free(s->toks); s->toks = nt; s->toks_cap = nc; }
+        }
+        if (!a->nerrs)
+            for (int z = 0; z < 8; z++) { memset(&s->toks[s->ntok + z], 0, sizeof(struct tok)); s->toks[s->ntok + z].k = T_EOF; }
     }
     if (!a->nerrs) {
         struct pars P;
@@ -1668,14 +1716,26 @@ struct gl_ast* glsl_parse(const char* src, size_t len, char* log, int logn) {
 
 void glsl_ast_free(struct gl_ast* a) {
     if (!a) return;
-    if (a->pool) w_free(a->pool);
-    if (a->structs) {
-        for (int i = 0; i < a->nstructs; i++) if (a->structs[i].f) w_free(a->structs[i].f);
-        w_free(a->structs);
+    {
+        struct gnblock* b = a->pool;
+        while (b) { struct gnblock* nx = b->next; w_free(b); b = nx; }
+        a->pool = 0;
     }
-    if (a->fns) {
-        for (int i = 0; i < a->nfns; i++) if (a->fns[i].ps) w_free(a->fns[i].ps);
-        w_free(a->fns);
+    {
+        struct gstblock* b = a->sblocks;
+        while (b) {
+            for (int i = 0; i < b->n; i++) if (b->structs[i].f) w_free(b->structs[i].f);
+            b = b->next;
+        }
+    }
+    {
+        struct gfblock* b = a->fblocks;
+        while (b) {
+            for (int i = 0; i < b->n; i++) if (b->fns[i].ps) w_free(b->fns[i].ps);
+            struct gfblock* nx = b->next;
+            w_free(b);
+            b = nx;
+        }
     }
     if (a->strp) w_free(a->strp);
     w_free(a);

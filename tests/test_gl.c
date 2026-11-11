@@ -107,8 +107,11 @@ int main(void) {
     uint32_t center = px_at(fb, 64, 32, 20);
     uint32_t corner = px_at(fb, 64, 1, 1);
     printf("  debug: center=%08x corner=%08x\n", center, corner);
-    // center of the triangle at y=20: the v_color at (32,20) — expect green-ish (g > r, g > b)
-    CHECK((center >> 8 & 255) > 100, "triangle center has green (v_color interp)");
+    // v_color = vec4(a_pos * 0.5 + 0.5, 1.0); at (32,20) a_pos = (0, -0.359) so the
+    // perspective-correct interpolation must give r = 0.5, g = 0.32, b = 0.5 (x255)
+    CHECK((center & 255) >= 120 && (center & 255) <= 140 && (center >> 8 & 255) >= 72 &&
+              (center >> 8 & 255) <= 92 && (center >> 16 & 255) >= 120 && (center >> 16 & 255) <= 140,
+          "triangle center interpolates v_color (r,g,b)");
     CHECK(corner == 0xFF000000u, "corner is the clear color");
 
     // ---- depth test: draw a far triangle first, then a near one over it

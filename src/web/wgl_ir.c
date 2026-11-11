@@ -120,6 +120,7 @@ struct lctx {
     // inlined-call / control-flow bookkeeping
     int retlab[24], retn;
     struct gstor retdst[24];
+    int retjmps[24][64], nretjmps[24];   // return-jumps of the inlined fn at this level, patched at inline end
     int brk[24], cont[24], brkn;
     int ninline;
     // fs outputs
@@ -307,11 +308,17 @@ static int uni_record(struct lctx* c, const char* name, struct gtype* t, int fof
 // elements at stride), int storage in 4-int groups the same way.
 static int uni_declare(struct lctx* c, const char* name, struct gtype* t, struct gstor* out) {
     struct gl_prog* p = c->prog;
-    (void)p;
     if (t_isamp(t)) {
         int off = (*c->pui)++;
         out->t = *t; out->space = WGS_UNII; out->reg = off; out->idxreg = -1; out->iscale = 1;
-        uni_record(c, name, t, -1, off, 1, 1);
+        if (t->is_array) {
+            char nm[64]; int l = 0;
+            const char* q = name;
+            while (*q && l < 60) nm[l++] = *q++;
+            while (l < 63) nm[l++] = 0;
+            { const char* q2 = name; int l2 = 0; while (*q2 && l2 < 60) nm[l2++] = *q2++; nm[l2++] = '['; nm[l2++] = '0'; nm[l2++] = ']'; nm[l2] = 0; }
+            uni_record(c, nm, t, -1, off, 1, 1);
+        } else uni_record(c, name, t, -1, off, 1, 1);
         return 1;
     }
     if (t->base == TB_INT || t->base == TB_UINT || t->base == TB_BOOL) {
@@ -319,14 +326,23 @@ static int uni_declare(struct lctx* c, const char* name, struct gtype* t, struct
         int n = t->is_array ? t->arrn : 1;
         *c->pui += n * 4;
         out->t = *t; out->space = WGS_UNII; out->reg = base; out->idxreg = -1; out->iscale = 4;
-        uni_record(c, name, t, -1, base, n, 4);
+        if (t->is_array) {
+            char nm[64];
+            { const char* q2 = name; int l2 = 0; while (*q2 && l2 < 60) nm[l2++] = *q2++; nm[l2++] = '['; nm[l2++] = '0'; nm[l2++] = ']'; nm[l2] = 0; }
+            uni_record(c, nm, t, -1, base, n, 4);
+        } else uni_record(c, name, t, -1, base, n, 4);
         return 1;
     }
     if (t->base == TB_STRUCT) {
-        // flatten members: dotted names, each leaf its own groups
-        struct gl_struct* s = &c->a->structs[t->struct_id];
+        // flatten members: dotted names, each leaf its own groups; arrays record the
+        // canonical GLES name "name[0].member" with the element stride so per-element
+        // uniform uploads (StructuredUniform) land on the right slot
+        struct gl_struct* s = glsl_struct(c->a, t->struct_id);
         int base = *c->puf;
         int cur = base;
+        int mark = p->nun;
+        int fl0 = 0;
+        while (name[fl0] && fl0 < 60) fl0++;
         for (int m = 0; m < s->n; m++) {
             char full[64];
             int fl = 0;
@@ -345,7 +361,24 @@ static int uni_declare(struct lctx* c, const char* name, struct gtype* t, struct
         }
         out->t = *t; out->space = WGS_UNI; out->reg = base; out->idxreg = -1;
         out->iscale = (uint8_t)(t->is_array ? (cur - base + t->arrn - 1) / t->arrn : 0);
-        if (t->is_array) *c->puf = base + t->arrn * out->iscale;
+        if (t->is_array) {
+            *c->puf = base + t->arrn * out->iscale;
+            // rewrite the just-recorded leaves into canonical "name[0].member" form
+            int estride = (int)out->iscale * 4;
+            for (int u = mark; u < p->nun; u++) {
+                char nm[64];
+                const char* src = p->uni[u].name;
+                int dl = 0;
+                for (int k = 0; k < fl0 && src[k]; k++) nm[dl++] = src[k];
+                { const char* q2 = src + fl0; nm[dl++] = '['; nm[dl++] = '0'; nm[dl++] = ']'; while (*q2 && dl < 63) nm[dl++] = *q2++; }
+                nm[dl] = 0;
+                int l2 = 0;
+                while (nm[l2] && l2 < 63) { p->uni[u].name[l2] = nm[l2]; l2++; }
+                p->uni[u].name[l2] = 0;
+                p->uni[u].size = t->arrn;
+                p->uni[u].stride = estride;
+            }
+        }
         return 1;
     }
     // float scalar/vec/mat (+ arrays): 4-float groups
@@ -355,7 +388,14 @@ static int uni_declare(struct lctx* c, const char* name, struct gtype* t, struct
     *c->puf += n * stride;
     out->t = *t; out->space = WGS_UNI; out->reg = base; out->idxreg = -1;
     out->iscale = (uint8_t)(stride > 255 ? 255 : stride);
-    uni_record(c, name, t, base, -1, n, stride);
+    if (t->is_array) {
+        char nm[64];
+        const char* q2 = name;
+        int l2 = 0;
+        while (*q2 && l2 < 60) nm[l2++] = *q2++;
+        nm[l2++] = '['; nm[l2++] = '0'; nm[l2++] = ']'; nm[l2] = 0;
+        uni_record(c, nm, t, base, -1, n, stride);
+    } else uni_record(c, name, t, base, -1, n, stride);
     return 1;
 }
 
@@ -373,7 +413,7 @@ static void std140(struct lctx* c, struct gtype* t, int* size, int* align) {
         return;
     }
     if (t->base == TB_STRUCT) {
-        struct gl_struct* s = &c->a->structs[t->struct_id];
+        struct gl_struct* s = glsl_struct(c->a, t->struct_id);
         int off = 0, maxa = 16;
         for (int m = 0; m < s->n; m++) {
             int ms, ma;
@@ -405,7 +445,7 @@ static void std140(struct lctx* c, struct gtype* t, int* size, int* align) {
 // draw time). p->ubo_base[bi] is the staging float/int index of block bi's start.
 static int ubo_declare(struct lctx* c, struct gl_ast* a, struct gl_ubodecl* ub, const char* iname) {
     struct gl_prog* p = c->prog;
-    struct gl_struct* s = &a->structs[ub->sid];
+    struct gl_struct* s = glsl_struct(a, ub->sid);
     int bi = -1;
     for (int i = 0; i < p->nubo; i++)
         if (ir_streq(p->ubo[i].name, ub->name)) { bi = i; break; }
@@ -505,7 +545,7 @@ static int vary_slot(struct lctx* c, const char* name, struct gtype* t, int* nsl
     if (t->is_array) ns = t->arrn;
     else if (t->base == TB_STRUCT) {
         // flatten struct members (each leaf 1 slot); total = scalar component count rounded up
-        struct gl_struct* s = &c->a->structs[t->struct_id];
+        struct gl_struct* s = glsl_struct(c->a, t->struct_id);
         int comp = 0;
         for (int m = 0; m < s->n; m++) comp += gt_ncomp(&s->f[m].t) * (s->f[m].t.is_array ? s->f[m].t.arrn : 1);
         ns = comp;
@@ -1066,7 +1106,7 @@ static int lower_builtin(struct lctx* c, int id, struct gnode* call, struct vref
             float fv[4]; int iv[4]; struct gtype t2;
             struct gnode* offn = 0;
             int argi = 0;
-            for (struct gnode* q = call->c1; q; q = q->c2, argi++)
+            for (struct gnode* q = call->c1; q; q = q->next, argi++)
                 if (argi == 3) { offn = q; break; }
             if (offn && glsl_const_eval(c->a, offn, fv, iv, &t2)) { ox = iv[0]; oy = iv[1]; oz = iv[2]; }
         }
@@ -1113,12 +1153,12 @@ static struct vref lower_ctor(struct lctx* c, struct gnode* n) {
     memset(&out, 0, sizeof out);
     if (n->op == 2) {
         // struct ctor
-        struct gl_struct* s = &c->a->structs[n->sid];
+        struct gl_struct* s = glsl_struct(c->a, n->sid);
         int base = tnew(c);
         // flatten: members in order; each member's comps
         int reg = base;
         struct gnode* arg = n->c1;
-        for (int m = 0; m < s->n && arg; m++, arg = arg->c2) {
+        for (int m = 0; m < s->n && arg; m++, arg = arg->next) {
             struct vref v = lower_expr(c, arg);
             int comps = gt_ncomp(&s->f[m].t);
             if (s->f[m].t.cols || s->f[m].t.base == TB_STRUCT || s->f[m].t.is_array) {
@@ -1147,7 +1187,7 @@ static struct vref lower_ctor(struct lctx* c, struct gnode* n) {
         // matrix constructor
         int base = tnew(c);
         // scalar diag?
-        if (n->c1 && !n->c1->c2) {
+        if (n->c1 && !n->c1->next) {
             struct vref v = lower_expr(c, n->c1);
             if (!v.t.cols && v.t.dim == 1) {
                 for (int j = 0; j < t.cols; j++) {
@@ -1191,25 +1231,25 @@ static struct vref lower_ctor(struct lctx* c, struct gnode* n) {
         struct gnode* arg = n->c1;
         int argi = 0;
         int ncols_args = 0;
-        for (struct gnode* q = n->c1; q; q = q->c2) ncols_args++;
+        for (struct gnode* q = n->c1; q; q = q->next) ncols_args++;
         // count: if every arg is a vec of dim == t.dim and count == t.cols → column args
         int allcols = ncols_args == t.cols;
         if (allcols) {
-            for (arg = n->c1; arg && allcols; arg = arg->c2, argi++) {
+            for (arg = n->c1; arg && allcols; arg = arg->next, argi++) {
                 struct vref v = lower_expr(c, arg);
                 if (v.t.cols || v.t.dim != t.dim) allcols = 0;
             }
         }
         if (allcols) {
             argi = 0;
-            for (arg = n->c1; arg; arg = arg->c2, argi++) {
+            for (arg = n->c1; arg; arg = arg->next, argi++) {
                 struct vref v = lower_expr(c, arg);
                 int wm = 0;
                 for (int i = 0; i < t.dim; i++) wm |= 1 << i;
                 em(c, OP_MOV, wm, OT(base + argi), v.o, O(0, 0, 0), O(0, 0, 0), 0);
             }
         } else {
-            for (arg = n->c1; arg && filled < total; arg = arg->c2) {
+            for (arg = n->c1; arg && filled < total; arg = arg->next) {
                 struct vref v = lower_expr(c, arg);
                 int comps = gt_ncomp(&v.t);
                 for (int q = 0; q < comps && filled < total; q++, filled++) {
@@ -1230,7 +1270,7 @@ static struct vref lower_ctor(struct lctx* c, struct gnode* n) {
     int base = tnew(c);
     if (!n->c1) { out.o = OT(base); out.t = t; return out; }
     // single scalar arg splats (args are lowered exactly once, in the gather below)
-    if (!n->c1->c2 && n->c1->k != GN_INITLIST) {
+    if (!n->c1->next && n->c1->k != GN_INITLIST) {
         // peek cheaply: a scalar arg is an iconst/fconst/bconst/ucnst or an ident/expr of dim 1;
         // we must know before committing to the gather, so lower once and reuse
         struct vref first = lower_expr(c, n->c1);
@@ -1272,7 +1312,7 @@ static struct vref lower_ctor(struct lctx* c, struct gnode* n) {
             if (v.t.base != t.base) conv_base(c, &v, t.base);
             em(c, OP_MOV, 1 << filled, OT(base), sv, O(0, 0, 0), O(0, 0, 0), 0);
         }
-        arg = arg->c2;
+        arg = arg->next;
     }
     out.o = OT(base);
     out.t = t;
@@ -1287,7 +1327,7 @@ static int lower_call_user(struct lctx* c, struct gl_fndecl* fd, struct gnode* c
     // evaluate args
     struct vref argv[16];
     int na = 0;
-    for (struct gnode* q = call->c1; q && na < 16; q = q->c2, na++) argv[na] = lower_expr(c, q);
+    for (struct gnode* q = call->c1; q && na < 16; q = q->next, na++) argv[na] = lower_expr(c, q);
     if (na != fd->np) return 0;
     int fr = c->nfr;
     int save_retn = c->retn;
@@ -1301,14 +1341,17 @@ static int lower_call_user(struct lctx* c, struct gl_fndecl* fd, struct gnode* c
         rdst.idxreg = -1;
         rdst.iscale = 1;
     }
-    int retlab = em(c, OP_JMP, 0, O(0, 0, 0), O(0, 0, 0), O(0, 0, 0), O(0, 0, 0), 0);   // jump over body (patched at end)
+    // the body is inlined on fall-through; each return stores and jumps to the continuation
+    // (return-jumps are recorded and patched below). retlab only marks "a return context is
+    // active" for GN_RET — no op is emitted here.
+    int retlab = c->ir->nops;
     c->retlab[c->retn] = retlab;
     c->retdst[c->retn] = rdst;
     c->retn++;
     c->ninline++;
     // bind params
     int i = 0;
-    for (struct gnode* q = call->c1; q; q = q->c2, i++) {
+    for (struct gnode* q = call->c1; q; q = q->next, i++) {
         struct gl_fnparam* pm = &fd->ps[i];
         struct gstor st;
         memset(&st, 0, sizeof st);
@@ -1349,8 +1392,10 @@ static int lower_call_user(struct lctx* c, struct gl_fndecl* fd, struct gnode* c
     }
     // lower body
     lower_stmt(c, fd->body);
-    // patch the jump over the body: retlab is a JMP whose target is the op AFTER the body
-    c->ir->ops[retlab].imm = c->ir->nops;
+    // patch every return-jump of this inline level to the continuation (the op AFTER the body)
+    for (int k = 0; k < c->nretjmps[save_retn] && k < 64; k++)
+        c->ir->ops[c->retjmps[save_retn][k]].imm = c->ir->nops;
+    c->nretjmps[save_retn] = 0;
     c->retn = save_retn;
     c->nfr = fr;
     c->ninline--;
@@ -1382,7 +1427,7 @@ static int lower_lval(struct lctx* c, struct gnode* n, struct gstor* out) {
         if (!lower_lval(c, n->c1, &base)) return 0;
         if (base.t.cols) return 0;                       // matrix component write unsupported as lvalue
         if (base.t.base == TB_STRUCT) {
-            struct gl_struct* s = &c->a->structs[base.t.struct_id];
+            struct gl_struct* s = glsl_struct(c->a, base.t.struct_id);
             int grp = base.space == WGS_TEMP ? 1 : 4;
             int off = 0;
             for (int m = 0; m < s->n; m++) {
@@ -1438,7 +1483,7 @@ static int lower_lval(struct lctx* c, struct gnode* n, struct gstor* out) {
             int stride = base.t.cols ? base.t.cols * grp : grp;
             if (base.t.base == TB_STRUCT) {
                 // struct element size in regs
-                struct gl_struct* s = &c->a->structs[base.t.struct_id];
+                struct gl_struct* s = glsl_struct(c->a, base.t.struct_id);
                 stride = 0;
                 for (int m = 0; m < s->n; m++) stride += (s->f[m].t.cols ? s->f[m].t.cols : 1) * grp;
             }
@@ -1725,18 +1770,34 @@ static struct vref lower_expr(struct lctx* c, struct gnode* n) {
         if (bid >= 0) {
             struct vref args[8];
             int na = 0;
-            for (struct gnode* q = n->c1; q && na < 8; q = q->c2, na++) args[na] = lower_expr(c, q);
+            for (struct gnode* q = n->c1; q && na < 8; q = q->next, na++) args[na] = lower_expr(c, q);
             struct vref r2;
             if (lower_builtin(c, bid, n, args, na, &r2)) return r2;
         }
+        int ncand = 0;
         for (int i = 0; i < c->a->nfns; i++) {
-            struct gl_fndecl* fd = &c->a->fns[i];
+            struct gl_fndecl* fd = glsl_fn(c->a, i);
+            if (!ir_streq(fd->name, n->name)) continue;
+            int na2 = 0;
+            for (struct gnode* q = n->c1; q; q = q->next) na2++;
+            if (na2 == fd->np) ncand++;
+        }
+        for (int i = 0; i < c->a->nfns; i++) {
+            struct gl_fndecl* fd = glsl_fn(c->a, i);
             if (!ir_streq(fd->name, n->name)) continue;
             int na = 0;
-            for (struct gnode* q = n->c1; q; q = q->c2) na++;
+            for (struct gnode* q = n->c1; q; q = q->next) na++;
             if (na != fd->np) continue;
+            // one candidate: no overload filter (the filter lowers the arguments to IR just
+            // to compare types, and the inliner lowers them again — a double evaluation that
+            // breaks reads of the fragment out-variable)
+            if (ncand == 1) {
+                struct vref r3;
+                if (lower_call_user(c, fd, n, &r3)) return r3;
+                continue;
+            }
             int ok = 1, ai = 0;
-            for (struct gnode* q = n->c1; q && ok; q = q->c2, ai++) {
+            for (struct gnode* q = n->c1; q && ok; q = q->next, ai++) {
                 struct gtype at = lower_expr(c, q).t;
                 struct gtype* pt = &fd->ps[ai].t;
                 if (!gt_same(&at, pt)) {
@@ -1795,22 +1856,41 @@ static struct vref lower_expr(struct lctx* c, struct gnode* n) {
             return out;
         }
         struct gstor base;
-        if (!lower_lval(c, n, &base)) { c->a->nerrs++; return out; }
-        out.o = gopnd(&base, 0, base.idxreg);
-        out.t = base.t;
-        out.lval = 1;
-        out.st = base;
-        if ((base.t.prec & 0x80) && !base.t.cols) {
-            int sw = base.t.prec & 0x7F;
-            gl_opnd o = out.o;
-            o.swiz = (uint8_t)sw;
-            out.o = o;
-            int ps = parse_swz(n->name, 4);
-            out.t.dim = (uint8_t)(ps >> 8);
-            out.t.base = base.t.base;
+        if (lower_lval(c, n, &base)) {
+            out.o = gopnd(&base, 0, base.idxreg);
+            out.t = base.t;
             out.lval = 1;
+            out.st = base;
+            if ((base.t.prec & 0x80) && !base.t.cols) {
+                int sw = base.t.prec & 0x7F;
+                gl_opnd o = out.o;
+                o.swiz = (uint8_t)sw;
+                out.o = o;
+                int ps = parse_swz(n->name, 4);
+                out.t.dim = (uint8_t)(ps >> 8);
+                out.t.base = base.t.base;
+                out.lval = 1;
+            }
+            return out;
         }
-        return out;
+        // field/swizzle read on an rvalue base: "( m * v ).xyz" — lower the base as an
+        // expression and swizzle the value through a temp
+        {
+            struct vref b = lower_expr(c, n->c1);
+            if (b.t.cols || b.t.is_array) { c->a->nerrs++; return out; }
+            int sw = parse_swz(n->name, b.t.dim);
+            if (sw < 0) { c->a->nerrs++; return out; }
+            int cnt = sw >> 8;
+            int r = tnew(c);
+            unsigned wm = (unsigned)((1u << cnt) - 1);
+            gl_opnd so = b.o;
+            so.swiz = (uint8_t)(sw & 0x7F);
+            em(c, OP_MOV, wm, OT(r), so, O(0, 0, 0), O(0, 0, 0), 0);
+            out.o = OT(r);
+            out.t = b.t;
+            out.t.dim = (uint8_t)cnt;
+            return out;
+        }
     }
     case GN_SEQ: {
         lower_expr(c, n->c1);
@@ -1824,7 +1904,7 @@ static struct vref lower_expr(struct lctx* c, struct gnode* n) {
 // ---------------------------------------------------------------- statements
 static void lower_decl(struct lctx* c, struct gnode* n) {
     int stor = n->sid;   // -1 plain, 0 const, 1 uniform, 2 attr/varying
-    for (struct gnode* d = n->c1; d; d = d->c2) {
+    for (struct gnode* d = n->c1; d; d = d->next) {
         struct gtype t = d->t;
         // resolve array size
         if (t.is_array && !t.arrn && d->c1) {
@@ -1912,7 +1992,7 @@ static void lower_decl(struct lctx* c, struct gnode* n) {
         if (t.is_array) {
             int stride = t.cols ? t.cols : 1;
             if (t.base == TB_STRUCT) {
-                struct gl_struct* s = &c->a->structs[t.struct_id];
+                struct gl_struct* s = glsl_struct(c->a, t.struct_id);
                 stride = 0;
                 for (int m = 0; m < s->n; m++) stride += s->f[m].t.cols ? s->f[m].t.cols : 1;
             }
@@ -1924,7 +2004,7 @@ static void lower_decl(struct lctx* c, struct gnode* n) {
             st.reg = tnew(c);
             for (int q = 1; q < t.cols; q++) tnew(c);
         } else if (t.base == TB_STRUCT) {
-            struct gl_struct* s = &c->a->structs[t.struct_id];
+            struct gl_struct* s = glsl_struct(c->a, t.struct_id);
             st.reg = tnew(c);
             int tot = 0;
             for (int m = 0; m < s->n; m++) tot += s->f[m].t.cols ? s->f[m].t.cols : 1;
@@ -1937,7 +2017,7 @@ static void lower_decl(struct lctx* c, struct gnode* n) {
             // initializer
             if (d->c2->k == GN_INITLIST) {
                 int idx = 0;
-                for (struct gnode* q = d->c2->c1; q; q = q->c2, idx++) {
+                for (struct gnode* q = d->c2->c1; q; q = q->next, idx++) {
                     struct vref v = lower_expr(c, q);
                     if (v.t.base != t.base) conv_base(c, &v, t.base);
                     int stride = st.iscale;
@@ -1949,7 +2029,7 @@ static void lower_decl(struct lctx* c, struct gnode* n) {
                     // struct/array copy: element-wise MOVs (flat registers)
                     int tot = t.is_array ? t.arrn * (t.cols ? t.cols : 1) : (t.cols ? t.cols : 1);
                     if (t.base == TB_STRUCT && !t.is_array) {
-                        struct gl_struct* s = &c->a->structs[t.struct_id];
+                        struct gl_struct* s = glsl_struct(c->a, t.struct_id);
                         tot = 0;
                         for (int m = 0; m < s->n; m++) tot += s->f[m].t.cols ? s->f[m].t.cols : 1;
                     }
@@ -1968,7 +2048,7 @@ static int lower_stmt(struct lctx* c, struct gnode* n) {
     switch (n->k) {
     case GN_BLOCK: {
         scope_push(c);
-        for (struct gnode* q = n->c1; q; q = q->c2)
+        for (struct gnode* q = n->c1; q; q = q->next)
             if (!lower_stmt(c, q)) { scope_pop(c); return 0; }
         scope_pop(c);
         return 1;
@@ -2062,7 +2142,12 @@ static int lower_stmt(struct lctx* c, struct gnode* n) {
                 emit_store(c, dst, 0, -1, v.o, want.cols ? 4 : (want.dim ? want.dim : 1));
             }
         }
-        if (lab >= 0) em(c, OP_JMP, 0, O(0, 0, 0), O(0, 0, 0), O(0, 0, 0), O(0, 0, 0), -1);   // patched by caller bookkeeping
+        if (lab >= 0) {
+            int j = em(c, OP_JMP, 0, O(0, 0, 0), O(0, 0, 0), O(0, 0, 0), O(0, 0, 0), -1);
+            // recorded per inline level; lower_call_user patches these to the continuation
+            if (c->retn > 0 && c->retn <= 24 && c->nretjmps[c->retn - 1] < 64)
+                c->retjmps[c->retn - 1][c->nretjmps[c->retn - 1]++] = j;
+        }
         else em(c, OP_RET, 0, O(0, 0, 0), O(0, 0, 0), O(0, 0, 0), O(0, 0, 0), 0);
         return 1;
     }
@@ -2088,7 +2173,7 @@ static int lower_stmt(struct lctx* c, struct gnode* n) {
         int jumps[64], nj = 0;
         struct gnode* cases[64];
         int nc = 0;
-        for (struct gnode* q = n->c2; q && nc < 64; q = q->c2)
+        for (struct gnode* q = n->c2; q && nc < 64; q = q->next)
             if (q->k == GN_CASE) cases[nc++] = q;
         for (int i = 0; i < nc && nj < 64; i++) {
             if (!cases[i]->op) {
@@ -2131,7 +2216,7 @@ static int lower_stmt(struct lctx* c, struct gnode* n) {
         c->brk[c->brkn < 24 ? c->brkn : 23] = jskip;
         int sv = c->brkn;
         if (c->brkn < 24) { c->brk[c->brkn] = jskip; c->cont[c->brkn] = -1; c->brkn++; }
-        for (struct gnode* q = n->c2; q; q = q->c2)
+        for (struct gnode* q = n->c2; q; q = q->next)
             if (q->k != GN_CASE) lower_stmt(c, q);
         c->brkn = sv;
         c->ir->ops[jskip].imm = c->ir->nops;
@@ -2198,7 +2283,7 @@ int wgl_lower(struct gl_ast* va, struct gl_ast* fa, struct gl_prog* p, char* log
         st.reg = c.psize_reg;
         bind(&c, "gl_PointSize", st);
     }
-    for (struct gnode* d = va->unit->c1; d; d = d->c2) {
+    for (struct gnode* d = va->unit->c1; d; d = d->next) {
         if (d->k == GN_DECL) lower_decl(&c, d);
         else if (d->k == GN_INVOKE || d->k == GN_PREC) continue;
         // functions handled via ast->fns on call
@@ -2206,7 +2291,7 @@ int wgl_lower(struct gl_ast* va, struct gl_ast* fa, struct gl_prog* p, char* log
     // main()
     struct gl_fndecl* vmain = 0;
     for (int i = 0; i < va->nfns; i++)
-        if (ir_streq(va->fns[i].name, "main") && va->fns[i].np == 0) vmain = &va->fns[i];
+        if (ir_streq(glsl_fn(va, i)->name, "main") && glsl_fn(va, i)->np == 0) vmain = glsl_fn(va, i);
     if (!vmain || !vmain->body) {
         if (log && logn) snprintf_k(log, logn, "vertex shader has no main()");
         ir_free(vir);
@@ -2261,13 +2346,13 @@ int wgl_lower(struct gl_ast* va, struct gl_ast* fa, struct gl_prog* p, char* log
         bind(&c, "gl_FragDepth", st);
         c.fdepth_reg = st.reg;
     }
-    for (struct gnode* d = fa->unit->c1; d; d = d->c2) {
+    for (struct gnode* d = fa->unit->c1; d; d = d->next) {
         if (d->k == GN_DECL) lower_decl(&c, d);
         else if (d->k == GN_INVOKE || d->k == GN_PREC) continue;
     }
     struct gl_fndecl* fmain = 0;
     for (int i = 0; i < fa->nfns; i++)
-        if (ir_streq(fa->fns[i].name, "main") && fa->fns[i].np == 0) fmain = &fa->fns[i];
+        if (ir_streq(glsl_fn(fa, i)->name, "main") && glsl_fn(fa, i)->np == 0) fmain = glsl_fn(fa, i);
     if (!fmain || !fmain->body) {
         if (log && logn) snprintf_k(log, logn, "fragment shader has no main()");
         ir_free(vir);

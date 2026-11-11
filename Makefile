@@ -61,7 +61,7 @@ WEB_OBJ = src/web/wdom.o src/web/html5.o src/web/charset.o src/web/wurl.o \
           src/web/lay_grid.o src/web/lay_table.o src/web/lay_dl.o src/web/bidi.o src/web/cstyles.o \
           src/web/paint.o src/web/raster.o src/web/font.o src/web/svg.o src/web/image.o \
           src/web/wdoc.o src/web/pscan.o src/web/fontdata.o src/web/callstack.o \
-          src/web/wjs.o src/web/wjs_dom.o src/web/wjs_media.o src/web/wjs_canvas.o src/web/wjs_crypto.o src/web/wjs_wasm.o src/web/wasm.o src/web/wcanvas.o src/web/wjs_sys.o src/web/wjs_prelude.o src/web/wcookie.o
+          src/web/wjs.o src/web/wjs_gl.o src/web/wjs_dom.o src/web/wgl.o src/web/wgl_sl.o src/web/wgl_ir.o src/web/wgl_exec.o src/web/wgl_tex.o src/web/wgl_rast.o src/web/wjs_media.o src/web/wjs_canvas.o src/web/wjs_crypto.o src/web/wjs_wasm.o src/web/wasm.o src/web/wcanvas.o src/web/wjs_sys.o src/web/wjs_prelude.o src/web/wcookie.o
 WEB_HEADERS := $(wildcard src/web/*.h) $(wildcard src/ojs/*.h)
 src/wallpaper.o: src/wallpaper.asm tools/wallpaper/wallpaper.jpg
 	$(AS) $(ASFLAGS) $< -o $@
@@ -137,17 +137,18 @@ WEB_HOST_SRC = src/web/wdom.c src/web/html5.c src/web/charset.c src/web/css_valu
                src/web/css_select.c src/web/css_style.c src/web/wurl.c src/web/font.c src/web/raster.c \
                src/web/lay_tree.c src/web/lay_main.c src/web/lay_inline.c src/web/lay_flex.c src/web/lay_grid.c src/web/bidi.c src/web/cstyles.c \
                src/web/lay_table.c src/web/lay_dl.c src/web/paint.c src/web/svg.c src/web/wdoc.c src/web/image.c src/cjk.c src/web/wcookie.c src/ablock.c
-# media engine sources the script realm links (wjs_media.c)
+# media engine sources the script realm links (wjs_media.c) + the WebGL 2 stack wjs_gl.c calls into
 WEB_HOST_MEDIA = src/web/wjs_media.c src/web/wjs_canvas.c src/web/wjs_crypto.c src/web/wjs_wasm.c src/web/wasm.c src/crypto/sha1.c src/crypto/sha256.c src/crypto/sha512.c src/web/wcanvas.c src/media/meng.c src/media/webm.c src/media/opus_dec.c src/media/opus_packet.c src/media/celt.c src/media/celt_tables.c src/media/ec.c src/media/vp9.c src/media/vp9_recon.c src/media/vp9_simd.c src/media/vcvt.c src/media/vp9_lf.c src/media/vp9_tables.c src/media/mp4.c src/media/aac.c src/media/aac_tables.c src/media/resample.c src/media/h264.c src/media/h264_slice.c src/media/h264_recon.c src/media/h264_cabac.c src/media/h264_inter.c src/media/h264_lf.c src/media/h264_tables.c
+WEB_HOST_GL = src/web/wjs_gl.c src/web/wgl.c src/web/wgl_sl.c src/web/wgl_ir.c src/web/wgl_exec.c src/web/wgl_tex.c src/web/wgl_rast.c
 # the ojs objects tests/web/build.sh made (globbed when the recipe runs)
 WEB_HOST_LINK = build-host/fontdata.o build-host/wjs_prelude.o build-host/ojs-web64-nopie_O2/*.o -lm
 WEB_HOST_CC = gcc -m64 -msse2 -fno-pie -fno-pic -no-pie -O2 -Isrc -Itests/web
 web-tests:
 	mkdir -p build-host
 	sh tests/web/build.sh
-	$(WEB_HOST_CC) -o build-host/t_webcss tests/web/test_css.c $(WEB_HOST_SRC) src/web/wjs.c src/web/wjs_dom.c src/web/wjs_sys.c $(WEB_HOST_MEDIA) $(WEB_HOST_LINK) && ./build-host/t_webcss | tail -n 2
-	$(WEB_HOST_CC) -o build-host/t_font tests/web/test_font.c $(WEB_HOST_SRC) src/web/wjs.c src/web/wjs_dom.c src/web/wjs_sys.c $(WEB_HOST_MEDIA) $(WEB_HOST_LINK) && ./build-host/t_font | tail -n 2
-	$(WEB_HOST_CC) -o build-host/t_lazy tests/web/test_lazy.c $(WEB_HOST_SRC) src/web/wjs.c src/web/wjs_dom.c src/web/wjs_sys.c $(WEB_HOST_MEDIA) $(WEB_HOST_LINK) && ./build-host/t_lazy | tail -n 2
+	$(WEB_HOST_CC) -o build-host/t_webcss tests/web/test_css.c $(WEB_HOST_SRC) src/web/wjs.c src/web/wjs_dom.c src/web/wjs_sys.c $(WEB_HOST_MEDIA) $(WEB_HOST_GL) $(WEB_HOST_LINK) && ./build-host/t_webcss | tail -n 2
+	$(WEB_HOST_CC) -o build-host/t_font tests/web/test_font.c $(WEB_HOST_SRC) src/web/wjs.c src/web/wjs_dom.c src/web/wjs_sys.c $(WEB_HOST_MEDIA) $(WEB_HOST_GL) $(WEB_HOST_LINK) && ./build-host/t_font | tail -n 2
+	$(WEB_HOST_CC) -o build-host/t_lazy tests/web/test_lazy.c $(WEB_HOST_SRC) src/web/wjs.c src/web/wjs_dom.c src/web/wjs_sys.c $(WEB_HOST_MEDIA) $(WEB_HOST_GL) $(WEB_HOST_LINK) && ./build-host/t_lazy | tail -n 2
 	gcc -m64 -O1 -Isrc -o build-host/t_cookie tests/web/test_cookie.c src/web/wcookie.c src/web/wurl.c && ./build-host/t_cookie | tail -n 1
 	gcc -m64 -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -o build-host/t_hpack tests/test_hpack.c && ASAN_OPTIONS=detect_leaks=1 ./build-host/t_hpack | tail -n 1
 	gcc -m64 -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -o build-host/t_h2 tests/test_h2.c && ASAN_OPTIONS=detect_leaks=1 ./build-host/t_h2 | tail -n 1
@@ -158,6 +159,7 @@ web-tests:
 	./build-host/wbrowse tests/web/js/media_loadstart.html 300 200 build-host/js-mls.ppm 2 | grep 'RESULT ALLPASS'
 	./build-host/wbrowse tests/web/js/event_enum.html 300 200 build-host/js-evenum.ppm 2 | grep 'RESULT ALLPASS'
 	./build-host/wbrowse tests/web/js/xml_offset_xhr.html 640 400 build-host/js-xox.ppm 3 | grep 'RESULT ALLPASS'
+	sh tests/web/test_webgl.sh
 	./build-host/wbrowse tests/web/js/loc_assign_window.html 400 300 build-host/js-locw.ppm 3 | grep 'script navigation -> file:///verify?a=1&b=2'
 	./build-host/wbrowse tests/web/js/loc_assign_bare.html 400 300 build-host/js-locb.ppm 3 | grep 'script navigation -> file:///verify?a=1&b=2'
 	./build-host/wbrowse tests/web/js/worker_global.html 400 200 build-host/js-wg.ppm 4 | grep 'RESULT ALLPASS'
