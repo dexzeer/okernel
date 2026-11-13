@@ -59,6 +59,13 @@
 #define NAVBTN_R      6          // corner radius
 
 // --- Unified OS chrome (window title bars, borders, taskbar) ---------------
+// Visual language: "dark ink + one red accent". Neutral near-black surfaces
+// carry the UI; red is reserved for focus/selection, never for decoration.
+#define UI_ACCENT         0x00E0283C // the only accent colour on the desktop
+#define UI_ACCENT_DIM     0x008C2230
+#define UI_INK            0x000B0C0E // desktop bar / chrome ink
+#define UI_INK_2          0x00131518
+
 // Same visual language as the browser toolbar so the whole desktop reads as
 // one system instead of Win95-with-a-modern-browser.
 #define TITLE_GRAD_U_TOP  0x00606876 // unfocused: desaturated gray-blue

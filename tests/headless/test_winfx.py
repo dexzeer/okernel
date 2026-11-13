@@ -46,9 +46,12 @@ try:
         check(not near(px(cx, cy), BORDER, 14), f"{name} corner pixel is not frame colour {px(cx, cy)}")
     d = 4   # diagonal inside the arc: the ring must be there
     check(near(px(WX + 3, WY + 3), BORDER, 20) or near(px(WX + 4, WY + 4), BORDER, 20), "frame follows the arc")
-    # icon + name from the left
-    green = sum(1 for yy in range(WY + 4, WY + 40) for xx in range(WX + 12, WX + 40) if px(xx, yy)[1] > 150 and px(xx, yy)[0] < 140)
-    check(green >= 4, f"terminal icon in the title bar ({green} green pixels)")
+    # icon + name from the left. The app icon is monochrome ink (a terminal
+    # frame + prompt), not an accent colour: look for strokes notably brighter
+    # than the header bar inside the icon's 20px box.
+    icon = sum(1 for yy in range(WY + 4, WY + 40) for xx in range(WX + 12, WX + 40)
+               if sum(px(xx, yy)) > 330)
+    check(icon >= 24, f"app icon in the title bar ({icon} icon pixels)")
     def bright(x0, x1): return sum(1 for yy in range(WY + 8, WY + 36) for xx in range(x0, x1) if sum(px(xx, yy)) > 560)
     left, centre = bright(WX + 50, WX + 160), bright(WX + 340, WX + 520)
     check(left > 40 and centre == 0, f"title text starts at the left (left={left} centre={centre})")
