@@ -88,7 +88,10 @@ static struct re_prog* compile_cached(ojs* J, struct str* src, struct str* fl, i
     t->flags = jv_from_str(fl);
     t->prog = p;
     e[0] = jv_from_str(src);
-    gc_wb(J, valarr_of(e), e[0]);
+    gc_wb(J, c, e[0]);              // holder = the irec itself: valarr_of(e) would be bogus here
+                                    // (the irec's v[] starts at +72, not +16), and gc_remember's
+                                    // gcflags |= GCF_REM then ORs 0x10 into a neighbouring jv's
+                                    // pointer byte (+0x1000) — the heap corruption behind the DDG crash
     e[1] = jv_from_str(fl);
     e[2] = jv_from_obj(&t->base);
     return p;

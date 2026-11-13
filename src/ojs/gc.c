@@ -17,6 +17,7 @@
 
 #include "ojs_int.h"
 #include "gc_int.h"
+#include "vm.h"
 #if !defined(KERNEL) || !KERNEL
 #include <stdio.h>
 #include <stdlib.h>
@@ -76,10 +77,11 @@ void ojs_set_parallel_min(size_t bytes) { par_min_heap = bytes; }
 struct marker {
     void** stack;
     int sp, cap;
+    void* cur;                  // the object being traced (the GC verifier reports it as the holder of a bad mark)
     int overflow;               // a push failed (out of memory): the heap is rescanned for marked objects after the phase
     int par;                    // marking in parallel: mark bits are set atomically
     unsigned traced;            // objects traced (statistics)
-    uint8_t pad[104];           // 128 bytes in all: workers update their own sp on every object, neighbours must not share its cache line
+    uint8_t pad[96];            // 128 bytes in all: workers update their own sp on every object, neighbours must not share its cache line
 };
 
 
@@ -389,6 +391,94 @@ void* gc_alloc(ojs* J, int type, size_t size) {
 
 // ---------------------------------------------------------------- marking
 
+// GC verify (OJS_GCVERIFY=1, host debug): every mark must name a real, currently-allocated heap
+// object header. A mark of anything else means a live object (the "holder") holds a pointer into
+// swept/reused memory — a missed trace field or an unregistered embedder pointer. Report the holder
+// and stop instead of dereferencing garbage (whose far-away symptom is a crash inside a tracer).
+#if !defined(KERNEL) || !KERNEL
+static int gcv_state = -1;
+static int gcv_on(void) {
+    if (gcv_state < 0) gcv_state = getenv("OJS_GCVERIFY") ? 1 : 0;
+    return gcv_state;
+}
+
+// p must be the header of a live object of the current heap: an exact slot boundary whose type byte
+// is plausible for its page class (a recycled page shows up as an interior pointer or a type that
+// cannot fit the class), or the exact header of a large block.
+static int gcv_valid(ojs* J, void* p) {
+    struct gc_heap* H = J->heap;
+    uintptr_t w = (uintptr_t)p;
+    if (w < 4096) return 0;
+    if (page_owned(H, w)) {
+        struct page* pg = (struct page*)(w & ~(uintptr_t)(PAGE_SIZE - 1));
+        if (w < (uintptr_t)pg->data) return 0;
+        uint32_t idx = (uint32_t)((w - (uintptr_t)pg->data) / pg->objsize);
+        if (idx >= pg->nobj) return 0;
+        struct gch* g = (struct gch*)(pg->data + (size_t)idx * pg->objsize);
+        if (g != (struct gch*)p) return 0;
+        if (g->type == GT_FREE || g->type >= GT_COUNT) return 0;
+        static const uint16_t mins[GT_COUNT] = {
+            [GT_OBJ] = sizeof(struct obj), [GT_SHAPE] = sizeof(struct shape),
+            [GT_FTEMPL] = sizeof(struct ftempl), [GT_UPVAL] = sizeof(struct upval),
+            [GT_VALARR] = sizeof(struct valarr), [GT_ROPE] = sizeof(struct rope),
+        };
+        if (mins[g->type] && pg->objsize < mins[g->type]) return 0;
+        return 1;
+    }
+    if (H->nlarge && w >= (uintptr_t)H->large[0].p) {
+        int i = large_find(H, w);
+        if (i >= 0) {
+            struct gch* g = (struct gch*)H->large[i].p;
+            return g == (struct gch*)p && g->type != GT_FREE && g->type < GT_COUNT;
+        }
+    }
+    return 0;
+}
+
+static void gcv_dump(const char* tag, const void* p, int n) {
+    const unsigned char* b = (const unsigned char*)p;
+    fprintf(stderr, "[gc-verify] %s:", tag);
+    for (int i = 0; i < n; i++) fprintf(stderr, "%s%02x", (i % 16) ? " " : "\n[gc-verify]   ", b[i]);
+    fprintf(stderr, "\n");
+}
+
+static void gcv_fail(ojs* J, void* p) {
+    struct marker* mk = J->mk;
+    struct gch* h = (struct gch*)mk->cur;
+    fprintf(stderr, "[gc-verify] BAD MARK p=%p  holder=%p (gc #%u, heap %u MB)\n",
+            p, (void*)mk->cur, J->gc_count, (unsigned)(J->heap_bytes >> 20));
+    if (mk->cur && (uintptr_t)mk->cur > 4096) {
+        fprintf(stderr, "[gc-verify] holder type=%u gcflags=%u aux=%u aux32=%u\n", h->type, h->gcflags, h->aux, h->aux32);
+        // locate the exact field/slot holding the bad pointer (NaN-box aware 8-byte scan of the holder body)
+        const uintptr_t* b = (const uintptr_t*)h;
+        for (int i = 2; i < 4096 / 8; i++) {
+            uintptr_t w = b[i];
+            uintptr_t lo = (uintptr_t)(((int64_t)(w << 16) >> 16) & 0xFFFFFFFFFFFFull);
+            if (lo == (uintptr_t)p || w == (uintptr_t)p) {
+                fprintf(stderr, "[gc-verify] bad pointer sits at holder+%#x, raw word %#zx (tag %#x)\n",
+                        i * 8, (size_t)w, (unsigned)(w >> 48));
+                break;
+            }
+        }
+        gcv_dump("holder raw", h, 128);
+    }
+    struct gc_heap* H = J->heap;
+    uintptr_t w = (uintptr_t)p;
+    if (page_owned(H, w & ~(uintptr_t)(PAGE_SIZE - 1))) {
+        struct page* pg = (struct page*)(w & ~(uintptr_t)(PAGE_SIZE - 1));
+        fprintf(stderr, "[gc-verify] target page IS gc-owned: objsize=%u nobj=%u cls=%u nfree=%u (offset in page %#x)\n",
+                pg->objsize, pg->nobj, pg->cls, pg->nfree, (unsigned)(w - (uintptr_t)pg->data));
+    } else {
+        fprintf(stderr, "[gc-verify] target page NOT gc-owned (malloc'd, spare, or freed)\n");
+    }
+    if (w >= H->ownedlo && w < H->ownedhi) gcv_dump("target raw", p, 64);
+    fflush(stderr);
+    abort();
+}
+#else
+static inline int gcv_on(void) { return 0; }    // the verifier is a host debug tool
+#endif
+
 static void mpush(struct marker* mk, void* p) {
     if (mk->sp >= mk->cap) {
         int nc = mk->cap ? mk->cap * 2 : 4096;
@@ -402,6 +492,10 @@ static void mpush(struct marker* mk, void* p) {
 
 void gc_mark_ptr(ojs* J, void* p) {
     if (!p) return;
+    if ((uintptr_t)p < 4096) return;   // no heap object lives below 4096: a smaller value is corrupted data
+#if !defined(KERNEL) || !KERNEL
+    if (gcv_on() && !gcv_valid(J, p)) gcv_fail(J, p);
+#endif
     struct gch* g = (struct gch*)p;
     if (g->gcflags & GCF_MARK) return;
     struct marker* mk = J->mk;
@@ -465,6 +559,7 @@ __attribute__((no_sanitize_address)) void gc_scan_conservative(ojs* J, const voi
 // (old objects are normally skipped: their young children come from the remset).
 static void trace1(ojs* J, struct gch* g, int thru_old) {
     if (!thru_old && (g->gcflags & GCF_OLD)) return;   // minor marking: old objects are only marked, not traced
+    J->mk->cur = g;                    // the verifier reports this as the holder of any bad mark below
     switch (g->type) {
     case GT_STR: case GT_BIGINT: case GT_BYTES: break;
     case GT_ROPE: {
@@ -637,6 +732,7 @@ static int par_drain(ojs* J) {
     struct gc_heap* H = J->heap;
     int nw = ojs_par_ncpu();
     if (nw < 2 || !ojs_par_run || J->mk->sp < 1) return 0;
+    if (gcv_on()) return 0;            // the verifier's holder shadow (mk->cur) needs single-threaded marking
     if (nw > PAR_MAXW) nw = PAR_MAXW;
     struct marker* m0 = J->mk;
     int chunks = (m0->sp + PAR_CHUNK - 1) / PAR_CHUNK + 64;
@@ -848,6 +944,7 @@ void gc_collect(ojs* J) {
     J->bytes_since_minor = 0;
     double t0 = ojs_sys_time_ms();
     H->m0.sp = 0;
+    H->m0.cur = 0;
     H->m0.overflow = 0;
     H->m0.par = 0;
     H->mark_overflow = 0;
@@ -861,9 +958,6 @@ void gc_collect(ojs* J) {
     if (was_par && getenv("OJS_GCPAR_VERIFY")) par_verify(J);
 #endif
     drain(J);
-#if !defined(KERNEL) || !KERNEL
-    if (getenv("OJS_GCPAR_TRACE")) fprintf(stderr, "[gc] roots %.1f ms, parallel phase %.1f ms (%d), rest %.1f ms\n", tp0 - t0, tp1 - tp0, was_par, ojs_sys_time_ms() - tp1);
-#endif
     // weak structures: ephemerons may mark more (loop until stable)
     for (;;) {
         int more = weak_process_ephemerons(J);
@@ -934,6 +1028,22 @@ void gc_remember(ojs* J, void* holder) {
     if (gc_env_on("OJS_GC_NOBARRIER")) return;
     struct gc_heap* H = J->heap;
     if (!H) return;
+    // a caller that passes a non-object as the holder (e.g. valarr_of() on a non-valarr
+    // element array) makes this OR a stray byte into live data and queue a bogus pointer:
+    // reject anything that is not an exact heap object boundary
+    uintptr_t w = (uintptr_t)holder;
+    struct gch* g = NULL;
+    if (w >= 4096 && page_owned(H, w)) {
+        struct page* pg = (struct page*)(w & ~(uintptr_t)(PAGE_SIZE - 1));
+        if (w >= (uintptr_t)pg->data) {
+            uint32_t idx = (uint32_t)((w - (uintptr_t)pg->data) / pg->objsize);
+            if (idx < pg->nobj) {
+                struct gch* cand = (struct gch*)(pg->data + (size_t)idx * pg->objsize);
+                if (cand == (struct gch*)w && cand->type != GT_FREE && cand->type < GT_COUNT) g = cand;
+            }
+        }
+    }
+    if (!g) return;
     if (H->nrem >= REMSET_MAX) { J->force_major = 1; return; }
     if (H->nrem >= H->caprem) {
         int nc = H->caprem ? H->caprem * 2 : 256;
@@ -942,8 +1052,8 @@ void gc_remember(ojs* J, void* holder) {
         H->remset = t;
         H->caprem = nc;
     }
-    ((struct gch*)holder)->gcflags |= GCF_REM;
-    H->remset[H->nrem++] = (struct gch*)holder;
+    g->gcflags |= GCF_REM;
+    H->remset[H->nrem++] = g;
 }
 
 // age a surviving young object; promote it once it has seen GCF_AGE_MAX minor
@@ -971,6 +1081,7 @@ void gc_collect_minor(ojs* J) {
     J->in_gc = 1;
     double t0 = ojs_sys_time_ms();
     H->m0.sp = 0;
+    H->m0.cur = 0;
     H->m0.overflow = 0;
     H->m0.par = 0;
     H->mark_overflow = 0;
