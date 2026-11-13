@@ -77,6 +77,7 @@ struct wdoc {
     // scripting
     int scripting;          // run page scripts (set before wdoc_load)
     int frame_depth;        // 0 = top-level document, n = nested n deep inside <iframe>s (window.parent/top exist)
+    char frame_name[64];    // the <iframe name=""> this document lives in (window.name), "" at top level
     struct wjs* js;
     int scroll_y;           // last painted scroll (window.scrollY)
     int focus;              // focused control (document.activeElement), -1
@@ -519,6 +520,13 @@ struct wdoc* wdoc_new(void) {
 
 void wdoc_set_frame(struct wdoc* d, int depth) { if (d) d->frame_depth = depth; }
 int wdoc_frame_depth(struct wdoc* d) { return d ? d->frame_depth : 0; }
+void wdoc_set_frame_name(struct wdoc* d, const char* name) {
+    if (!d) return;
+    int i = 0;
+    if (name) while (name[i] && i < (int)sizeof d->frame_name - 1) { d->frame_name[i] = name[i]; i++; }
+    d->frame_name[i] = 0;
+}
+const char* wdoc_frame_name(struct wdoc* d) { return d ? d->frame_name : ""; }
 
 static void doc_clear(struct wdoc* d) {
     if (d->js) wjs_free(d->js);   // first: it holds references into the DOM

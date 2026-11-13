@@ -325,7 +325,12 @@ static void replaced_size(struct wlayout* L, int bi, int32_t cbw, int32_t* cw, i
             if (!iw) { iw = PX(300); ih = PX(150); ratio = 2000; }
         }
         if (b->rk == RK_SVG && !iw) {
-            // viewBox -> ratio; default 300x150
+            // viewBox -> ratio. An inline <svg> with a viewBox and no width/height behaves
+            // like a replaced element with an intrinsic ratio and no intrinsic size: its
+            // width is the containing block's content width and the height follows the
+            // ratio (Chrome: Google's app-grid icon is a viewBox-24 svg in a 40px button
+            // with 8px padding -> 24x24). The viewBox size is the fallback when the
+            // containing block width is indefinite.
             int vl;
             const char* vb = b->node >= 0 ? wdom_attr(L->d, b->node, A_viewbox, &vl) : 0;
             if (vb) {
@@ -339,8 +344,9 @@ static void replaced_size(struct wlayout* L, int bi, int32_t cbw, int32_t* cw, i
                 }
                 if (k == 4 && n4[2] > 0 && n4[3] > 0) {
                     ratio = w_muldiv(n4[2], 1000, n4[3]);
-                    iw = PX(150) * ratio / 1000;
-                    ih = PX(150);
+                    if (ratio <= 0) ratio = 1000;
+                    if (cbw > 0) { iw = cbw; ih = w_muldiv(iw, 1000, ratio); }
+                    else { iw = PX(n4[2] / 1000); ih = PX(n4[3] / 1000); }
                 }
             }
             if (!iw) { iw = PX(300); ih = PX(150); }

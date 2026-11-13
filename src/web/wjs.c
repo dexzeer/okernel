@@ -313,6 +313,18 @@ NATIVE(n_slow) {                // how many times slower than a fast desktop the
     return ojs_int(BUDGET_SCALE);
 }
 NATIVE(n_worker) { (void)this_val; (void)argc; (void)argv; (void)ctx; return ojs_int(wjs_media_worker()); }
+// workerBudget(ms): worker code runs in this realm (the prelude's Worker shim), but a worker is background
+// computation — in a browser it is another thread — so it must not be killed by the page's per-task budget.
+// reCAPTCHA's worker needs ~10 s on a slow CPU and the 3 s task slice interrupted it mid-run, which made the
+// widget time out and fall back to an image challenge.
+NATIVE(n_worker_budget) {
+    (void)this_val;
+    struct wjs* js = JSX(ctx);
+    int32_t ms = 30000;
+    if (argc > 0) ojs_to_int32(ctx, &ms, argv[0]);
+    if (js && ms > 0) js->deadline = wjs_now() + ms;
+    return OJS_UNDEFINED;
+}
 NATIVE(n_resolve) {
     (void)this_val;
     struct wjs* js = JSX(ctx);
@@ -478,12 +490,14 @@ NATIVE(n_post_frame) {
     return ok ? OJS_TRUE : OJS_FALSE;
 }
 NATIVE(n_frame_depth) { (void)this_val; (void)argc; (void)argv; struct wjs* js = JSX(ctx); return ojs_int(js && js->doc ? wdoc_frame_depth(js->doc) : 0); }
+NATIVE(n_frame_name) { (void)this_val; (void)argc; (void)argv; struct wjs* js = JSX(ctx); return ojs_string(ctx, js && js->doc ? wdoc_frame_name(js->doc) : ""); }
 
 static const struct ojs_func_entry env_funcs[] = {
     { "log", n_log, 2 },
     { "now", n_now, 0 },
     { "slow", n_slow, 0 },
     { "worker", n_worker, 0 },
+    { "workerBudget", n_worker_budget, 1 },
     { "resolve", n_resolve, 2 },
     { "docURL", n_doc_url, 0 },
     { "baseURL", n_base_url, 0 },
@@ -499,6 +513,7 @@ static const struct ojs_func_entry env_funcs[] = {
     { "random", n_random, 1 },
     { "postFrameMsg", n_post_frame, 4 },
     { "frameDepth", n_frame_depth, 0 },
+    { "frameName", n_frame_name, 0 },
     { "utf8enc", n_utf8enc, 1 },
     { "utf8dec", n_utf8dec, 1 },
 };

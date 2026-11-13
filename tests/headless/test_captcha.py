@@ -86,7 +86,7 @@ try:
 
     log = vm.serial()
     step("no kernel faults during the captcha runs",
-         "kernel panic" not in log and "SEGV" not in log and "allocator" not in log)
+         not any(k in log for k in ("PAGE FAULT", "kernel panic", "bad or double free", "kmalloc FAIL", "allocator:")))
 finally:
     srv.terminate()
     vm.kill()

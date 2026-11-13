@@ -31,6 +31,8 @@ struct wdoc_hit {
 
 struct wdoc* wdoc_new(void);
 void wdoc_set_frame(struct wdoc* d, int depth);   // nesting depth of an <iframe> document (0 = top level); set right after wdoc_new
+void wdoc_set_frame_name(struct wdoc* d, const char* name);   // the <iframe name=""> (window.name) of a frame document
+const char* wdoc_frame_name(struct wdoc* d);
 int  wdoc_frame_depth(struct wdoc* d);
 void wdoc_free(struct wdoc* d);
 // Parse a document. charset: from the HTTP Content-Type (may be NULL).

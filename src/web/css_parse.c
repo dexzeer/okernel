@@ -2324,6 +2324,10 @@ static int supports_cond(struct pctx* pc, const char* s, int len) {
         if (nl > 2 && nm[0] == '-' && nm[1] == '-') return 1;
         const struct propdef* pd = prop_find(nm, nl);
         if (!pd) return 0;
+        // var(): the value is substituted at computed-value time (VK_VAR), so it is
+        // valid syntax for any known property — CSS.supports("color","var(--x, red)")
+        // is what feature-detects custom properties on real pages (DDG's ponyfill gate)
+        if (has_var(v, vl)) return 1;
         // trial parse: does the value produce declarations?
         int nd = pc->sh->ndecl;
         int pl = pc->sh->pool.len;

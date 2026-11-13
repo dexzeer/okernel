@@ -329,7 +329,44 @@ const DocumentFragment = sub('DocumentFragment', Node, function DocumentFragment
     if (!new.target) illegal();
     return W.createFragment();
 });
-const ShadowRoot = sub('ShadowRoot', DocumentFragment);
+const ShadowRoot = sub('ShadowRoot', DocumentFragment, function ShadowRoot(host, mode) {
+    // The engine keeps shadow content in the light tree (the host's own children) so
+    // layout, hit testing and the iframe slots see it, but the API has to look real:
+    // widget scripts feature-detect `x instanceof ShadowRoot`, read `.host` and query
+    // the root for their own element. Turnstile's watchdog deletes the widget when
+    // that check fails, so a bare host element is not enough.
+    if (!new.target) illegal();
+    const f = W.createFragment();
+    Object.setPrototypeOf(f, ShadowRoot.prototype);
+    hidden(f, '_host', host);
+    hidden(f, '_mode', mode);
+    return f;
+});
+{
+    const P = ShadowRoot.prototype;
+    accessor(P, 'host', function () { return this._host; });
+    accessor(P, 'mode', function () { return this._mode; });
+    accessor(P, 'innerHTML', function () { return this._host.innerHTML; }, function (v) { this._host.innerHTML = v; });
+    accessor(P, 'childNodes', function () { return this._host.childNodes; });
+    accessor(P, 'children', function () { return this._host.children; });
+    accessor(P, 'firstChild', function () { return this._host.firstChild; });
+    accessor(P, 'lastChild', function () { return this._host.lastChild; });
+    accessor(P, 'firstElementChild', function () { return this._host.firstElementChild; });
+    accessor(P, 'lastElementChild', function () { return this._host.lastElementChild; });
+    accessor(P, 'childElementCount', function () { return this._host.childElementCount; });
+    accessor(P, 'textContent', function () { return this._host.textContent; }, function (v) { this._host.textContent = v; });
+    accessor(P, 'isConnected', function () { return this._host.isConnected; });
+    accessor(P, 'ownerDocument', function () { return this._host.ownerDocument; });
+    accessor(P, 'activeElement', function () { return this._host.ownerDocument.activeElement; });
+    hidden(P, 'getRootNode', function () { return this; });
+    hidden(P, 'contains', function (n) { return n === this._host || this._host.contains(n); });
+    hidden(P, 'getElementById', function (id) { return this._host.querySelector('#' + cssEscape(String(id))); });
+    hidden(P, 'hasChildNodes', function () { return this._host.hasChildNodes(); });
+    for (const m of ['appendChild', 'insertBefore', 'removeChild', 'replaceChild', 'append', 'prepend',
+                     'querySelector', 'querySelectorAll', 'addEventListener', 'removeEventListener',
+                     'dispatchEvent', 'elementFromPoint'])
+        hidden(P, m, function (...a) { return this._host[m](...a); });
+}
 const Document = sub('Document', Node);
 const HTMLDocument = sub('HTMLDocument', Document);
 const DocumentType = sub('DocumentType', Node);
@@ -730,9 +767,10 @@ methods(Element.prototype, {
     blur() { W.focus(this, 0); },
     click() { dispatchClick(this); },
     attachShadow(init) {
-        // no shadow DOM: content renders in the light tree (good enough for
-        // most progressive-enhancement components)
-        const root = this;
+        // shadow content lives in the light tree (see the ShadowRoot class): the root
+        // object is real API-wise, its tree operations delegate to this host element
+        const mode = init && init.mode === 'open' ? 'open' : 'closed';
+        const root = new ShadowRoot(this, mode);
         hidden(this, '_shadow', root);
         return root;
     },
@@ -837,7 +875,7 @@ accessor(Element.prototype, 'outerHTML', function () { return W.html(this, 1); }
 });
 accessor(Element.prototype, 'classList', function () { return tokenList(this, 'class'); });
 accessor(Element.prototype, 'part', function () { return tokenList(this, 'part'); });
-accessor(Element.prototype, 'shadowRoot', function () { return this._shadow || null; });   // attachShadow's light-tree hack stores itself here: the getter must agree or the page's !shadowRoot guards re-stamp on every connect
+accessor(Element.prototype, 'shadowRoot', function () { return this._shadow || null; });   // the ShadowRoot object from attachShadow (closed roots are returned too, which is lenient: pages guard with !shadowRoot)
 accessor(Element.prototype, 'assignedSlot', function () { return null; });
 for (const [p, i] of [['clientWidth', 2], ['clientHeight', 3], ['offsetWidth', 2], ['offsetHeight', 3], ['scrollWidth', 2], ['scrollHeight', 3]])
     accessor(Element.prototype, p, function () {
@@ -940,6 +978,7 @@ const camelToDash = p => p.startsWith('--') ? p : p.replace(/^(webkit|moz|ms)(?=
 function parseDecls(text) {
     const out = [];
     if (!text) return out;
+    const at = new Map();
     let depth = 0, q = 0, start = 0;
     const push = seg => {
         const i = seg.indexOf(':');
@@ -949,9 +988,11 @@ function parseDecls(text) {
         const m = /!\s*important\s*$/i.exec(value);
         if (m) { value = value.slice(0, m.index).trim(); important = 'important'; }
         if (!name) return;
-        const k = out.findIndex(d => d[0] === name);
-        if (k >= 0) out.splice(k, 1);
-        out.push([name.startsWith('--') ? seg.slice(0, i).trim() : name, value, important]);
+        const key = name.startsWith('--') ? seg.slice(0, i).trim() : name;
+        const d = [key, value, important];
+        const k = at.get(key);
+        if (k === undefined) { at.set(key, out.length); out.push(d); }
+        else out[k] = d;          // a later declaration of the same name wins, in place
     };
     for (let i = 0; i < text.length; i++) {
         const c = text[i];
@@ -965,28 +1006,66 @@ function parseDecls(text) {
     return out;
 }
 const serializeDecls = a => a.map(d => d[0] + ': ' + d[1] + (d[2] ? ' !important' : '') + ';').join(' ');
+// The style attribute is the storage, so every get/set used to re-parse (and re-serialise)
+// the whole declaration list — O(n^2) for a page that sets hundreds of custom properties on
+// :root (DDG's css-vars ponyfill), which blew the script time budget. The cache is keyed by
+// the attribute text, so any write from C or from cssText invalidates it by comparison.
+const STYLE_CACHE = new WeakMap();
+function declCache(el) {
+    const text = W.getAttr(el, 'style');
+    const c = STYLE_CACHE.get(el);
+    if (c && c.text === (text === null ? '' : text)) return c;
+    const list = parseDecls(text || '');
+    const at = new Map();
+    for (let i = 0; i < list.length; i++) at.set(list[i][0], i);
+    const nc = { text: text === null ? '' : text, list, at };
+    STYLE_CACHE.set(el, nc);
+    return nc;
+}
+function styleCommit(el, c) {
+    c.text = serializeDecls(c.list);
+    c.at = new Map();
+    for (let i = 0; i < c.list.length; i++) c.at.set(c.list[i][0], i);
+    setAttr(el, 'style', c.text);
+}
 class CSSStyleDeclaration {
     constructor(el) { hidden(this, '_el', el); }
     get cssText() { const v = W.getAttr(this._el, 'style'); return v === null ? '' : v; }
     set cssText(v) { setAttr(this._el, 'style', String(v)); }
-    get length() { return parseDecls(W.getAttr(this._el, 'style')).length; }
-    item(i) { const d = parseDecls(W.getAttr(this._el, 'style'))[i]; return d ? d[0] : ''; }
+    get length() { return declCache(this._el).list.length; }
+    item(i) { const d = declCache(this._el).list[i]; return d ? d[0] : ''; }
     getPropertyValue(p) {
         p = String(p);
         const n = p.startsWith('--') ? p : p.toLowerCase();
-        const d = parseDecls(W.getAttr(this._el, 'style')).find(x => x[0] === n);
-        return d ? d[1] : '';
+        const c = declCache(this._el);
+        const k = c.at.get(n);
+        return k === undefined ? '' : c.list[k][1];
     }
-    getPropertyPriority(p) { const d = parseDecls(W.getAttr(this._el, 'style')).find(x => x[0] === String(p).toLowerCase()); return d ? d[2] : ''; }
+    getPropertyPriority(p) {
+        const c = declCache(this._el);
+        const k = c.at.get(String(p).startsWith('--') ? String(p) : String(p).toLowerCase());
+        return k === undefined ? '' : c.list[k][2];
+    }
     setProperty(p, v, prio) {
         p = String(p);
         const name = p.startsWith('--') ? p : p.toLowerCase();
-        const a = parseDecls(W.getAttr(this._el, 'style'));
-        const k = a.findIndex(x => x[0] === name);
-        if (v === null || v === undefined || String(v) === '') { if (k >= 0) { a.splice(k, 1); setAttr(this._el, 'style', serializeDecls(a)); } return; }
+        const c = declCache(this._el);
+        const idx = c.at.get(name);
+        if (v === null || v === undefined || String(v) === '') {
+            if (idx === undefined) return;
+            c.list.splice(idx, 1);
+            styleCommit(this._el, c);
+            return;
+        }
         const d = [name, String(v).trim(), prio === 'important' ? 'important' : ''];
-        if (k >= 0) a[k] = d; else a.push(d);
-        setAttr(this._el, 'style', serializeDecls(a));
+        if (idx !== undefined) { c.list[idx] = d; styleCommit(this._el, c); return; }
+        // append: nothing already there changes, so the old text stays valid
+        const add = d[0] + ': ' + d[1] + (d[2] ? ' !important' : '') + ';';
+        const text = !c.text ? add : (/;\s*$/.test(c.text) ? c.text + ' ' + add : c.text + '; ' + add);
+        c.list.push(d);
+        c.at.set(name, c.list.length - 1);
+        c.text = text;
+        setAttr(this._el, 'style', text);
     }
     removeProperty(p) { const old = this.getPropertyValue(p); this.setProperty(p, ''); return old; }
 }
@@ -5085,8 +5164,13 @@ class MessagePort extends EventTarget {
     postMessage(data, transfer) {
         if (arguments.length === 0) throw new TypeError("Failed to execute 'postMessage' on 'MessagePort': 1 argument required, but only 0 present.");
         const d = structuredClone(data);
+        if (this._closed || this._detached) return;
+        if (this._remoteId) {                     // this end was transferred to another frame: go over the channel
+            this._remoteSource.postMessage({ [PORT_TAG]: this._remoteId, [PDATA_TAG]: d }, '*');
+            return;
+        }
         const o = this._peer;
-        if (this._closed || !o || o._closed) return;
+        if (!o || o._closed) return;
         o._q.push(d);
         o._kick();
     }
@@ -6126,6 +6210,7 @@ function runInWorkerScope(scope, src, filename) {
     // Every identifier lookup of the script passes the proxy first (so assignments to undeclared names and top-level `var`s land on the
     // scope, never on the page); let/const/class/function declared in the script's block are found before it. Those are exported to the
     // scope after the run, for the importScripts() scripts that follow.
+    if (W.workerBudget) W.workerBudget(30000);   // background work: the page's per-task budget must not kill it mid-run
     const names = topLevelNames(src);
     const exp = names.length ? '\n;' + names.map(n => 'try{__x(' + JSON.stringify(n) + ',' + n + ')}catch(e){}').join('') : '';
     const fn = new Function('__s', 'with (__s) {\n' + src + exp + '\n}\n//# sourceURL=' + filename);
@@ -6231,6 +6316,7 @@ for (const C of [Worker, SharedWorker, WorkerGlobalScope, DedicatedWorkerGlobalS
 // Frames are separate documents with their own realms, so another frame's window is a RemoteWindow: it carries postMessage()
 // (routed by the shell to the other realm) and the identity properties; its document and script objects are not reachable.
 const FRAME_DEPTH = W.frameDepth();
+const FRAME_NAME = (W.frameName && W.frameName()) || '';   // the <iframe name=""> this realm lives in (window.name)
 const REMOTE_TOKEN = {};
 const REMOTES = new WeakMap();
 class RemoteWindow {
@@ -6240,7 +6326,12 @@ class RemoteWindow {
     }
     postMessage(msg, opts, transfer) {
         if (arguments.length === 0) throw new TypeError("Failed to execute 'postMessage' on 'Window': 1 argument required, but only 0 present.");
-        let target = opts && typeof opts === 'object' && !Array.isArray(opts) ? opts.targetOrigin : opts;
+        // postMessage(msg), postMessage(msg, targetOrigin), postMessage(msg, [transfer]) and
+        // postMessage(msg, { targetOrigin, transfer }) are all valid
+        let target, list = null;
+        if (Array.isArray(opts)) { list = opts; target = '/'; }
+        else if (opts && typeof opts === 'object') { target = opts.targetOrigin; list = opts.transfer || transfer || null; }
+        else { target = opts; list = transfer || null; }
         if (target === undefined) target = '/';
         target = String(target);
         if (target !== '*' && target !== '/') {
@@ -6249,8 +6340,13 @@ class RemoteWindow {
             if (!u || u.origin === 'null') throw new DOMException("Failed to execute 'postMessage' on 'Window': Invalid target origin '" + target + "' in a call to 'postMessage'.", 'SyntaxError');
             target = u.origin;
         } else if (target === '/') target = location.origin;
-        const data = xser(msg);
-        W.postFrameMsg(this._kind, this._node === null ? -1 : this._node, data, target);
+        let payload = msg;
+        if (list && list.length) {
+            const ids = [];
+            for (const t of list) if (t instanceof MessagePort) { const id = xportLocal(t, this); if (id) ids.push(id); }
+            if (ids.length) payload = { [XFER_TAG]: ids, [XDATA_TAG]: msg };
+        }
+        W.postFrameMsg(this._kind, this._node === null ? -1 : this._node, xser(payload), target);
     }
     get closed() { return false; }
     get length() { return 0; }
@@ -6259,7 +6355,7 @@ class RemoteWindow {
     get parent() { return FRAME_DEPTH > 0 ? remoteWindow(0, null) : G; }
     get top() { return FRAME_DEPTH > 0 ? remoteWindow(1, null) : G; }
     get opener() { return null; }
-    get frames() { return this; }
+    get frames() { return framesRemote(this); }
     get location() { throw new DOMException("Blocked a frame from accessing a cross-origin frame.", 'SecurityError'); }
     get document() { throw new DOMException("Blocked a frame from accessing a cross-origin frame.", 'SecurityError'); }
     focus() {}
@@ -6270,15 +6366,85 @@ Object.defineProperty(RemoteWindow.prototype, Symbol.toStringTag, { value: 'Wind
 function remoteWindow(kind, el) {
     if (kind === 2) {
         let r = REMOTES.get(el);
-        if (!r) REMOTES.set(el, r = new RemoteWindow(REMOTE_TOKEN, 2, el));
+        if (!r) REMOTES.set(el, r = wrapRemote(new RemoteWindow(REMOTE_TOKEN, 2, el)));
         return r;
     }
     const key = kind === 0 || FRAME_DEPTH === 1 ? PARENT_KEY : TOP_KEY;
     let r = REMOTES.get(key);
-    if (!r) REMOTES.set(key, r = new RemoteWindow(REMOTE_TOKEN, kind, null));
+    if (!r) REMOTES.set(key, r = wrapRemote(new RemoteWindow(REMOTE_TOKEN, kind, null)));
     return r;
 }
+// The cross-origin window surface: another frame's window is a RemoteWindow whose own
+// properties are reachable, plus the realm's intrinsics — bot-detection probes compare
+// `otherWindow.JSON` / Math / Date across frames, and an undefined hole there is fatal
+// to them (reCAPTCHA then calls methods on the hole). Everything else reads undefined.
+const REMOTE_GLOBALS = new Set(['JSON', 'Math', 'Date', 'Object', 'Array', 'String', 'Number', 'Boolean', 'RegExp',
+    'Error', 'TypeError', 'RangeError', 'SyntaxError', 'EvalError', 'URIError', 'AggregateError', 'Promise', 'Reflect',
+    'Proxy', 'Symbol', 'Map', 'Set', 'WeakMap', 'WeakSet', 'WeakRef', 'ArrayBuffer', 'DataView', 'Int8Array', 'Uint8Array',
+    'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array',
+    'BigInt', 'BigInt64Array', 'BigUint64Array', 'Intl', 'TextEncoder', 'TextDecoder', 'URL', 'URLSearchParams', 'atob',
+    'btoa', 'crypto', 'performance', 'navigator', 'screen', 'isNaN', 'isFinite', 'parseInt', 'parseFloat',
+    'encodeURI', 'encodeURIComponent', 'decodeURI', 'decodeURIComponent']);
+function wrapRemote(w) {
+    return new Proxy(w, {
+        get(t, k, r) {
+            if (typeof k === 'symbol' || k in t) return Reflect.get(t, k, r);
+            if (REMOTE_GLOBALS.has(k) && G[k] !== undefined) return G[k];
+            // anything else is not reachable from this realm: undefined, not a throw (a
+            // throw here breaks widgets that probe `frame[name]` while they set up)
+            return undefined;
+        },
+        has(t, k) { return k in t; },
+        set(t, k, v) { return Reflect.set(t, k, v, t); }
+    });
+}
+// Another window's `frames`: a frame that looks itself up by name in an ancestor
+// (parent.frames[window.name], which is how reCAPTCHA's bframe finds its own window)
+// gets this realm's window; everything else is not reachable from here.
+function framesRemote(w) {
+    if (!w._frames) hidden(w, '_frames', new Proxy({}, {
+        get(t, k) {
+            if (typeof k === 'symbol') return undefined;
+            if (k === 'length') return 0;
+            if (FRAME_NAME && String(k) === FRAME_NAME) return G;
+            return undefined;
+        },
+        has(t, k) { return typeof k === 'string'; }
+    }));
+    return w._frames;
+}
 const PARENT_KEY = {}, TOP_KEY = {};
+// ---- MessagePort transfer across frames ------------------------------------------------
+// A port cannot cross a realm boundary (separate heaps), so the far side gets a proxy and
+// both ends talk through the same frame-message channel. reCAPTCHA v2's anchor handshake is
+// exactly this (postMessage("recaptcha-setup", [port])); dropping the transfer list left the
+// widget without a port, so it timed out and fell back to an image challenge.
+const XPORT = new Map();          // id -> local end: the peer that stayed here, or a proxy
+let XPORT_N = 0;
+const XFER_TAG = '__okai_xfer__', XDATA_TAG = '__okai_xdata__', PORT_TAG = '__okai_port__', PDATA_TAG = '__okai_pdata__';
+function xportLocal(port, dest) {
+    const peer = port._peer;              // the end that stays in this realm
+    if (!peer) return null;
+    const id = 'x' + (++XPORT_N);
+    hidden(port, '_detached', true);      // the transferred end belongs to the far side now
+    hidden(peer, '_remoteId', id);
+    hidden(peer, '_remoteSource', dest);
+    XPORT.set(id, peer);
+    return id;
+}
+function xportProxy(id, source) {
+    const p = new MessagePort(PORT_TOKEN);
+    hidden(p, '_remoteId', id);
+    hidden(p, '_remoteSource', source);
+    XPORT.set(id, p);
+    return p;
+}
+function xportDeliver(id, d) {
+    const p = XPORT.get(id);
+    if (!p || p._closed) return;
+    p._q.push(d);
+    p._kick();
+}
 // structured clone across realms: a tagged JSON text
 function xser(v) {
     let budget = 20000;
@@ -6337,12 +6503,27 @@ function xdes(text) {
 function onFrameMessage(data, fromOrigin, targetOrigin, srcKind, srcEl) {
     const own = location.origin;
     if (targetOrigin !== '*' && targetOrigin !== own) return;           // addressed to another origin: dropped, as a browser does
-    let v;
-    try { v = xdes(data); } catch (e) { dispatch(G, new MessageEvent('messageerror', { origin: fromOrigin })); return; }
+    // a cross-frame message is dispatched by the user agent, so isTrusted must be true:
+    // widget scripts (Cloudflare Turnstile) drop untrusted messages outright
+    const mk = (type, init) => { const e = new MessageEvent(type, init); hidden(e, 'isTrusted', true); return e; };
+    let v, ports = [];
+    try { v = xdes(data); } catch (e) { dispatch(G, mk('messageerror', { origin: fromOrigin })); return; }
     const source = srcKind === 2 && srcEl ? remoteWindow(2, srcEl) : remoteWindow(0, null);
-    dispatch(G, new MessageEvent('message', { data: v, origin: fromOrigin, source }));
+    if (v && typeof v === 'object' && !Array.isArray(v)) {
+        if (Array.isArray(v[XFER_TAG])) {                       // transferred MessagePorts
+            for (const id of v[XFER_TAG]) ports.push(xportProxy(String(id), source));
+            v = v[XDATA_TAG];
+        } else if (typeof v[PORT_TAG] === 'string') {           // a message on a transferred port
+            xportDeliver(v[PORT_TAG], v[PDATA_TAG]);
+            return;
+        }
+    }
+    dispatch(G, mk('message', { data: v, origin: fromOrigin, source, ports }));
 }
-accessor(HTMLIFrameElement.prototype, 'contentWindow', function () { return this.isConnected && this.getAttribute('src') ? remoteWindow(2, this) : null; });
+// contentWindow exists as soon as the element does (a browser creates the WindowProxy
+// before insertion); widget scripts capture it at render time, so returning null for a
+// detached iframe leaves them holding null and they drop every reply
+accessor(HTMLIFrameElement.prototype, 'contentWindow', function () { return remoteWindow(2, this); });
 
 // ---------------------------------------------------------------- IndexedDB (in memory, per origin, gone when the tab closes)
 // Databases live in this realm. Transactions run their requests in order on timer ticks and finish (complete / abort) when
@@ -7141,10 +7322,28 @@ Object.defineProperty(G, 'WebAssembly', { value: WebAssemblyNS, writable: true, 
 function Window() { illegal(); }
 Window.prototype = Object.create(EventTarget.prototype, { constructor: { value: Window, writable: true, configurable: true } });
 Object.setPrototypeOf(Window, EventTarget);
+// window.frames: indexed and named access to this document's <iframe>s (window.frames[0],
+// window.frames['name']) — reCAPTCHA's client posts to its bframe through it, and a plain
+// object made the lookup undefined so the widget never talked to its challenge frame.
+const framesIndex = () => document.querySelectorAll('iframe');
+const framesHandler = {
+    get(t, k) {
+        if (typeof k === 'symbol') return G[k];
+        if (k === 'length') return framesIndex().length;
+        if (/^\d+$/.test(String(k))) { const el = framesIndex()[+k]; return el ? el.contentWindow : undefined; }
+        for (const el of framesIndex()) if (el.getAttribute('name') === String(k)) return el.contentWindow;
+        for (const el of framesIndex()) if (el.id === String(k)) return el.contentWindow;
+        return G[k];
+    },
+    has(t, k) { return typeof k === 'string'; },
+    getOwnPropertyDescriptor(t, k) { return { configurable: true, enumerable: true, value: framesHandler.get(t, k) }; },
+    ownKeys() { const a = []; for (let i = 0; i < framesIndex().length; i++) a.push(String(i)); return a; }
+};
+const framesProxy = new Proxy({}, framesHandler);
 const win = {
-    window: G, self: G, globalThis: G, top: G, parent: G, frames: G, opener: null, frameElement: null, closed: false,
+    window: G, self: G, globalThis: G, top: G, parent: G, frames: framesProxy, opener: null, frameElement: null, closed: false,
     document, location, history, navigator, screen, performance, console, crypto, localStorage, sessionStorage,
-    customElements: new CustomElementRegistry(), length: 0, name: '', status: '', origin: location.origin,
+    customElements: new CustomElementRegistry(), length: 0, name: FRAME_NAME, status: '', origin: location.origin,
     isSecureContext: /^https:/.test(W.docURL()), crossOriginIsolated: false, devicePixelRatio: 1,
     visualViewport: null, speechSynthesis: undefined,
     trustedTypes, TrustedTypePolicy, TrustedTypePolicyFactory, TrustedHTML, TrustedScript, TrustedScriptURL,

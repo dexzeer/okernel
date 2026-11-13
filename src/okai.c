@@ -1487,6 +1487,7 @@ static void tab_load_html(int id, int tab, const char* html, int len, const char
     if (!T->doc) T->doc = wdoc_new();
     if (!T->doc) { serial_puts("[okai] out of memory (wdoc_new)\n"); return; }
     wdoc_set_frame(T->doc, slot_is_frame(tab) ? T->frame_depth : 0);     // window.parent / window.top exist inside <iframe>s
+    wdoc_set_frame_name(T->doc, slot_is_frame(tab) ? T->frame_name : "");   // window.name: a frame looks itself up as parent.frames[name]
     wdoc_set_scripting(T->doc, scripts);
     T->js_next_tick = 0;
     T->js_scroll_evt = 0;
@@ -1946,7 +1947,7 @@ static void frames_sync(int bi, int slot) {
         F->is_https = url_is_https(F->url);
         keep[s] = 1;
         made++;
-        serial_printf("[okai] frame %d: %s (in slot %d, node %d, %dx%d)\n", s, F->url, slot, n, F->fw, F->fh);
+        serial_printf("[okai] frame %d: %s (in slot %d, node %d, %dx%d, name=\"%s\")\n", s, F->url, slot, n, F->fw, F->fh, F->frame_name);
     }
     for (int s = OKAI_MAX_TABS; s < OKAI_SLOTS; s++)
         if (b->tabs[s].frame_used && b->tabs[s].parent_slot == slot && !keep[s]) {
