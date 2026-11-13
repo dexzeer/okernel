@@ -607,9 +607,11 @@ void wgl_fs_run(struct gl_prog* p, struct wgl_execs* e, const float* udata, cons
     e->ubof = ubof;
     e->uboi = uboi;
     e->consts = p->fir->consts;
+    // the rasterizer hands fc/pcd lane-major (fc[lane*4 + component]); the SPEC registers
+    // are component-major (sp[which][component*nl + lane], see the WGS_SPEC fetch above)
     for (int l = 0; l < 4; l++) {
-        for (int c = 0; c < 4; c++) e->sp[0][c * 4 + l] = fc[c * 4 + l];
-        for (int c = 0; c < 2; c++) e->sp[1][c * 4 + l] = pcd[c * 4 + l];
+        for (int c = 0; c < 4; c++) e->sp[0][c * 4 + l] = fc[l * 4 + c];
+        for (int c = 0; c < 2; c++) e->sp[1][c * 4 + l] = pcd[l * 4 + c];
         e->sp[2][0 * 4 + l] = frontfacing ? 1.0f : 0.0f;
         e->disc[l] = 0;
     }

@@ -298,7 +298,9 @@ void wgl_draw_internal(struct wgl_ctx* c, int mode, int first, int count, int el
             ex->spi[1] = inst;
             float pos[4], psize = 1;
             wgl_vs_run(p, ex, p->udata, p->idata, ubof, uboi, pos, &psize);
-            float* dst = vb + (size_t)vi * vstride;
+            // the assembly indexes vb by the VERTEX value (the element index / first+vi),
+            // not by the walk step — a shared vertex must read back its own shaded data
+            float* dst = vb + (size_t)idx * vstride;
             for (int comp = 0; comp < 4; comp++) dst[comp] = pos[comp];
             for (int s2 = 0; s2 < vslots; s2++)
                 for (int comp = 0; comp < 4; comp++)
@@ -308,7 +310,7 @@ void wgl_draw_internal(struct wgl_ctx* c, int mode, int first, int count, int el
         }
         // primitive assembly + rasterization
         wgl_assemble(c, p, &col[0], natt, &depth, &stencil, vb, vstride, vslots, mode, count,
-                     elements, type, offset, idata8, restart, inst);
+                     first, elements, type, offset, idata8, restart, inst);
     }
 }
 
@@ -547,7 +549,10 @@ static int bary(const float* a, const float* b, const float* c2, float px, float
     lam[1] = ((c2[0] - px) * (a[1] - py) - (c2[1] - py) * (a[0] - px)) / area;
     lam[2] = 1 - lam[0] - lam[1];
     if (lam[0] < 0 || lam[1] < 0 || lam[2] < 0) return 0;
-    // top-left rule (window coords, y down: an edge is top-left if it is horizontal-left or going up)
+    // the point is inside when each edge value has the triangle's sign (the lambdas are
+    // winding-agnostic through the area division); exact-edge pixels (evs == 0) count as
+    // covered — shared-edge pixels of adjacent triangles may double-write, harmless when
+    // opaque and consistent (no gaps)
     float exs[3], eys[3], evs[3];
     float p0[2] = { a[0], a[1] }, p1[2] = { b[0], b[1] }, p2[2] = { c2[0], c2[1] };
     float* P[3] = { p0, p1, p2 };
@@ -557,8 +562,7 @@ static int bary(const float* a, const float* b, const float* c2, float px, float
         exs[k] = B[0] - A[0];
         eys[k] = B[1] - A[1];
         evs[k] = exs[k] * (py - A[1]) - eys[k] * (px - A[0]);
-        int top = eys[k] > 0 || (eys[k] == 0 && exs[k] < 0);
-        if (evs[k] < 0 || (evs[k] == 0 && !top)) return 0;
+        if (evs[k] * area < 0) return 0;
     }
     return 1;
 }
@@ -584,7 +588,7 @@ static void fs_tri(struct pxstate* ps, struct gl_prog* p, struct wgl_execs* ex,
     float psize = vb[(size_t)idx3[0] * vstride + 4 + vslots * 4];
     for (int qy = y0; qy < y1; qy += 2) {
         for (int qx = x0; qx < x1; qx += 2) {
-            float fc[16], pcd[8], outc[WGL_MAX_ATTS * 16], outd[4];
+            float fc[16], pcd[16], outc[WGL_MAX_ATTS * 16], outd[4];
             int cover[4] = { 0, 0, 0, 0 };
             float lam[4][3];
             for (int l = 0; l < 4; l++) {
@@ -598,8 +602,7 @@ static void fs_tri(struct pxstate* ps, struct gl_prog* p, struct wgl_execs* ex,
                 float iw2 = vb[(size_t)idx3[2] * vstride + 4 + vslots * 4 + 1];
                 float wc = lam[l][0] / iw0 + lam[l][1] / iw1 + lam[l][2] / iw2;
                 float inv = 1.0f / (wc > 1e-12f ? wc : 1e-12f);
-                lam[l][3] = inv;   // pass product through for interp_lane
-                // interp_lane expects lam[3] = Σ λi*iwi; we want Σ λi*iwi:
+                // interp_lane expects lam[3] = Σ λi*iwi
                 float prod = lam[l][0] * iw0 + lam[l][1] * iw1 + lam[l][2] * iw2;
                 float l4[4] = { lam[l][0], lam[l][1], lam[l][2], prod };
                 int idx3c[3] = { idx3[0], idx3[1], idx3[2] };
@@ -608,11 +611,14 @@ static void fs_tri(struct pxstate* ps, struct gl_prog* p, struct wgl_execs* ex,
                 float zaff = lam[l][0] * v0[2] + lam[l][1] * v1[2] + lam[l][2] * v2[2];
                 float dr0 = c->depthrange[0], dr1 = c->depthrange[1];
                 fc[l * 4 + 0] = px;
-                fc[l * 4 + 1] = py;
-                fc[l * 4 + 2] = (dr1 - dr0) * zaff + dr0;
+                fc[l * 4 + 1] = (float)ps->col[0].h - py;   // GL gl_FragCoord.y runs bottom-up
+                // gl_FragCoord.z is WINDOW depth: NDC z maps through [0,1] (near/far = 0/1)
+                // and then depthRange — the same value the depth test compares against
+                fc[l * 4 + 2] = (dr1 - dr0) * (zaff * 0.5f + 0.5f) + dr0;
                 fc[l * 4 + 3] = wc;
                 pcd[l * 4 + 0] = 0.5f / psize;
                 pcd[l * 4 + 1] = 0.5f / psize;
+                pcd[l * 4 + 2] = pcd[l * 4 + 3] = 0;
             }
             int anyc = cover[0] | cover[1] | cover[2] | cover[3];
             if (!anyc) continue;
@@ -621,8 +627,10 @@ static void fs_tri(struct pxstate* ps, struct gl_prog* p, struct wgl_execs* ex,
             for (int l = 0; l < 4; l++) {
                 if (!cover[l]) continue;
                 int x = qx + (l & 1), y = qy + (l >> 1);
-                if (c->cap_scissor && (x < c->scissor[0] || y < c->scissor[1] ||
-                    x >= c->scissor[0] + c->scissor[2] || y >= c->scissor[1] + c->scissor[3])) continue;
+                // GL scissor y runs bottom-up: flip into row space
+                int sy0 = ps->col[0].h - c->scissor[1] - c->scissor[3], sy1 = ps->col[0].h - c->scissor[1];
+                if (c->cap_scissor && (x < c->scissor[0] || y < sy0 ||
+                    x >= c->scissor[0] + c->scissor[2] || y >= sy1)) continue;
                 if (disc & (1 << l)) continue;
                 if (!pixel_ds(ps, x, y, fc[l * 4 + 2], front)) continue;
                 if (c->q_any && c->q_any->active) c->q_any->result = 1;
@@ -650,8 +658,9 @@ static void fs_line(struct pxstate* ps, struct gl_prog* p, struct wgl_execs* ex,
         int x = (int)floorf(v0[0] + dx * t);
         int y = (int)floorf(v0[1] + dy * t);
         if (x < 0 || y < 0 || x >= ps->col[0].w || y >= ps->col[0].h) continue;
-        if (c->cap_scissor && (x < c->scissor[0] || y < c->scissor[1] ||
-            x >= c->scissor[0] + c->scissor[2] || y >= c->scissor[1] + c->scissor[3])) continue;
+        int sy0 = ps->col[0].h - c->scissor[1] - c->scissor[3], sy1 = ps->col[0].h - c->scissor[1];
+        if (c->cap_scissor && (x < c->scissor[0] || y < sy0 ||
+            x >= c->scissor[0] + c->scissor[2] || y >= sy1)) continue;
         float iw0 = vb[(size_t)idx2[0] * vstride + 4 + vslots * 4 + 1];
         float iw1 = vb[(size_t)idx2[1] * vstride + 4 + vslots * 4 + 1];
         float lam0 = 1 - t, lam1 = t;
@@ -662,13 +671,13 @@ static void fs_line(struct pxstate* ps, struct gl_prog* p, struct wgl_execs* ex,
         float l4[4] = { lam0, lam1, 0, prod };
         for (int l = 0; l < 4; l++) interp_lane(ex, vb, vstride, vslots, pflat, idx3c, l4, l);
         float zaff = lam0 * v0[2] + lam1 * v1[2];
-        float fc[16], pcd[8], outc[WGL_MAX_ATTS * 16], outd[4];
+        float fc[16], pcd[16], outc[WGL_MAX_ATTS * 16], outd[4];
         for (int l = 0; l < 4; l++) {
             fc[l * 4 + 0] = x + 0.5f;
-            fc[l * 4 + 1] = y + 0.5f;
-            fc[l * 4 + 2] = (c->depthrange[1] - c->depthrange[0]) * zaff + c->depthrange[0];
+            fc[l * 4 + 1] = (float)ps->col[0].h - y - 0.5f;
+            fc[l * 4 + 2] = (c->depthrange[1] - c->depthrange[0]) * (zaff * 0.5f + 0.5f) + c->depthrange[0];
             fc[l * 4 + 3] = wc;
-            pcd[l * 4] = pcd[l * 4 + 1] = 0;
+            pcd[l * 4] = pcd[l * 4 + 1] = pcd[l * 4 + 2] = pcd[l * 4 + 3] = 0;
         }
         int dw, disc;
         wgl_fs_run(p, ex, p->udata, p->idata, c->ubof, (const int*)c->ubof, fc, pcd, front, outc, outd, &dw, &disc);
@@ -695,9 +704,10 @@ static void fs_point(struct pxstate* ps, struct gl_prog* p, struct wgl_execs* ex
         for (int dx = -half; dx < half; dx++) {
             int x = cx2 + dx, y = cy2 + dy;
             if (x < 0 || y < 0 || x >= ps->col[0].w || y >= ps->col[0].h) continue;
-            if (c->cap_scissor && (x < c->scissor[0] || y < c->scissor[1] ||
-                x >= c->scissor[0] + c->scissor[2] || y >= c->scissor[1] + c->scissor[3])) continue;
-            float fc[16], pcd[8], outc[WGL_MAX_ATTS * 16], outd[4];
+            int sy0 = ps->col[0].h - c->scissor[1] - c->scissor[3], sy1 = ps->col[0].h - c->scissor[1];
+            if (c->cap_scissor && (x < c->scissor[0] || y < sy0 ||
+                x >= c->scissor[0] + c->scissor[2] || y >= sy1)) continue;
+            float fc[16], pcd[16], outc[WGL_MAX_ATTS * 16], outd[4];
             float zaff = v0[2];
             float wc = 1.0f / (vb[(size_t)idx * vstride + 4 + vslots * 4 + 1]);
             for (int l = 0; l < 4; l++) {
@@ -705,11 +715,12 @@ static void fs_point(struct pxstate* ps, struct gl_prog* p, struct wgl_execs* ex
                 float l4[4] = { 1, 0, 0, 1 };
                 interp_lane(ex, vb, vstride, vslots, pflat, idx3c, l4, l);
                 fc[l * 4 + 0] = x + 0.5f;
-                fc[l * 4 + 1] = y + 0.5f;
-                fc[l * 4 + 2] = (c->depthrange[1] - c->depthrange[0]) * zaff + c->depthrange[0];
+                fc[l * 4 + 1] = (float)ps->col[0].h - y - 0.5f;
+                fc[l * 4 + 2] = (c->depthrange[1] - c->depthrange[0]) * (zaff * 0.5f + 0.5f) + c->depthrange[0];
                 fc[l * 4 + 3] = wc;
                 pcd[l * 4 + 0] = (dx + half) / psize;
                 pcd[l * 4 + 1] = (dy + half) / psize;
+                pcd[l * 4 + 2] = pcd[l * 4 + 3] = 0;
             }
             int dw, disc;
             wgl_fs_run(p, ex, p->udata, p->idata, c->ubof, (const int*)c->ubof, fc, pcd, front, outc, outd, &dw, &disc);
@@ -765,7 +776,9 @@ static void project(struct wgl_ctx* c, const float* clip, struct primv* pv) {
     float iw = clip[3] != 0 ? 1.0f / clip[3] : 0;
     float nx = clip[0] * iw, ny = clip[1] * iw, nz = clip[2] * iw;
     pv->x = (nx * 0.5f + 0.5f) * c->vp[2] + c->vp[0];
-    pv->y = (ny * 0.5f + 0.5f) * c->vp[3] + c->vp[1];
+    // storage rows run top-down while GL window y runs bottom-up: flip here so NDC +y
+    // lands at the top of the image (row 0), like a real GL framebuffer
+    pv->y = c->vp[1] + c->vp[3] * (1.0f - (ny * 0.5f + 0.5f));
     pv->z = nz;
     pv->iw = iw;
     pv->wc = clip[3];
@@ -780,7 +793,7 @@ static void emit_point(struct wgl_ctx* c, struct gl_prog* p, struct wgl_execs* e
 
 void wgl_assemble(struct wgl_ctx* c, struct gl_prog* p, struct ratt* col, int natt,
                   struct ratt* depth, struct ratt* stencil, const float* vb, int vstride,
-                  int vslots, int mode, int count, int elements, int type, size_t offset,
+                  int vslots, int mode, int count, int first, int elements, int type, size_t offset,
                   const uint8_t* idata8, unsigned restart, int inst) {
     struct pxstate ps;
     ps.c = c;
@@ -807,7 +820,7 @@ void wgl_assemble(struct wgl_ctx* c, struct gl_prog* p, struct ratt* col, int na
             else if (type == 0x1405) { uint32_t s; memcpy(&s, e8 + (size_t)i * 4, 4); idxv = (int)s; }
             else { idxv = e8[i]; }
         } else {
-            idxv = i;
+            idxv = first + i;
         }
         if ((unsigned)idxv == restart) {
             pi = 0;
@@ -884,10 +897,11 @@ static void emit_tri(struct wgl_ctx* c, struct gl_prog* p, struct wgl_execs* ex,
     if (n < 3) return;
     struct primv pv[8];
     for (int k = 0; k < n && k < 8; k++) project(c, clipped + (size_t)k * stride, &pv[k]);
-    // winding from the first triangle (window coords; project() keeps the NDC orientation,
-    // so the sign here matches GL window-space winding: CCW (area > 0) is the default front)
+    // winding from the first triangle. The storage flips y (row 0 = top), so a GL window-space
+    // CCW (front, default frontFace) triangle has NEGATIVE row-space area here.
     float area = (pv[1].x - pv[0].x) * (pv[2].y - pv[0].y) - (pv[1].y - pv[0].y) * (pv[2].x - pv[0].x);
-    int front = (area > 0) == (c->frontface == 0x0901);
+    int gl_ccw = area < 0;
+    int front = (c->frontface == 0x1902) ? !gl_ccw : gl_ccw;   // 0x0901 CCW (default), 0x1902 CW
     if (c->cap_cull) {
         if ((c->cullface == 0x0405 && !front) || (c->cullface == 0x0404 && front)) return;
     }

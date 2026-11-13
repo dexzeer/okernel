@@ -464,7 +464,7 @@ void wgl_draw_internal(struct wgl_ctx* c, int mode, int first, int count, int el
                        size_t offset, int icount);
 void wgl_assemble(struct wgl_ctx* c, struct gl_prog* p, struct ratt* col, int natt,
                   struct ratt* depth, struct ratt* stencil, const float* vb, int vstride,
-                  int vslots, int mode, int count, int elements, int type, size_t offset,
+                  int vslots, int mode, int count, int first, int elements, int type, size_t offset,
                   const uint8_t* idata8, unsigned restart, int inst);
 void wgl_draw_elements(struct wgl_ctx* c, int mode, int count, int type, size_t offset);
 void wgl_draw_arrays_inst(struct wgl_ctx* c, int mode, int first, int count, int icount);

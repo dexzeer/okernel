@@ -839,8 +839,9 @@ void wgl_read_pixels(struct wgl_ctx* c, int x, int y, int w, int h, int fmt, int
     int rowstride = w * bpp;
     rowstride = (rowstride + align - 1) / align * align;
     for (int j = 0; j < h; j++) {
-        int sy = y + j;
-        if (sy < 0 || sy >= r.h) continue;
+        // GL reads bottom-up; the storage rows run top-down — flip
+        int sy = r.h - 1 - (y + j);
+        if (y + j < 0 || y + j >= r.h) continue;
         uint8_t* row = out + (size_t)j * rowstride;
         for (int i = 0; i < w; i++) {
             int sx = x + i;
@@ -891,9 +892,10 @@ void wgl_blit(struct wgl_ctx* c, int sx0, int sy0, int sx1, int sy1, int dx0, in
             }
             if (sxi < 0 || syi < 0 || sxi >= s0.w || syi >= s0.h) continue;
             if (txi < 0 || tyi < 0 || txi >= d0.w || tyi >= d0.h) continue;
+            // both rects are in GL window coords (y bottom-up); the storage rows run top-down
             float v[4];
-            wgl_texel_fetch(s0.fmt, s0.data, s0.w, s0.h, 1, sxi, syi, 0, v);
-            wgl_texel_put(d0.fmt, d0.data + ((size_t)tyi * d0.w + txi) * wgl_fmt_tab[d0.fmt].bytes, v);
+            wgl_texel_fetch(s0.fmt, s0.data, s0.w, s0.h, 1, sxi, s0.h - 1 - syi, 0, v);
+            wgl_texel_put(d0.fmt, d0.data + ((size_t)(d0.h - 1 - tyi) * d0.w + txi) * wgl_fmt_tab[d0.fmt].bytes, v);
         }
     }
     (void)mask; (void)filter;

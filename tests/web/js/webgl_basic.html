@@ -49,6 +49,45 @@ t('main', function () {
     // the varying gradient rises toward the top vertex (a_pos.y 0.8 -> g = 0.9)
     var g45 = px[(45 * 64 + 32) * 4 + 1], g10 = px[(10 * 64 + 32) * 4 + 1];
     s.push('grad=' + (g45 > g10 + 60 ? 'yes' : 'no'));
+    // gl_FragCoord / gl_PointCoord: fragment specials are per-lane values held in
+    // component-major registers; a lane/component transpose shows up immediately here
+    function prog(vsrc, fsrc) {
+        var v = gl.createShader(gl.VERTEX_SHADER); gl.shaderSource(v, vsrc); gl.compileShader(v);
+        var f = gl.createShader(gl.FRAGMENT_SHADER); gl.shaderSource(f, fsrc); gl.compileShader(f);
+        var p = gl.createProgram(); gl.attachShader(p, v); gl.attachShader(p, f); gl.linkProgram(p);
+        return p;
+    }
+    var p2 = prog("#version 300 es\nin vec2 a_p;\nvoid main() { gl_Position = vec4(a_p, 0.0, 1.0); }\n",
+                  "#version 300 es\nprecision mediump float;\nout vec4 o;\nvoid main() { o = vec4(gl_FragCoord.x / 64.0, gl_FragCoord.y / 64.0, 0.0, 1.0); }\n");
+    s.push('p2=' + (gl.getProgramParameter(p2, gl.LINK_STATUS) ? 'ok' : 'fail:' + gl.getProgramInfoLog(p2).slice(0, 60)));
+    gl.useProgram(p2);
+    var vbo2 = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo2);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 3,-1, -1,3]), gl.STATIC_DRAW);
+    var a2 = gl.getAttribLocation(p2, 'a_p');
+    gl.enableVertexAttribArray(a2);
+    gl.vertexAttribPointer(a2, 2, gl.FLOAT, false, 8, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    var fc = new Uint8Array(64 * 64 * 4);
+    gl.readPixels(0, 0, 64, 64, gl.RGBA, gl.UNSIGNED_BYTE, fc);
+    // window (10,50): gl_FragCoord = (10.5, 50.5) -> r = 42, g = 201 (window y is bottom-up)
+    var fi = (50 * 64 + 10) * 4;
+    s.push('frag=' + fc[fi] + ',' + fc[fi + 1]);
+    s.push('fragok=' + (Math.abs(fc[fi] - 42) <= 3 && Math.abs(fc[fi + 1] - 201) <= 3 ? 'yes' : 'no'));
+    // point sprite: gl_PointCoord runs (0,0) at the sprite's upper-left in window
+    // coordinates, so it grows downward on screen
+    var p3 = prog("#version 300 es\nvoid main() { gl_Position = vec4(0.0, 0.0, 0.0, 1.0); gl_PointSize = 32.0; }\n",
+                  "#version 300 es\nprecision mediump float;\nout vec4 o;\nvoid main() { o = vec4(gl_PointCoord, 0.0, 1.0); }\n");
+    gl.useProgram(p3);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.drawArrays(gl.POINTS, 0, 1);
+    var pc = new Uint8Array(64 * 64 * 4);
+    gl.readPixels(0, 0, 64, 64, gl.RGBA, gl.UNSIGNED_BYTE, pc);
+    var pix = (31 * 64 + 47) * 4;   // (47,31): right edge of the sprite, middle row
+    var piy = (16 * 64 + 32) * 4;   // (32,16): bottom edge (window y), middle column
+    s.push('pt=' + pc[pix] + ',' + pc[piy + 1] + ',' + pc[pix + 3]);
+    s.push('ptok=' + (Math.abs(pc[pix] - 247) <= 3 && Math.abs(pc[piy + 1] - 247) <= 3 && pc[pix + 3] === 255 ? 'yes' : 'no'));
     function pxi(x, y) { var i = (y * 64 + x) * 4; return px[i] + ',' + px[i + 1] + ',' + px[i + 2]; }
     s.push('row45=' + pxi(16, 45) + ' ' + pxi(32, 45) + ' ' + pxi(48, 45));
     s.push('row10=' + pxi(32, 10) + ' ' + pxi(28, 10));
@@ -56,7 +95,8 @@ t('main', function () {
 });
 var all = out.join(' ');
 var ok = /vs=ok/.test(all) && /fs=ok/.test(all) && /link=ok/.test(all) &&
-         /pxok=yes/.test(all) && /grad=yes/.test(all) && /corner=255/.test(all) && /aloc=0/.test(all);
+         /pxok=yes/.test(all) && /grad=yes/.test(all) && /corner=255/.test(all) && /aloc=0/.test(all) &&
+         /p2=ok/.test(all) && /fragok=yes/.test(all) && /ptok=yes/.test(all);
 document.getElementById('out').textContent = 'WEBGL ' + all + ' RESULT ' + (ok ? 'ALLPASS' : 'FAIL');
 console.log('WEBGL ' + all);
 console.log('RESULT ' + (ok ? 'ALLPASS' : 'FAIL ' + all));

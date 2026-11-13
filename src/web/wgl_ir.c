@@ -97,6 +97,7 @@ struct gstor {
     int reg;             // base (TEMP reg / UNI float idx / VARY slot)
     int idxreg;          // -1 or int temp holding the dynamic index
     int iscale;          // TEMP: registers per element; UNI/CONST: floats per element
+    int swiz;            // FIELDSEL swizzle stash (full 8 bits, parse_swz low byte); 0 identity
 };
 struct lframe { char name[64]; struct gstor st; };
 #define LMAXFR 512
@@ -1305,11 +1306,16 @@ static struct vref lower_ctor(struct lctx* c, struct gnode* n) {
     struct gnode* arg = n->c1;
     while (arg && filled < dim) {
         struct vref v = lower_expr(c, arg);
+        if (v.t.base != t.base) conv_base(c, &v, t.base);   // convert once, before the operand copy below
         int comps = gt_ncomp(&v.t);
+        // a scalar argument occupies ONE lane of its register: broadcast lane 0 into
+        // every destination component it fills (reading comp 1..3 of a scalar temp
+        // reads whatever else that register holds)
+        int scalar = v.t.dim <= 1 && !v.t.cols && !v.t.is_array;
         for (int q = 0; q < comps && filled < dim; q++, filled++) {
             gl_opnd sv = v.o;
-            if (v.t.dim > 1 || v.t.cols) sv.swiz = (uint8_t)SWIZ(q % 4, q % 4, q % 4, q % 4);
-            if (v.t.base != t.base) conv_base(c, &v, t.base);
+            int lane = scalar ? 0 : q % 4;
+            sv.swiz = (uint8_t)SWIZ(lane, lane, lane, lane);
             em(c, OP_MOV, 1 << filled, OT(base), sv, O(0, 0, 0), O(0, 0, 0), 0);
         }
         arg = arg->next;
@@ -1455,9 +1461,10 @@ static int lower_lval(struct lctx* c, struct gnode* n, struct gstor* out) {
         *out = base;
         out->t = base.t;
         out->t.dim = (uint8_t)cnt;
-        // record swizzle in st.reg negative space: we stash the swiz in iscale? no — store the
-        // destination swizzle in t.prec (unused for storage): dest swizzle applied at write time
-        out->t.prec = (uint8_t)(0x80 | (sw & 0x7F));
+        // stash the destination swizzle (full 8 bits) + named-lane count beside the storage;
+        // applied at write time
+        out->t.prec = (uint8_t)(0x80 | cnt);
+        out->swiz = sw & 0xFF;
         return 1;
     }
     case GN_INDEX: {
@@ -1530,27 +1537,18 @@ static struct gtype t_scalar_of(int base) {
 static void store_to(struct lctx* c, struct gstor* st, gl_opnd src, struct gtype* vt) {
     int comps = st->t.cols ? 4 : (st->t.dim ? st->t.dim : 1);
     if (st->t.prec & 0x80) {
-        // swizzled vector write (from FIELDSEL): lanes from prec bits
-        int sw = st->t.prec & 0x7F;
-        int cnt = 0;
-        for (int i = 0; i < 4; i++) if (((sw >> (2 * i)) & 3) != ((sw >> (2 * ((i + 1) % 4))) & 3) || i == 0) { }
-        // count = number of set positions stored in low nibbles pattern; recompute from swiz:
-        // we stored sw with count in high nibble? parse_swz returns count<<8; prec kept 7 bits —
-        // recompute count by scanning distinct lanes
-        cnt = 1;
-        int l0 = sw & 3;
-        for (int i = 1; i < 4; i++) { if (((sw >> (2 * i)) & 3) != l0) cnt++; else break; }
+        // swizzled vector write (from FIELDSEL): full 8-bit swiz stashed in st->swiz,
+        // the named-lane count in the high bits of the stashed parse_swz value
+        int sw = st->swiz;
+        int cnt = st->t.prec & 7;
         gl_opnd d = gopnd(st, 0, st->idxreg);
         d.swiz = (uint8_t)sw;
-        int wm = 0;
-        for (int i = 0; i < cnt && i < comps; i++) wm |= 1 << i;
         // write: component i of src goes to lane sel_i of dst
-        for (int i = 0; i < cnt; i++) {
+        for (int i = 0; i < cnt && i < comps; i++) {
             gl_opnd sc = src;
             sc.swiz = (uint8_t)SWIZ(i % 4, i % 4, i % 4, i % 4);
             em(c, OP_MOV, 1 << ((sw >> (2 * i)) & 3), d, sc, O(0, 0, 0), O(0, 0, 0), 0);
         }
-        (void)wm;
         return;
     }
     if (st->t.prec & 0x40) {
@@ -1862,9 +1860,8 @@ static struct vref lower_expr(struct lctx* c, struct gnode* n) {
             out.lval = 1;
             out.st = base;
             if ((base.t.prec & 0x80) && !base.t.cols) {
-                int sw = base.t.prec & 0x7F;
                 gl_opnd o = out.o;
-                o.swiz = (uint8_t)sw;
+                o.swiz = (uint8_t)(base.swiz & 0xFF);
                 out.o = o;
                 int ps = parse_swz(n->name, 4);
                 out.t.dim = (uint8_t)(ps >> 8);
@@ -1884,7 +1881,7 @@ static struct vref lower_expr(struct lctx* c, struct gnode* n) {
             int r = tnew(c);
             unsigned wm = (unsigned)((1u << cnt) - 1);
             gl_opnd so = b.o;
-            so.swiz = (uint8_t)(sw & 0x7F);
+            so.swiz = (uint8_t)sw;
             em(c, OP_MOV, wm, OT(r), so, O(0, 0, 0), O(0, 0, 0), 0);
             out.o = OT(r);
             out.t = b.t;
@@ -2281,6 +2278,8 @@ int wgl_lower(struct gl_ast* va, struct gl_ast* fa, struct gl_prog* p, char* log
         st.t = tfloat();
         st.space = WGS_TEMP;
         st.reg = c.psize_reg;
+        st.idxreg = -1;          // no dynamic index (0 would index int register 0)
+        st.iscale = 1;
         bind(&c, "gl_PointSize", st);
     }
     for (struct gnode* d = va->unit->c1; d; d = d->next) {
@@ -2335,6 +2334,8 @@ int wgl_lower(struct gl_ast* va, struct gl_ast* fa, struct gl_prog* p, char* log
         st.t = tfloat();
         st.space = WGS_TEMP;
         st.reg = tnew(&c);
+        st.idxreg = -1;
+        st.iscale = 1;
         bind(&c, "gl_FragDepth", st);
         c.fdepth_reg = st.reg;
     } else {
@@ -2343,6 +2344,8 @@ int wgl_lower(struct gl_ast* va, struct gl_ast* fa, struct gl_prog* p, char* log
         st.t = tfloat();
         st.space = WGS_TEMP;
         st.reg = tnew(&c);
+        st.idxreg = -1;
+        st.iscale = 1;
         bind(&c, "gl_FragDepth", st);
         c.fdepth_reg = st.reg;
     }
