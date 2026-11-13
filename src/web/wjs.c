@@ -1422,7 +1422,7 @@ struct wjs* wjs_new(struct wdoc* doc) {
     for (int i = 0; i < 2 * WJS_REJ_MAX; i++) js->rej[i] = OJS_UNDEFINED;
     ojsv* hv[] = { &js->hooks, &js->h_msg, &js->h_fhead, &js->h_fdata, &js->h_dispatch, &js->h_ui, &js->h_fetch, &js->h_nextdue, &js->h_rundue, &js->h_frame,
                    &js->h_dcl, &js->h_load, &js->h_script, &js->h_image, &js->h_proto, &js->h_report,
-                   &js->h_mo, &js->h_click, &js->h_ready, &js->h_obs, &js->proto_svg, &js->proto_svgroot,
+                   &js->h_mo, &js->h_click, &js->h_ready, &js->h_obs, &js->h_iframe, &js->proto_svg, &js->proto_svgroot,
                    &js->proto_math, &js->proto_text, &js->proto_comment, &js->proto_doc, &js->proto_frag, &js->proto_xml };
     for (unsigned i = 0; i < sizeof hv / sizeof hv[0]; i++) *hv[i] = OJS_UNDEFINED;
     if (!wjs_grow_nodes(js)) { w_free(js); return 0; }
@@ -1490,7 +1490,8 @@ struct wjs* wjs_new(struct wdoc* doc) {
         { &js->h_dcl, "fireDCL" }, { &js->h_load, "fireLoad" }, { &js->h_script, "scriptEvent" },
         { &js->h_image, "imageEvent" }, { &js->h_proto, "protoFor" }, { &js->h_report, "report" },
         { &js->h_mo, "moChildList" }, { &js->h_click, "dispatchClick" }, { &js->h_ready, "setReady" },
-        { &js->h_obs, "observersCheck" }, { &js->h_msg, "onFrameMessage" }, { &js->h_fhead, "onFetchHead" }, { &js->h_fdata, "onFetchData" } };
+        { &js->h_obs, "observersCheck" }, { &js->h_msg, "onFrameMessage" }, { &js->h_fhead, "onFetchHead" }, { &js->h_fdata, "onFetchData" },
+        { &js->h_iframe, "iframeEvent" } };
     for (unsigned i = 0; i < sizeof hk / sizeof hk[0]; i++) {
         ojsv v = ojs_get(ctx, hooks, hk[i].name);
         if (ojs_is_exception(v)) { ojs_take_exception(ctx); v = OJS_UNDEFINED; }
@@ -1667,6 +1668,20 @@ void wjs_link_event(struct wjs* js, int el, int ok) {
     js->link_ok[js->nlink_q] = (uint8_t)(ok != 0);
     js->nlink_q++;
 }
+
+// <iframe> document completed (or failed): a load/error event on the element. The parent's
+// pages (captcha widgets, lazy embeds) hold their start-up until it fires.
+void wjs_iframe_event(struct wjs* js, int el, int ok) {
+    if (!js || js->dead || el < 0 || !js->d || el >= js->d->nn) return;
+    if (el >= js->node_cap || ojs_is_undefined(js->node_obj[el])) return;   // no script holds the element
+    GUARD(js, );
+    ojsv a[2] = { wjs_wrap(js, el), ojs_bool(ok) };
+    call_hook(js, js->h_iframe, 2, a, TASK_BUDGET_MS);
+    UNGUARD(js);
+}
+
+// whether this realm has fired its window load event (a frame slot's parent is told once)
+int wjs_load_fired(struct wjs* js) { return js ? js->load_fired : 0; }
 
 static void link_events_flush(struct wjs* js) {
     int n = js->nlink_q;

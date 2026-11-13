@@ -1,0 +1,45 @@
+<!doctype html><meta charset="utf-8"><title>recaptcha test</title>
+<body>
+<div id="box"></div>
+<div id="inv"></div>
+<pre id="out">running</pre>
+<script>
+// Google's official reCAPTCHA test site key: https://developers.google.com/recaptcha/docs/faq
+// ("6LeIxAcTAAAAAJcZVRqyHh71UMIEGNQ_MXjiZKhI" — always passes verification)
+var SITEKEY = '6LeIxAcTAAAAAJcZVRqyHh71UMIEGNQ_MXjiZKhI';
+var events = [];
+function note(m) { events.push(m); document.getElementById('out').textContent = 'RECAPTCHA ' + events.join(' | '); }
+
+var s = document.createElement('script');
+s.src = 'https://www.google.com/recaptcha/api.js?onload=rcLoaded&render=explicit';
+s.async = true;
+s.onerror = function () { note('loaderror'); finish(); };
+(document.head || document.documentElement).appendChild(s);
+
+var done = false;
+function finish() {
+    if (done) return;
+    done = true;
+    var api = typeof grecaptcha !== 'undefined' && typeof grecaptcha.render === 'function';
+    var ok = api && /rendered=/.test(events.join(' ')) && /token=/.test(events.join(' ')) && !/loaderror/.test(events.join(' '));
+    console.log('RESULT ' + (ok ? 'ALLPASS' : 'FAIL') + ' RECAPTCHA ' + events.join(' | '));
+    document.getElementById('out').textContent = 'RESULT ' + (ok ? 'ALLPASS' : 'FAIL') + ' RECAPTCHA ' + events.join(' | ');
+}
+
+function rcLoaded() {
+    note('apiloaded');
+    try {
+        // visible checkbox widget: render() must return a widget id
+        var id = grecaptcha.render('box', { sitekey: SITEKEY, callback: function (t) { note('checked=' + (t ? 'yes' : 'no')); finish(); } });
+        note('rendered=' + (typeof id === 'number' ? id : 'no'));
+        // invisible widget: execute() should deliver a token (the test key always passes)
+        var id2 = grecaptcha.render('inv', { sitekey: SITEKEY, size: 'invisible', callback: function (t) { note('token=' + (t && t.length > 20 ? 'yes' : 'no')); finish(); } });
+        setTimeout(function () {
+            try { grecaptcha.execute(id2); note('executed'); } catch (e) { note('execfail=' + (e && e.message || e)); finish(); }
+            setTimeout(function () { note('resp=' + (grecaptcha.getResponse(id2) || 'empty')); finish(); }, 4000);
+        }, 500);
+    } catch (e) { note('fail=' + (e && e.message || e)); finish(); }
+    setTimeout(function () { note('timeout'); finish(); }, 25000);
+}
+</script>
+</body>

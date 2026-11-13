@@ -49,6 +49,8 @@ int  wjs_fetch_chunk(struct wjs* js, int res, const char* data, int len);
 // An image resource finished: fire load/error on <img> elements using it.
 void wjs_image_done(struct wjs* js, int slot, int ok);
 void wjs_link_event(struct wjs* js, int el, int ok);    // a <link rel=stylesheet> finished loading (ok) or failed: queues its load/error event (once per element)
+void wjs_iframe_event(struct wjs* js, int el, int ok);  // an <iframe>'s document completed (ok) or failed: load/error on the element
+int  wjs_load_fired(struct wjs* js);                    // this realm has fired its window load event
 // Run what is due (scripts in order, timers, animation frames, lifecycle
 // events) within roughly budget_ms. Returns WJS_* flags.
 int  wjs_run(struct wjs* js, int budget_ms);

@@ -67,7 +67,7 @@ struct wjs {
     ojsv h_fhead, h_fdata;   // prelude hooks: streaming fetch head / body piece
     ojsv h_msg;              // prelude hook: a message from another frame arrived (data, origin, kind, node)
     ojsv h_dispatch, h_ui, h_fetch, h_nextdue, h_rundue, h_frame, h_dcl, h_load,
-         h_script, h_image, h_proto, h_report, h_mo, h_click, h_ready, h_obs;
+         h_script, h_image, h_proto, h_report, h_mo, h_click, h_ready, h_obs, h_iframe;
     int link_q[32];          // <link rel=stylesheet> elements whose load/error event waits for the next task (wjs_link_event)
     uint8_t link_ok[32];
     int nlink_q;

@@ -1,0 +1,30 @@
+<!doctype html><meta charset="utf-8"><title>iframe shadow</title>
+<body><div id="box"></div><pre id="out">running</pre>
+<script>
+// Turnstile's exact structure: ce(iframe) -> $r = Xe.attachShadow({mode:'closed'}) (our
+// attachShadow is a light-tree hack returning Xe itself), Xe -> tr, input -> tr, tr -> box.
+var ev = [];
+function note(m) { ev.push(m); }
+try {
+    var box = document.getElementById('box');
+    var ce = document.createElement('iframe');
+    ce.setAttribute('src', 'https://example.com/sh');
+    var tr = document.createElement('div');
+    var Xe = document.createElement('div');
+    var sr = Xe.attachShadow({ mode: 'closed' });
+    note('sr_is_xe=' + (sr === Xe));
+    sr.appendChild(ce);
+    tr.appendChild(Xe);
+    var inp = document.createElement('input');
+    inp.type = 'hidden';
+    tr.appendChild(inp);
+    box.appendChild(tr);
+    note('trkids=' + tr.children.length + ' xekids=' + Xe.children.length);
+    note('qsa=' + document.querySelectorAll('iframe').length);
+    note('html=' + box.innerHTML.slice(0, 130));
+    note('ce_conn=' + ce.isConnected + ' ce_parent=' + (ce.parentNode ? ce.parentNode.tagName : 'none'));
+} catch (e) { note('fail=' + (e && e.message || e)); }
+console.log('SHADOWTEST ' + ev.join(' | '));
+document.getElementById('out').textContent = 'SHADOWTEST ' + ev.join(' | ');
+</script>
+</body>

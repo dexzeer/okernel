@@ -1,0 +1,45 @@
+<!doctype html><meta charset="utf-8"><title>turnstile test</title>
+<body>
+<div id="box"></div>
+<pre id="out">running</pre>
+<script>
+// Cloudflare Turnstile testing keys: https://developers.cloudflare.com/turnstile/troubleshooting/testing/
+// sitekey 1x00000000000000000000AA = "always passes, no interaction required"
+var SITEKEY = '1x00000000000000000000AA';
+var events = [];
+function note(m) { events.push(m); document.getElementById('out').textContent = 'TURNSTILE ' + events.join(' | '); }
+
+var done = false;
+function finish() {
+    if (done) return;
+    done = true;
+    var joined = events.join(' ');
+    var ok = /rendered=yes/.test(joined) && /token=yes/.test(joined) && !/loaderror|fail=|no-callback/.test(joined);
+    console.log('RESULT ' + (ok ? 'ALLPASS' : 'FAIL') + ' TURNSTILE ' + joined);
+    document.getElementById('out').textContent = 'RESULT ' + (ok ? 'ALLPASS' : 'FAIL') + ' TURNSTILE ' + joined;
+}
+
+// explicit render after the api.js onload hook
+window.onTlLoad = function () {
+    note('apiloaded');
+    try {
+        if (typeof turnstile === 'undefined' || typeof turnstile.render !== 'function') { note('no-api'); finish(); return; }
+        var id = turnstile.render('#box', {
+            sitekey: SITEKEY,
+            callback: function (t) { note('token=' + (t && t.length > 20 ? 'yes' : 'no')); finish(); },
+            'error-callback': function (c) { note('err=' + c); finish(); },
+            'expired-callback': function () { note('expired'); finish(); },
+            'timeout-callback': function () { note('timeout-cb'); finish(); }
+        });
+        note('rendered=' + (typeof id === 'string' || typeof id === 'number' ? 'yes' : 'no'));
+    } catch (e) { note('RENDER-THREW ' + (e && e.message || e) + ' stack=' + String(e && e.stack || '').replace(/\n/g, ' ~ ').slice(0, 700)); finish(); }
+    setTimeout(function () { note('no-callback'); finish(); }, 30000);
+};
+
+var s = document.createElement('script');
+s.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?onload=onTlLoad&render=explicit';
+s.async = true;
+s.onerror = function () { note('loaderror'); finish(); };
+(document.head || document.documentElement).appendChild(s);
+</script>
+</body>

@@ -1,0 +1,21 @@
+<!doctype html><meta charset="utf-8"><title>iframe load event</title>
+<body>
+<iframe id="s" src="inner.html" width="200" height="100"></iframe>
+<div id="d"></div>
+<pre id="out">running</pre>
+<script>
+// static iframe (in the html) + a script-inserted one: both must fire load when
+// their document completes (the kernel browser creates frame slots for them).
+var ev = [];
+function note(m) { ev.push(m); console.log('IFEV ' + m); }
+var s = document.getElementById('s');
+s.addEventListener('load', function () { note('static-load'); });
+var f = document.createElement('iframe');
+f.src = 'inner2.html';
+f.width = 200; f.height = 100;
+f.addEventListener('load', function () { note('dyn-load'); });
+document.getElementById('d').appendChild(f);
+setTimeout(function () { note('check: qsa=' + document.querySelectorAll('iframe').length); }, 3000);
+setTimeout(function () { note('final'); console.log('RESULT ' + (/static-load/.test(ev.join(' ')) && /dyn-load/.test(ev.join(' ')) ? 'ALLPASS' : 'FAIL') + ' FRAMELOAD ' + ev.join(' | ')); }, 12000);
+</script>
+</body>

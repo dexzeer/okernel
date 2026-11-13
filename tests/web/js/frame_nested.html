@@ -1,0 +1,31 @@
+<!doctype html><meta charset="utf-8"><title>iframe nested detached</title>
+<body><div id="box"></div><pre id="out">running</pre>
+<script>
+// Turnstile's exact order: iframe -> wrapper1 (detached), wrapper1 -> wrapper2 (detached),
+// input -> wrapper2, wrapper2 -> #box. Two levels of detached nesting.
+var ev = [];
+function note(m) { ev.push(m); }
+try {
+    var box = document.getElementById('box');
+    var w1 = document.createElement('div');
+    var f = document.createElement('iframe');
+    f.src = 'https://example.com/nested';
+    w1.appendChild(f);
+    var w2 = document.createElement('div');
+    w2.appendChild(w1);
+    var inp = document.createElement('input');
+    inp.type = 'hidden';
+    w2.appendChild(inp);
+    note('w2kids_det=' + w2.children.length + ' w1_in_w2=' + (w2.firstElementChild === w1));
+    note('iframe_in_w1=' + (w1.firstElementChild === f));
+    box.appendChild(w2);
+    note('w2kids_att=' + w2.children.length);
+    note('w1_still=' + (w2.firstElementChild === w1));
+    note('iframe_still=' + (w1.firstElementChild === f));
+    note('qsa=' + document.querySelectorAll('iframe').length);
+    note('html=' + box.innerHTML.slice(0, 130));
+} catch (e) { note('fail=' + (e && e.message || e)); }
+console.log('NESTTEST ' + ev.join(' | '));
+document.getElementById('out').textContent = 'NESTTEST ' + ev.join(' | ');
+</script>
+</body>

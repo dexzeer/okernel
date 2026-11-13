@@ -7271,6 +7271,8 @@ function fireLoad() {
 function scriptEvent(el, ok) { dispatch(el, new Event(ok ? 'load' : 'error')); }
 // C: an <img> finished loading (or failed)
 function imageEvent(el, ok) { dispatch(el, new Event(ok ? 'load' : 'error')); }   // also <link rel=stylesheet> (wjs_link_event)
+// C: an <iframe>'s own document completed (or failed): the parent page's load event on the element
+function iframeEvent(el, ok) { dispatch(el, new Event(ok ? 'load' : 'error')); }
 // C: UI events from the shell
 function uiEvent(target, type, x, y, button, key) {
     let ev;
@@ -7328,6 +7330,6 @@ function activate(el) {
 }
 
 // hide the natives; freeze what pages must not break
-return { dispatch, uiEvent, onFetch, onFetchHead, onFetchData, nextDue, runDue, runFrame, fireDCL, fireLoad, setReady, scriptEvent, imageEvent,
+return { dispatch, uiEvent, onFetch, onFetchHead, onFetchData, nextDue, runDue, runFrame, fireDCL, fireLoad, setReady, scriptEvent, imageEvent, iframeEvent,
          protoFor, report, moChildList, ceConnect, ceUpgradeTree, dispatchClick, observersCheck, onFrameMessage };
 })

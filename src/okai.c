@@ -1338,6 +1338,7 @@ static void tab_reset_load(struct okai_tab* T) {
     T->pending_frag[0] = 0;
     T->first_paint = 0;
     T->previewing = 0;
+    T->frame_load_notified = 0;
 }
 
 static void okai_tab_reset(struct okai_tab* T) {
@@ -2550,6 +2551,17 @@ static void js_pump(void) {
             struct okai_tab* T = &b->tabs[ti];
             if (!T->doc || T->load_state != 1 || T->closing) continue;
             struct wjs* js = wdoc_js(T->doc);
+            if (slot_is_frame(ti) && T->parent_slot >= 0 && !T->frame_load_notified) {
+                // the frame document is done: fire load on the parent's <iframe> (captcha widgets, lazy
+                // embeds). Script-less frame documents have no realm at all (doc_wants_scripts) — their
+                // document is complete as soon as it is parsed.
+                struct wjs* fjs = wdoc_js(T->doc);
+                if (!fjs || wjs_load_fired(fjs)) {
+                    T->frame_load_notified = 1;
+                    struct okai_tab* P = &b->tabs[T->parent_slot];
+                    if (P->doc && wdoc_js(P->doc)) wjs_iframe_event(wdoc_js(P->doc), T->parent_node, 1);
+                }
+            }
             if (!js) continue;
             int active = slot_is_active(b, ti);
             if (T->js_next_tick && (int)(tick_count - T->js_next_tick) < 0) continue;
@@ -2558,7 +2570,8 @@ static void js_pump(void) {
                 js_event(bi, T, 0, "scroll", 0, 0, 0, 0);
             }
             int due = wjs_next_due(js);
-            if (due < 0) { T->js_next_tick = 0; continue; }
+            if (due < 0 && wjs_load_fired(js)) { T->js_next_tick = 0; continue; }   // idle and fully loaded
+            if (due < 0) due = 0;             // not yet past its window load: one more run fires it (frame realms go idle first)
             if (due > 0) {
                 T->js_next_tick = tick_count + (uint32_t)((due + 9) / 10);
                 if (!active && due < 1000) T->js_next_tick = tick_count + 100;
