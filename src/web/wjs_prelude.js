@@ -5052,10 +5052,17 @@ const screenData = { width: 1920, height: 1080, availWidth: 1920, availHeight: 1
     colorDepth: 24, pixelDepth: 24, orientation: { type: 'landscape-primary', angle: 0, addEventListener() {}, removeEventListener() {} } };
 const Screen = sub('Screen', Object);
 const screen = idlInstance(Screen, screenData);
+const perfOrigin = Date.now() - W.now();       // epoch ms of navigationStart (performance.timing.* are absolute)
 const perfData = {
     now() { return W.now(); },
-    timeOrigin: Date.now() - W.now(),
-    timing: { navigationStart: Date.now() - W.now(), fetchStart: 0, domLoading: 0, domInteractive: 0, domComplete: 0, loadEventStart: 0, loadEventEnd: 0, responseStart: 0, responseEnd: 0, connectStart: 0, connectEnd: 0, requestStart: 0, domainLookupStart: 0, domainLookupEnd: 0, redirectStart: 0, redirectEnd: 0, unloadEventStart: 0, unloadEventEnd: 0, secureConnectionStart: 0, domContentLoadedEventStart: 0, domContentLoadedEventEnd: 0 },
+    timeOrigin: perfOrigin,
+    // PerformanceTiming: absolute epoch timestamps, so User Timing's "convert a
+    // name to a timestamp" (timing[name] - timing.navigationStart) works
+    timing: { navigationStart: perfOrigin, unloadEventStart: 0, unloadEventEnd: 0, redirectStart: 0, redirectEnd: 0,
+        fetchStart: perfOrigin, domainLookupStart: perfOrigin, domainLookupEnd: perfOrigin, connectStart: perfOrigin,
+        secureConnectionStart: 0, connectEnd: perfOrigin, requestStart: perfOrigin, responseStart: perfOrigin, responseEnd: perfOrigin,
+        domLoading: perfOrigin, domInteractive: 0, domContentLoadedEventStart: 0, domContentLoadedEventEnd: 0,
+        domComplete: 0, loadEventStart: 0, loadEventEnd: 0 },
     navigation: { type: 0, redirectCount: 0 },
     mark(n) { return { name: n, entryType: 'mark', startTime: W.now(), duration: 0 }; },
     measure(n) { return { name: n, entryType: 'measure', startTime: 0, duration: 0 }; },
@@ -5472,9 +5479,31 @@ function perfMark(name, opts) {
     perfAdd(e);
     return e;
 }
+// The read-only attributes of the legacy PerformanceTiming interface (User
+// Timing's "convert a mark to a timestamp" step 1): a mark name from this list
+// resolves through performance.timing, not through the mark buffer.
+const PERF_TIMING_NAMES = ['navigationStart', 'unloadEventStart', 'unloadEventEnd', 'redirectStart',
+    'redirectEnd', 'fetchStart', 'domainLookupStart', 'domainLookupEnd', 'connectStart',
+    'secureConnectionStart', 'connectEnd', 'requestStart', 'responseStart', 'responseEnd',
+    'domLoading', 'domInteractive', 'domContentLoadedEventStart', 'domContentLoadedEventEnd',
+    'domComplete', 'loadEventStart', 'loadEventEnd'];
+function perfNameToTime(name) {
+    if (name === 'navigationStart') return 0;
+    const timing = performance.timing || {};
+    const v = +timing[name] || 0;
+    if (!v) throw new DOMException("Failed to execute 'measure' on 'Performance': the mark '" + name + "' has no time.", 'InvalidAccessError');
+    return v - (+timing.navigationStart || 0);
+}
 function perfMeasure(name, a, b) {
     let start = 0, end = W.now(), detail = null;
-    const at = x => { if (typeof x === 'number') return x; const m = PERF_ENTRIES.slice().reverse().find(e => e.entryType === 'mark' && e.name === String(x)); if (!m) throw new DOMException("Failed to execute 'measure' on 'Performance': The mark '" + x + "' does not exist.", 'SyntaxError'); return m.startTime; };
+    const at = x => {
+        if (typeof x === 'number') return x;
+        const s = String(x);
+        if (PERF_TIMING_NAMES.includes(s)) return perfNameToTime(s);   // legacy name: performance.timing
+        const m = PERF_ENTRIES.slice().reverse().find(e => e.entryType === 'mark' && e.name === s);
+        if (!m) throw new DOMException("Failed to execute 'measure' on 'Performance': The mark '" + x + "' does not exist.", 'SyntaxError');
+        return m.startTime;
+    };
     if (a && typeof a === 'object') { if (a.start !== undefined) start = at(a.start); if (a.end !== undefined) end = at(a.end); else if (a.duration !== undefined) end = start + a.duration; detail = a.detail !== undefined ? a.detail : null; }
     else { if (a !== undefined) start = at(a); if (b !== undefined) end = at(b); }
     const e = perfEntry(PerfMeasure.prototype, { name: String(name), entryType: 'measure', startTime: start, duration: end - start, detail });

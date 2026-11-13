@@ -89,6 +89,8 @@ int  intl_minimize(const char* tag, unsigned len, char* out, unsigned cap);
 int  intl_lookup_locale(const char* tag, unsigned len);        // exact data index, -1
 const char* intl_loc_tag(unsigned li);
 int  intl_resolve(const char* tag, unsigned len);              // best data locale (en fallback)
+int  intl_best_available(const char* tag, unsigned len);       // best data locale, -1 if none
+int  intl_supported(const char* tag, unsigned len);            // 1 = the tables cover it
 int  intl_tag_keyword(const char* tag, const char* key, char* out, unsigned cap);
 
 // plural rules; category 0..4 = zero/one/two/few/many, 5 = other

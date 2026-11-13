@@ -347,12 +347,19 @@ static int en_index(void) {
     return eni;
 }
 
-// BestAvailableLocale over the covered set; falls back to "en"
-int intl_resolve(const char* tag, unsigned len) {
+// BestAvailableLocale proper: the data index of the longest truncation of the
+// tag that the tables cover, or -1 when nothing matches (there is no "en"
+// fallback here; supportedLocalesOf must not invent support).
+int intl_best_available(const char* tag, unsigned len) {
     char buf[128];
-    if (len >= sizeof buf) return en_index();
+    if (len >= sizeof buf) return -1;
     memcpy(buf, tag, len);
     buf[len] = 0;
+    // extension sequences ("-u-...", "-x-...") are not part of the lookup:
+    // a supported tag with extensions matches on the tag before them
+    for (char* p = buf + 1; *p; p++) {
+        if (p[0] == '-' && p[1] && p[1] != '-' && p[2] == '-') { *p = 0; break; }
+    }
     while (*buf) {
         int i = data_find(buf, (unsigned)strlen(buf));
         if (i >= 0) return i;
@@ -360,7 +367,15 @@ int intl_resolve(const char* tag, unsigned len) {
         if (!cut) break;
         *cut = 0;
     }
-    return en_index();
+    return -1;
+}
+
+int intl_supported(const char* tag, unsigned len) { return intl_best_available(tag, len) >= 0; }
+
+// BestAvailableLocale over the covered set; falls back to "en"
+int intl_resolve(const char* tag, unsigned len) {
+    int i = intl_best_available(tag, len);
+    return i >= 0 ? i : en_index();
 }
 
 int intl_maximize(const char* tag, unsigned len, char* out, unsigned cap) {

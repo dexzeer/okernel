@@ -265,6 +265,52 @@ static jv intl_get_canonical_locales(ojs* J, jv t, int argc, jv* argv, int magic
     return canonical_locale_list(J, argc ? argv[0] : JV_UNDEFINED);
 }
 
+// SupportedLocales(availableLocales, requestedLocales, options) (ECMA-402):
+// the requested tags the implementation has data for, in request order, with
+// the locale's own "-u-"/"-x-" extension sequences kept and the options'
+// `localeMatcher` validated. Every Intl constructor exposes it, and it is how
+// a library decides whether to trust the locale it was handed (react-intl
+// probes Intl.NumberFormat.supportedLocalesOf before building formatters).
+static jv supported_locales_of(ojs* J, int argc, jv* argv) {
+    jv list = canonical_locale_list(J, argc > 0 ? argv[0] : JV_UNDEFINED);
+    if (jv_is_exc(list)) return JV_EXC;
+    if (argc > 1) {
+        struct obj* opts = 0;
+        if (intl_opts_obj(J, argv[1], &opts) < 0) return JV_EXC;
+        static const char* const MATCHERS[] = { "lookup", "best fit" };
+        int lm = 0;
+        if (intl_opt_enum(J, opts, "localeMatcher", MATCHERS, 2, 0, &lm) < 0) return JV_EXC;
+    }
+    struct obj* arr = obj_new_array(J, 0);
+    if (!arr) return JV_EXC;
+    struct obj* in = jv_obj(list);
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < in->alen; i++) {
+        jv ev = obj_get(J, in, PK_FROM_INDEX(i), jv_from_obj(in));
+        if (jv_is_exc(ev)) return JV_EXC;
+        struct str* s = jv_str(ev);
+        char buf[128];
+        if (str_utf8_len(s) >= sizeof buf) continue;
+        size_t bl = str_to_utf8_buf(s, buf, sizeof buf - 1);
+        buf[bl] = 0;
+        if (intl_supported(buf, (unsigned)bl) != 1) continue;
+        if (obj_define_value(J, arr, PK_FROM_INDEX(n++), ev, PA_DEFAULT) < 0) return JV_EXC;
+    }
+    return jv_from_obj(arr);
+}
+
+// one native per constructor (Intl.Collator.supportedLocalesOf !== Intl.NumberFormat.supportedLocalesOf)
+#define SUPPORTED_LOCALES_FN(N) \
+    static jv N(ojs* J, jv t, int argc, jv* argv, int magic) { (void)t; (void)magic; return supported_locales_of(J, argc, argv); }
+SUPPORTED_LOCALES_FN(sl_numberformat)
+SUPPORTED_LOCALES_FN(sl_datetimeformat)
+SUPPORTED_LOCALES_FN(sl_collator)
+SUPPORTED_LOCALES_FN(sl_pluralrules)
+SUPPORTED_LOCALES_FN(sl_listformat)
+SUPPORTED_LOCALES_FN(sl_relativetimeformat)
+#undef SUPPORTED_LOCALES_FN
+
+
 static jv intl_supported_values(ojs* J, jv t, int argc, jv* argv, int magic) {
     (void)t; (void)magic;
     if (argc == 0) { throw_type(J, "supportedValuesOf requires a type argument"); return JV_EXC; }
@@ -1327,8 +1373,11 @@ static jv rtf_format(ojs* J, jv t, int argc, jv* argv, int magic) {
     size_t bl = str_to_utf8_buf(jv_str(us), unit, sizeof unit - 1);
     unit[bl] = 0;
     for (char* p = unit; *p; p++) *p = (char)(*p | 32);
+    // the singular unit names, plus the plural forms V8 accepts ("days")
     int field = -1;
-    for (int i = 0; i < 8; i++) if (strcmp(unit, RTF_UNITS[i]) == 0) field = i;
+    for (int i = 0; i < 8; i++)
+        if (strcmp(unit, RTF_UNITS[i]) == 0 ||
+            (strncmp(unit, RTF_UNITS[i], strlen(RTF_UNITS[i])) == 0 && strcmp(unit + strlen(RTF_UNITS[i]), "s") == 0)) field = i;
     if (field < 0) { throw_range(J, "invalid unit: %S", jv_str(us)); return JV_EXC; }
     return intl_rtf_format(J, s->df.li, field, s->rtf_width, s->rtf_numeric == 0, x, magic);
 }
@@ -1578,6 +1627,15 @@ static const struct bdef col_proto_defs[] = {
     FN("resolvedOptions", col_resolved, 0, 0),
 };
 
+// Intl.<Ctor>.supportedLocalesOf: a static method, so it does not go through
+// DEF_FNS (that defines on the prototype). Intl.Locale has none (ECMA-402).
+static int def_supported_locales(ojs* J, struct obj* ctor, native_fn fn) {
+    if (!fn) return 0;
+    struct obj* f = new_native(J, fn, "supportedLocalesOf", 1, 0);
+    if (!f) return -1;
+    return def_value(J, ctor, "supportedLocalesOf", jv_from_obj(f), PA_HIDDEN);
+}
+
 int b_intl_init(ojs* J) {
     struct obj* intl = obj_new_plain(J);
     if (!intl) return -1;
@@ -1585,39 +1643,40 @@ int b_intl_init(ojs* J) {
     if (def_global(J, "Intl", jv_from_obj(intl)) < 0) return -1;
 
     struct obj* c;
-    #define ADD_CTOR(name, ctorfn, proto, field) do { \
+    #define ADD_CTOR(name, ctorfn, proto, field, slfn) do { \
         proto = obj_new(J, J->I.object_proto, OC_OBJECT, 0); \
         if (!proto) return -1; \
         c = new_native_ctor(J, ctorfn, name, 0, 0, proto); \
         if (!c) return -1; \
         if (def_value(J, intl, name + 5, jv_from_obj(c), PA_DEFAULT) < 0) return -1; \
+        if (def_supported_locales(J, c, slfn) < 0) return -1; \
     } while (0)
 
-    ADD_CTOR("Intl.Locale", locale_ctor, loc_proto, loc);
+    ADD_CTOR("Intl.Locale", locale_ctor, loc_proto, loc, 0);
     if (DEF_FNS(loc_proto, loc_proto_defs) < 0) return -1;
     if (def_value(J, loc_proto, "@@toStringTag", str_value(J, "Intl.Locale"), PA_CONFIGURABLE) < 0) return -1;
 
-    ADD_CTOR("Intl.PluralRules", pr_ctor, pr_proto, pr);
+    ADD_CTOR("Intl.PluralRules", pr_ctor, pr_proto, pr, sl_pluralrules);
     if (DEF_FNS(pr_proto, pr_proto_defs) < 0) return -1;
     if (def_value(J, pr_proto, "@@toStringTag", str_value(J, "Intl.PluralRules"), PA_CONFIGURABLE) < 0) return -1;
 
-    ADD_CTOR("Intl.NumberFormat", nf_ctor, nf_proto, nf);
+    ADD_CTOR("Intl.NumberFormat", nf_ctor, nf_proto, nf, sl_numberformat);
     if (DEF_FNS(nf_proto, nf_proto_defs) < 0) return -1;
     if (def_value(J, nf_proto, "@@toStringTag", str_value(J, "Intl.NumberFormat"), PA_CONFIGURABLE) < 0) return -1;
 
-    ADD_CTOR("Intl.DateTimeFormat", dt_ctor, dt_proto, dt);
+    ADD_CTOR("Intl.DateTimeFormat", dt_ctor, dt_proto, dt, sl_datetimeformat);
     if (DEF_FNS(dt_proto, dt_proto_defs) < 0) return -1;
     if (def_value(J, dt_proto, "@@toStringTag", str_value(J, "Intl.DateTimeFormat"), PA_CONFIGURABLE) < 0) return -1;
 
-    ADD_CTOR("Intl.ListFormat", lf_ctor, lf_proto, lf);
+    ADD_CTOR("Intl.ListFormat", lf_ctor, lf_proto, lf, sl_listformat);
     if (DEF_FNS(lf_proto, lf_proto_defs) < 0) return -1;
     if (def_value(J, lf_proto, "@@toStringTag", str_value(J, "Intl.ListFormat"), PA_CONFIGURABLE) < 0) return -1;
 
-    ADD_CTOR("Intl.RelativeTimeFormat", rtf_ctor, rtf_proto, rtf);
+    ADD_CTOR("Intl.RelativeTimeFormat", rtf_ctor, rtf_proto, rtf, sl_relativetimeformat);
     if (DEF_FNS(rtf_proto, rtf_proto_defs) < 0) return -1;
     if (def_value(J, rtf_proto, "@@toStringTag", str_value(J, "Intl.RelativeTimeFormat"), PA_CONFIGURABLE) < 0) return -1;
 
-    ADD_CTOR("Intl.Collator", col_ctor, col_proto, col);
+    ADD_CTOR("Intl.Collator", col_ctor, col_proto, col, sl_collator);
     if (DEF_FNS(col_proto, col_proto_defs) < 0) return -1;
     if (def_value(J, col_proto, "@@toStringTag", str_value(J, "Intl.Collator"), PA_CONFIGURABLE) < 0) return -1;
     #undef ADD_CTOR

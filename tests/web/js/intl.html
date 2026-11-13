@@ -17,6 +17,27 @@ eq((0.256).toLocaleString('en-US', { style: 'percent' }), '26%', 'percent');
 eq(new Intl.PluralRules('en', { type: 'ordinal' }).select(22), 'two', 'ordinal');
 eq(new Intl.ListFormat('en').format(['a', 'b', 'c']), 'a, b, and c', 'list');
 eq((1234.5).toLocaleString(), '1,234.5', 'toLocaleString');
+// supportedLocalesOf (ECMA-402: on every Intl constructor; react-intl probes it)
+eq(Intl.NumberFormat.supportedLocalesOf(['en-US']).join(), 'en-US', 'slof en-US');
+eq(Intl.NumberFormat.supportedLocalesOf(['xx-YY']).length, 0, 'slof unsupported');
+eq(Intl.NumberFormat.supportedLocalesOf(['xx', 'fr', 'yy']).join(), 'fr', 'slof filters, keeps order');
+eq(Intl.NumberFormat.supportedLocalesOf(['de-AT']).join(), 'de-AT', 'slof exact child locale');
+eq(Intl.NumberFormat.supportedLocalesOf(['en-GB-u-nu-latn']).join(), 'en-GB-u-nu-latn', 'slof keeps extensions');
+eq(Intl.NumberFormat.supportedLocalesOf([]).length, 0, 'slof empty');
+eq(Intl.NumberFormat.supportedLocalesOf('en').join(), 'en', 'slof single string');
+eq(Intl.NumberFormat.supportedLocalesOf(['en'], { localeMatcher: 'lookup' }).join(), 'en', 'slof localeMatcher');
+eq(typeof Intl.DateTimeFormat.supportedLocalesOf, 'function', 'slof dtf');
+eq(typeof Intl.Collator.supportedLocalesOf, 'function', 'slof collator');
+eq(typeof Intl.PluralRules.supportedLocalesOf, 'function', 'slof pr');
+eq(typeof Intl.ListFormat.supportedLocalesOf, 'function', 'slof lf');
+eq(typeof Intl.RelativeTimeFormat.supportedLocalesOf, 'function', 'slof rtf');
+eq(Intl.NumberFormat.supportedLocalesOf === Intl.DateTimeFormat.supportedLocalesOf, false, 'slof per-constructor');
+eq(Intl.Locale.supportedLocalesOf, undefined, 'slof not on Locale');
+// User Timing: legacy PerformanceTiming names resolve as marks
+eq(performance.measure('m1', 'navigationStart').entryType, 'measure', 'measure navigationStart');
+eq(typeof performance.getEntriesByName('m1', 'measure')[0].duration, 'number', 'measure is an entry');
+eq(performance.measure('m2', { start: 'navigationStart', end: 'fetchStart' }).startTime, 0, 'measure options form');
+eq(performance.getEntriesByName('m2', 'measure').length, 1, 'measure options is recorded');
 console.log(r.join('\n'));
 console.log('RESULT ' + (r.join().indexOf('FAIL') < 0 ? 'ALLPASS' : 'SOMEFAIL') + ' ' + r.length);
 </script>
