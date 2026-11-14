@@ -890,7 +890,9 @@ accessor(Element.prototype, 'outerHTML', function () { return W.html(this, 1); }
 });
 accessor(Element.prototype, 'classList', function () { return tokenList(this, 'class'); });
 accessor(Element.prototype, 'part', function () { return tokenList(this, 'part'); });
-accessor(Element.prototype, 'shadowRoot', function () { return this._shadow || null; });   // the ShadowRoot object from attachShadow (closed roots are returned too, which is lenient: pages guard with !shadowRoot)
+// spec: host.shadowRoot exposes only OPEN roots; a closed root returns null (Turnstile's
+// api.js builds its widget in a closed root and probes exactly this)
+accessor(Element.prototype, 'shadowRoot', function () { return this._shadow && this._shadow._mode === 'open' ? this._shadow : null; });
 accessor(Element.prototype, 'assignedSlot', function () { return null; });
 for (const [p, i] of [['clientWidth', 2], ['clientHeight', 3], ['offsetWidth', 2], ['offsetHeight', 3], ['scrollWidth', 2], ['scrollHeight', 3]])
     accessor(Element.prototype, p, function () {
