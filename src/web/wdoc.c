@@ -1376,6 +1376,16 @@ int wdoc_layout_rect(struct wdoc* d, int node, int* x, int* y, int* w, int* h) {
     return 1;
 }
 
+// the same rect in LU (1/64 px) for getBoundingClientRect, which Chrome answers in exact
+// LayoutUnit precision (no rounding): floats in JS are LU / 64.0
+int wdoc_layout_rect_lu(struct wdoc* d, int node, int32_t* x, int32_t* y, int32_t* w, int32_t* h) {
+    if (!script_layout(d)) return 0;
+    if (!wlay_node_rect(d->L, node, x, y, w, h)) {
+        if (wlay_knows_node(d->L, node) || !script_layout_ex(d, 1) || !wlay_node_rect(d->L, node, x, y, w, h)) return 0;
+    }
+    return 1;
+}
+
 int wdoc_scroll_get(struct wdoc* d, int node, int* x, int* y) {
     *x = *y = 0;
     if (!script_layout(d)) return 0;

@@ -74,6 +74,8 @@ int  wdoc_pending_css(struct wdoc* d);
 int  wdoc_has_fixed(struct wdoc* d);
 // Border box of a node in document px; 0 if it has no box.
 int  wdoc_node_rect(struct wdoc* d, int node, int* x, int* y, int* w, int* h);
+// the same box in LU (1/64 px), no rounding: getBoundingClientRect answers LayoutUnit-exact values
+int  wdoc_layout_rect_lu(struct wdoc* d, int node, int32_t* x, int32_t* y, int32_t* w, int32_t* h);
 int  wdoc_scroll_get(struct wdoc* d, int node, int* x, int* y);               // element scroll offset (px); 0 = not a scroll container
 int  wdoc_scroll_set(struct wdoc* d, int node, int x, int y);                 // clamped to the scrollable range; 1 = changed
 int  wdoc_scroll_extent(struct wdoc* d, int node, int* sw, int* sh);          // scrollWidth / scrollHeight; 0 = not a scroll container

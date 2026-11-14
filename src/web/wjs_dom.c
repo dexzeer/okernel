@@ -651,15 +651,16 @@ NATIVE(n_by_tag) {
 
 NATIVE(n_rect) {
     struct wjs* js = JSX(ctx); UNUSED_THIS; ARG_NODE(0, n);
-    int x, y, w, h;
+    int32_t x, y, w, h;
     if (js->d->n[n].type != WN_ELEM || !wdom_is_connected(js->d, n) ||
-        !wdoc_layout_rect(js->doc, n, &x, &y, &w, &h))
+        !wdoc_layout_rect_lu(js->doc, n, &x, &y, &w, &h))
         return OJS_NULL;
+    // getBoundingClientRect is LayoutUnit-exact in Chrome: LU / 64.0, no rounding
     ojsv a = ojs_array(ctx);
-    ojs_set_index(ctx, a, 0, ojs_int(x));
-    ojs_set_index(ctx, a, 1, ojs_int(y));
-    ojs_set_index(ctx, a, 2, ojs_int(w));
-    ojs_set_index(ctx, a, 3, ojs_int(h));
+    ojs_set_index(ctx, a, 0, ojs_number((double)x / 64.0));
+    ojs_set_index(ctx, a, 1, ojs_number((double)y / 64.0));
+    ojs_set_index(ctx, a, 2, ojs_number((double)w / 64.0));
+    ojs_set_index(ctx, a, 3, ojs_number((double)h / 64.0));
     return a;
 }
 NATIVE(n_scroll_get) {          // W.scrollGet(el) -> [scrollLeft, scrollTop] or null when el does not scroll
@@ -729,6 +730,21 @@ static void put_len(ojs* ctx, ojsv o, const char* k, struct wlen l, int32_t reso
         do { t[tl++] = (char)('0' + px % 10); px /= 10; } while (px && tl < 11);
         while (tl) b[n++] = t[--tl];
         b[n++] = 'p'; b[n++] = 'x';
+    } else if (l.t == WL_LEN && l.pct) {
+        // a percentage: computed styles that keep the specified value (flex-basis,
+        // width on non-laid-out elements, ...) render it back as "N%" / "N.N%"
+        int32_t p = l.pct < 0 ? -l.pct : l.pct;
+        if (l.pct < 0) b[n++] = '-';
+        char t[12]; int tl = 0;
+        int whole = p / 100, frac = p % 100;
+        do { t[tl++] = (char)('0' + whole % 10); whole /= 10; } while (whole && tl < 11);
+        while (tl) b[n++] = t[--tl];
+        if (frac) {
+            b[n++] = '.';
+            b[n++] = (char)('0' + frac / 10);
+            if (frac % 10) b[n++] = (char)('0' + frac % 10);
+        }
+        b[n++] = '%';
     } else if (l.t == WL_AUTO) { memcpy(b, "auto", 4); n = 4; }
     else if (l.t == WL_NONE) { memcpy(b, "none", 4); n = 4; }
     else { memcpy(b, "0px", 3); n = 3; }
@@ -864,6 +880,66 @@ NATIVE(n_cstyle) {
     ojs_set(ctx, o, "animation-duration", ojs_string(ctx, "0s"));
     ojs_set(ctx, o, "content", ojs_string(ctx, "normal"));
     ojs_set(ctx, o, "direction", ojs_string(ctx, s->direction_rtl ? "rtl" : "ltr"));
+    // flex container / item properties. Computed alignment names follow CSS Box
+    // Alignment: the computed form of flex-start / flex-end is flow-start / flow-end
+    // (WPT css/css-flexbox/getcomputedstyle asserts exactly that), while justify-content
+    // keeps the flex-* names.
+    {
+        static const char* const ALN[] = { "normal", "flow-start", "flow-end", "center", "stretch", "baseline",
+                                           "space-between", "space-around", "space-evenly", "auto", "left", "right", "start", "end" };
+        ojs_set(ctx, o, "align-content", ojs_string(ctx, s->align_content < 14 ? ALN[s->align_content] : "normal"));
+        ojs_set(ctx, o, "align-items", ojs_string(ctx, s->align_items < 14 ? ALN[s->align_items] : "normal"));
+        ojs_set(ctx, o, "align-self", ojs_string(ctx, s->align_self < 14 ? ALN[s->align_self] : "auto"));
+        static const char* const JN[] = { "normal", "flex-start", "flex-end", "center", "stretch", "baseline",
+                                          "space-between", "space-around", "space-evenly", "auto", "left", "right", "start", "end" };
+        ojs_set(ctx, o, "justify-content", ojs_string(ctx, s->justify_content < 14 ? JN[s->justify_content] : "normal"));
+        static const char* const FD[] = { "row", "row-reverse", "column", "column-reverse" };
+        ojs_set(ctx, o, "flex-direction", ojs_string(ctx, s->flex_direction < 4 ? FD[s->flex_direction] : "row"));
+        static const char* const FW[] = { "nowrap", "wrap", "wrap-reverse" };
+        ojs_set(ctx, o, "flex-wrap", ojs_string(ctx, s->flex_wrap < 3 ? FW[s->flex_wrap] : "nowrap"));
+        put_len(ctx, o, "flex-basis", s->flex_basis, s->flex_basis.px, s->flex_basis.t == WL_LEN && !s->flex_basis.pct);
+        {
+            char b[12];
+            int k = 0, whole = s->flex_grow / 1000, frac = s->flex_grow % 1000;
+            if (s->flex_grow < 0) b[k++] = '-';
+            if (whole < 0) whole = -whole;
+            char t[10]; int tl = 0;
+            do { t[tl++] = (char)('0' + whole % 10); whole /= 10; } while (whole && tl < 9);
+            while (tl) b[k++] = t[--tl];
+            if (frac) {
+                b[k++] = '.';
+                for (int d = 100; d && k < 11; d /= 10) { b[k++] = (char)('0' + frac / d % 10); frac %= d; }
+                while (k > 0 && b[k - 1] == '0') k--;
+                if (b[k - 1] == '.') k--;
+            }
+            ojs_set(ctx, o, "flex-grow", ojs_string_len(ctx, b, k));
+        }
+        {
+            char b[12];
+            int k = 0, whole = s->flex_shrink / 1000, frac = s->flex_shrink % 1000;
+            if (s->flex_shrink < 0) b[k++] = '-';
+            if (whole < 0) whole = -whole;
+            char t[10]; int tl = 0;
+            do { t[tl++] = (char)('0' + whole % 10); whole /= 10; } while (whole && tl < 9);
+            while (tl) b[k++] = t[--tl];
+            if (frac) {
+                b[k++] = '.';
+                for (int d = 100; d && k < 11; d /= 10) { b[k++] = (char)('0' + frac / d % 10); frac %= d; }
+                while (k > 0 && b[k - 1] == '0') k--;
+                if (b[k - 1] == '.') k--;
+            }
+            ojs_set(ctx, o, "flex-shrink", ojs_string_len(ctx, b, k));
+        }
+        {
+            char b[14];
+            int k = 0, z = s->order;
+            if (z < 0) { b[k++] = '-'; z = -z; }
+            char t[12]; int tl = 0;
+            do { t[tl++] = (char)('0' + z % 10); z /= 10; } while (z && tl < 11);
+            while (tl) b[k++] = t[--tl];
+            ojs_set(ctx, o, "order", ojs_string_len(ctx, b, k));
+        }
+    }
     return o;
 }
 

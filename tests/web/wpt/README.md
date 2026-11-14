@@ -272,3 +272,50 @@ atomic inlines.
   discovers (CSS `background-image`) are fetched before the screenshot, and script `focus()` sets the `:focus` /
   `:focus-within` flags the way the shell does. Before this every CSS background image of every test was missing from both
   the test and its reference.
+
+## Testharness tests (`run_th.py`, 2026-11-14)
+
+This file documents the REFTEST pipeline above. A second, complementary
+pipeline runs the tests the reftest discovery excludes by design: tests that
+report through **testharness.js** (assert_*/computed-style checks, no
+reference page — `resources/` was not in this checkout's sparse set until
+2026-11-14, which is why `run_wpt.py` never saw them).
+
+```
+# one-time: a second sparse checkout that HAS resources (the reftest one at ~/wpt keeps css fonts tools)
+git clone --depth 1 --filter=blob:none --sparse https://github.com/web-platform-tests/wpt.git ~/wpt/wpt
+cd ~/wpt/wpt && git sparse-checkout set resources css/support css/css-flexbox css/css-grid css/selectors css/css-values css/css-backgrounds
+
+python3 tests/web/wpt/run_th.py css/css-flexbox css/selectors css/css-values css/css-backgrounds css/css-grid \
+    --jobs 6 --out build-host/night/wpt_th_base.txt        # or: make wpt-css
+```
+
+How it works: the in-process server (port 8017) serves the checkout with
+`/resources/testharness.js` **wrapped** — the real harness plus
+`report_th_suffix.js`, which registers result/completion callbacks before any
+test runs and prints `WPT PASS|FAIL|TIMEOUT|NOTRUN | <name> :: <message>` to
+the console (the harness alone only renders results into the DOM). One browser
+per test, killed at `WPT-DONE`; console lines carry the `[js] ` realm prefix,
+the parser strips it. One-time gotchas, all hit: wbrowse runs its full
+`seconds` page budget per test, so tests cost `seconds` each unless killed at
+WPT-DONE; a bare `;` after a method in an object literal is a SyntaxError (the
+suffix must parse); this host cleans /tmp aggressively and /mnt/d mtime lag
+makes make skip a fresh prelude — keep the checkout in ~ and touch sources
+after Windows-side edits.
+
+First pass, 2026-11-14 (baseline `build-host/night/wpt_th_base.txt`):
+**1578 tests, 377 pass / 1162 fail / 39 norun** — css-flexbox 37%,
+selectors 49%, css-values 13%, css-backgrounds 26%, css-grid 10%. Fixed from
+it the same night: computed align-*/justify-*/flex-*/order in getComputedStyle
+(CSS Box Alignment names: flex-start → flow-start; justify-content keeps
+flex-*), put_len percent rendering ("N%" instead of "0px"; `flex-basis: 0%`
+stays a known edge — struct wlen cannot distinguish 0% from 0px, a WL_PCT
+type is the real fix), a live indexed CSSRuleList (the old getter built a
+fresh array per access, so `const {cssRules} = sheet` went stale after
+insertRule — this invalidated ~190 selector parse tests that are otherwise
+fine), LayoutUnit-exact getBoundingClientRect (LU/64 floats via
+`wdoc_layout_rect_lu`), and the flexbox align/justify space-distribution
+remainder (first gaps +1 LU so the last line/item ends at the container edge).
+Weakest suites for the next session: css-grid (grid-template-* computed
+styles missing, track sizing), css-values (value forms + calc serialization),
+css-backgrounds.

@@ -403,17 +403,19 @@ void lay_flex(struct wlayout* L, int bi, int32_t content_w, int32_t* content_h) 
     int32_t container_cross = cross_size >= 0 ? cross_size : total_cross;
     {
         int32_t free = container_cross - total_cross;
-        int32_t start = 0, between = 0;
+        int32_t start = 0, between = 0, rem = 0;
         int ac = s->align_content;
         if (ac == AL_WM_START) ac = s->flex_wrap == FW_WRAP_REV ? AL_END : AL_START;
         else if (ac == AL_WM_END) ac = s->flex_wrap == FW_WRAP_REV ? AL_START : AL_END;
         if (nlines > 1 || wrap) {
             if (free > 0) {
+                // the remainder of the integer division goes to the first gaps: the last
+                // line then ends at the container edge (Chrome distributes fractional LU)
                 if (ac == AL_END) start = free;
-                else if (ac == AL_CENTER) start = free / 2;
-                else if (ac == AL_SPACE_BETWEEN && nlines > 1) between = free / (nlines - 1);
-                else if (ac == AL_SPACE_AROUND) { between = free / nlines; start = between / 2; }
-                else if (ac == AL_SPACE_EVENLY) { between = free / (nlines + 1); start = between; }
+                else if (ac == AL_CENTER) { start = free / 2; rem = free - start * 2; }
+                else if (ac == AL_SPACE_BETWEEN && nlines > 1) { between = free / (nlines - 1); rem = free - between * (nlines - 1); }
+                else if (ac == AL_SPACE_AROUND) { between = free / nlines; rem = free - between * nlines; start = (between + 1) / 2; }
+                else if (ac == AL_SPACE_EVENLY) { between = free / (nlines + 1); rem = free - between * (nlines + 1); start = between; }
                 else if (ac == AL_STRETCH || ac == AL_NORMAL) {
                     int32_t add = free / nlines;
                     for (int ln = 0; ln < nlines; ln++) line_cross[ln] += add;
@@ -423,7 +425,7 @@ void lay_flex(struct wlayout* L, int bi, int32_t content_w, int32_t* content_h) 
         int32_t y = start;
         for (int ln = 0; ln < nlines; ln++) {
             line_off[ln] = y;
-            y += line_cross[ln] + gap_cross + between;
+            y += line_cross[ln] + gap_cross + between + (ln < rem ? 1 : 0);
         }
     }
     // ---- main-axis placement ----
@@ -438,7 +440,7 @@ void lay_flex(struct wlayout* L, int bi, int32_t content_w, int32_t* content_h) 
         }
         int32_t avail = main_size >= 0 ? main_size : used;
         int32_t free = avail - used;
-        int32_t start = 0, between = 0;
+        int32_t start = 0, between = 0, rem = 0;
         if (nauto && free > 0) {
             int32_t each = free / nauto;
             for (int i = a; i < z; i++) {
@@ -455,16 +457,17 @@ void lay_flex(struct wlayout* L, int bi, int32_t content_w, int32_t* content_h) 
         else if (jc == AL_RIGHT) jc = (row && rev) ? AL_START : (row ? AL_END : AL_START);
         int cnt = z - a;
         if (free > 0 && cnt > 0) {                  // an empty line has nothing to distribute the space over
+            // remainder to the first gaps so the last item ends at the container edge
             if (jc == AL_END || jc == AL_RIGHT) start = free;
-            else if (jc == AL_CENTER) start = free / 2;
-            else if (jc == AL_SPACE_BETWEEN && cnt > 1) between = free / (cnt - 1);
-            else if (jc == AL_SPACE_AROUND) { between = free / cnt; start = between / 2; }
-            else if (jc == AL_SPACE_EVENLY) { between = free / (cnt + 1); start = between; }
+            else if (jc == AL_CENTER) { start = free / 2; rem = free - start * 2; }
+            else if (jc == AL_SPACE_BETWEEN && cnt > 1) { between = free / (cnt - 1); rem = free - between * (cnt - 1); }
+            else if (jc == AL_SPACE_AROUND) { between = free / cnt; rem = free - between * cnt; start = (between + 1) / 2; }
+            else if (jc == AL_SPACE_EVENLY) { between = free / (cnt + 1); rem = free - between * (cnt + 1); start = between; }
         } else if (free < 0 && (jc == AL_CENTER)) start = free / 2;
         int32_t pos = start;
         for (int i = a; i < z; i++) {
             items[i].mainpos = pos + items[i].mainm0;
-            pos += items[i].mainm0 + items[i].target + items[i].mainm1 + gap_main + between;
+            pos += items[i].mainm0 + items[i].target + items[i].mainm1 + gap_main + between + (i - a < rem ? 1 : 0);
         }
         if (pos - gap_main - between > main_extent) main_extent = pos - gap_main - between;
         // cross placement within the line

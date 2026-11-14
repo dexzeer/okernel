@@ -143,6 +143,9 @@ WEB_HOST_GL = src/web/wjs_gl.c src/web/wgl.c src/web/wgl_sl.c src/web/wgl_ir.c s
 # the ojs objects tests/web/build.sh made (globbed when the recipe runs)
 WEB_HOST_LINK = build-host/fontdata.o build-host/wjs_prelude.o build-host/ojs-web64-nopie_O2/*.o -lm
 WEB_HOST_CC = gcc -m64 -msse2 -fno-pie -fno-pic -no-pie -O2 -Isrc -Itests/web
+wpt-th:
+	python3 tests/web/wpt/run_th.py css/css-flexbox css/selectors css/css-values css/css-backgrounds css/css-grid --out build-host/night/wpt_css.txt
+
 web-tests:
 	mkdir -p build-host
 	sh tests/web/build.sh
