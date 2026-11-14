@@ -421,6 +421,50 @@ jv vm_call(ojs* J, jv fv, jv this_v, int argc, jv* argv, jv new_target) {
 
 jv ojs_call_v(ojs* J, jv fn, jv this_v, int argc, jv* argv) { return vm_call(J, fn, this_v, argc, argv, JV_UNDEFINED); }
 
+// Synthetic native frames: when a builtin (Array.map, JSON.stringify, ...) invokes a page
+// callback, V8's stack shows the builtin between the callback frame and its caller
+// ("at Array.map (<anonymous>)" — no source, so no line:col). Natives push one around the
+// callback call; err_capture_stack walks the chain like any other frame. The templates are
+// real heap ftempls rooted through the J->natf[] root range (a captured errobj keeps them
+// alive through its frames valarr too). The template body is the lazy-stub shape: one
+// OP_RETURN_UNDEF, no source.
+static struct ftempl* nat_ftempl(ojs* J, const char* name) {
+    for (int i = 0; i < J->nnatf; i++)
+        if (!strcmp(J->natf_name[i], name)) return (struct ftempl*)JV_PTR(J->natf[i]);
+    if (J->nnatf >= 12) return 0;
+    int slot = J->nnatf;
+    struct ftempl* t = (struct ftempl*)gc_alloc(J, GT_FTEMPL, sizeof(struct ftempl));
+    if (!t) return 0;
+    J->natf_name[slot] = name;          // root it BEFORE anything below can collect
+    J->natf[slot] = jv_from_ptr(t);
+    J->nnatf++;
+    t->code = (uint8_t*)bytes_new(J, 1);
+    t->consts = valarr_new(J, 1);
+    if (!t->code || !t->consts) return t;
+    t->code[0] = OP_RETURN_UNDEF;
+    t->code_len = 1;
+    t->name = atom_cstr(J, name);
+    return t;
+}
+
+void ojs_nat_frame_push(ojs* J, const char* name) {
+    if (J->nnatf_frames >= 12) return;
+    struct ftempl* t = nat_ftempl(J, name);
+    if (!t) return;
+    struct ojs_frame* f = &J->natf_frames[J->nnatf_frames++];
+    memset(f, 0, sizeof *f);            // no garbage pointers for the conservative scan
+    f->prev = J->frame;
+    f->t = t;
+    f->pc = t->code;
+    f->this_v = JV_UNDEFINED;
+    J->frame = f;
+}
+
+void ojs_nat_frame_pop(ojs* J) {
+    if (!J->nnatf_frames) return;
+    J->frame = J->natf_frames[--J->nnatf_frames].prev;
+}
+
 jv ojs_construct_v(ojs* J, jv fn, int argc, jv* argv, jv new_target) {
     if (!is_constructor(fn)) return throw_type(J, "not a constructor");
     if (jv_is_undef(new_target)) new_target = fn;

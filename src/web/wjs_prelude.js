@@ -19,7 +19,22 @@ function report(e, where) {
         W.log(3, 'Uncaught ' + msg + (where ? ' [' + where + ']' : ''));
     } catch (_) { W.log(3, 'Uncaught (unprintable error)'); }
     try {
-        const ev = new ErrorEvent('error', { message: String(e && e.message || e), error: e });
+        // Chrome's ErrorEvent: message = "Uncaught " + "Name: message"; filename/lineno/colno
+        // come from the error's own first stack frame (no frames: the document URL, 0/0).
+        let file = '', line = 0, col = 0;
+        const st = e && typeof e.stack === 'string' ? e.stack : '';
+        for (const ln of st.split('\n')) {
+            if (ln.indexOf(' at ') < 0) continue;
+            const m = /((?:https?:\/\/|blob:|data:)[^()\s]+):(\d+):(\d+)/.exec(ln);
+            if (m) { file = m[1]; line = +m[2]; col = +m[3]; break; }
+        }
+        if (!file) file = W.docURL();
+        const msg = String(e && e.message || e);
+        const name = e && e.name || 'Error';
+        const ev = new ErrorEvent('error', {
+            message: 'Uncaught ' + name + (msg ? ': ' + msg : ''),
+            filename: file, lineno: line, colno: col, error: e,
+        });
         dispatch(G, ev);
     } catch (_) {}
 }
@@ -6862,6 +6877,7 @@ function onFrameMessage(data, fromOrigin, targetOrigin, srcKind, srcEl) {
     const mk = (type, init) => { const e = new MessageEvent(type, init); hidden(e, 'isTrusted', true); return e; };
     let v, ports = [];
     try { v = xdes(data); } catch (e) { dispatch(G, mk('messageerror', { origin: fromOrigin })); return; }
+    try { const s = JSON.stringify(v); if (s && s.length > 400) for (let i = 0; i * 400 < Math.min(s.length, 8000); i++) W.log(1, '[MSGDUMP ' + i + '] ' + s.slice(i * 400, i * 400 + 400)); } catch (_) {}
     const source = srcKind === 2 && srcEl ? remoteWindow(2, srcEl)
                  : srcKind === 3 ? sibRemote(typeof srcEl === 'number' ? srcEl : -1)
                  : remoteWindow(0, null);

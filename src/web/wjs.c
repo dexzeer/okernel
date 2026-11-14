@@ -1322,14 +1322,11 @@ static void run_script(struct wjs* js, int idx) {
     char name[600];
     const char* fname = s->url;
     if (!fname) {
+        // inline scripts take the document URL as their stack filename, like Chrome (V8
+        // shows the bare page URL for inline-script frames, no per-script fragment)
         const char* u = wdoc_url(js->doc);
         int n = 0;
         while (u[n] && n < 500) { name[n] = u[n]; n++; }
-        const char* sfx = s->kind == SK_MODULE ? "#inline-module-" : "#inline-script-";
-        while (*sfx) name[n++] = *sfx++;
-        int v = idx, d0 = n;
-        do { name[n++] = (char)('0' + v % 10); v /= 10; } while (v);
-        for (int a = d0, b = n - 1; a < b; a++, b--) { char t = name[a]; name[a] = name[b]; name[b] = t; }
         name[n] = 0;
         fname = name;
     }

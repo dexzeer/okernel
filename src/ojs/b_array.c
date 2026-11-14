@@ -487,7 +487,9 @@ static int sort_compare(ojs* J, jv cmp, jv x, jv y, double* out) {
     if (jv_is_undef(y)) { *out = -1; return 0; }
     if (!jv_is_undef(cmp)) {
         jv args[2] = { x, y };
+        ojs_nat_frame_push(J, "Array.sort");
         jv r = ojs_call_v(J, cmp, JV_UNDEFINED, 2, args);
+        ojs_nat_frame_pop(J);
         if (r == JV_EXC) return -1;
         double d;
         if (to_number_d(J, r, &d) < 0) return -1;
@@ -802,7 +804,10 @@ static jv ap_iterate(ojs* J, jv this_v, int argc, jv* argv, int magic) {
             if (v == JV_EXC) return JV_EXC;
         }
         jv args[3] = { v, jv_number(k), ov };
+        ojs_nat_frame_push(J, magic == CB_EVERY ? "Array.every" : magic == CB_SOME ? "Array.some"
+                            : magic == CB_FOREACH ? "Array.forEach" : magic == CB_MAP ? "Array.map" : "Array.filter");
         jv r = ojs_call_v(J, fn, t, 3, args);
+        ojs_nat_frame_pop(J);
         if (r == JV_EXC) return JV_EXC;
         switch (magic) {
         case CB_EVERY: if (!to_boolean(r)) return JV_FALSE; break;
@@ -835,7 +840,9 @@ static jv ap_find(ojs* J, jv this_v, int argc, jv* argv, int magic) {
         jv v = get_i(J, o, k);
         if (v == JV_EXC) return JV_EXC;
         jv args[3] = { v, jv_number(k), ov };
+        ojs_nat_frame_push(J, (magic & 1) ? "Array.findIndex" : "Array.find");
         jv r = ojs_call_v(J, fn, argv[1], 3, args);
+        ojs_nat_frame_pop(J);
         if (r == JV_EXC) return JV_EXC;
         if (to_boolean(r)) return (magic & 1) ? jv_number(k) : v;
     }
@@ -878,7 +885,9 @@ static jv ap_reduce(ojs* J, jv this_v, int argc, jv* argv, int magic) {
         jv v = get_i(J, o, k);
         if (v == JV_EXC) return JV_EXC;
         jv args[4] = { acc, v, jv_number(k), ov };
+        ojs_nat_frame_push(J, right ? "Array.reduceRight" : "Array.reduce");
         acc = ojs_call_v(J, fn, JV_UNDEFINED, 4, args);
+        ojs_nat_frame_pop(J);
         if (acc == JV_EXC) return JV_EXC;
     }
     return acc;

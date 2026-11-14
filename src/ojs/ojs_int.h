@@ -480,6 +480,14 @@ struct ojs {
     // a global reference that misses everywhere consults this before throwing
     jv (*named_lookup)(ojs* J, const char* name, int len);
     struct ojs_module_hooks* modhooks;
+    // synthetic native frames ("at Array.map (<anonymous>)"): pushed while a builtin runs a
+    // page callback, so Error.stack shows the builtin between the callback and its caller,
+    // the way V8 renders it. The frame templates are heap ftempls rooted through natf[].
+    jv natf[12];
+    const char* natf_name[12];
+    int nnatf;
+    struct ojs_frame* natf_frames;      // C-side frames for pushes (12, alloc'd at realm init)
+    int nnatf_frames;
     // roots
     struct root_range* roots;
     jv* root_slots;             // registered single slots (array of pointers)
@@ -654,6 +662,8 @@ int  revoked_proxy(ojs* J, jv v);
 
 // ---------------------------------------------------------------- functions & calls (vm.c)
 jv   ojs_call_v(ojs* J, jv fn, jv this_v, int argc, jv* argv);
+void ojs_nat_frame_push(ojs* J, const char* name);   // synthetic "at Array.map (<anonymous>)" frame
+void ojs_nat_frame_pop(ojs* J);                      //   around a native's callback invocation
 jv   ojs_construct_v(ojs* J, jv fn, int argc, jv* argv, jv new_target);
 jv   invoke(ojs* J, jv v, pkey method, int argc, jv* argv);
 struct obj* new_native(ojs* J, native_fn fn, const char* name, int length, int magic);

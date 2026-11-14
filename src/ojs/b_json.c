@@ -382,7 +382,10 @@ static jv internalize(ojs* J, struct jp* p, jv holder, pkey name, jv reviver) {
         }
     }
     jv args[3] = { kv, val, jv_from_obj(ctx) };
-    return ojs_call_v(J, reviver, holder, 3, args);
+    ojs_nat_frame_push(J, "JSON.parse");
+    jv r = ojs_call_v(J, reviver, holder, 3, args);
+    ojs_nat_frame_pop(J);
+    return r;
 }
 
 jv json_parse(ojs* J, struct str* s, jv reviver) {
@@ -591,7 +594,9 @@ static int ser_value(struct js* x, jv holder, jv key, jv value) {
         jv ks = jv_is_str(key) ? key : to_string(J, key);
         if (ks == JV_EXC) return -1;
         jv args[2] = { ks, value };
+        ojs_nat_frame_push(J, "JSON.stringify");
         value = ojs_call_v(J, x->replacer, holder, 2, args);
+        ojs_nat_frame_pop(J);
         if (value == JV_EXC) return -1;
     }
     if (jv_is_obj(value)) {

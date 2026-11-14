@@ -333,6 +333,11 @@ static jv format_stack(ojs* J, struct errobj* e) {
     for (uint32_t i = 0; v && i < e->nframes; i++) {
         struct ftempl* t = (struct ftempl*)JV_PTR(v[i * 2]);
         uint32_t off = (uint32_t)jv_int(v[i * 2 + 1]);
+        // the engine prelude is the browser's own machinery (event dispatch, timers, report
+        // bridges): Chrome does that work in native code, which never shows in a stack
+        if (t->filename && str_len(t->filename) == 14 && str_at(t->filename, 0) == '<' &&
+            str_at(t->filename, 1) == 'o' && str_at(t->filename, 13) == '>')
+            continue;
         sb_puts(&b, "\n    at ");
         struct str* fns = t->filename && str_len(t->filename) ? t->filename : 0;
         int is_eval = fns && str_len(fns) > 8 && str_at(fns, 0) == 'e' && str_at(fns, 1) == 'v' && str_at(fns, 2) == 'a' && str_at(fns, 3) == 'l' && str_at(fns, 4) == ' ';

@@ -115,7 +115,11 @@ static void trace_throw(ojs* J, jv v) {
     if (mode <= 0 || busy) return;
     busy = 1;
     jv saved = J->exc; int had = J->has_exc;
-    char* d = ojs_describe(J, v);
+    // describe and the property reads below allocate (a GC can run) while v may live only
+    // in registers — the conservative scan sees the C stack, not registers. Root it.
+    jv vv = v;
+    int rooted = ojs_add_root(J, &vv) == 0;
+    char* d = ojs_describe(J, vv);
     J->exc = saved; J->has_exc = had;
     if (d) {
         int lines = 0;
@@ -123,15 +127,16 @@ static void trace_throw(ojs* J, jv v) {
         trace_out("THROW %s", d);
         if (mode > 1 && d[0] == '<') {
             trace_out("      raw value %016llx", (unsigned long long)(uintptr_t)v);
-            jv m = ojs_get(J, v, "message");
+            jv m = ojs_get(J, vv, "message");
             if (!ojs_is_exception(m)) { char* ms = ojs_to_cstring(J, m, 0); if (ms) { trace_out("      message: %s", ms); ojs_free_cstring(J, ms); } }
             else J->has_exc = 0;
-            jv nm = ojs_get(J, v, "name");
+            jv nm = ojs_get(J, vv, "name");
             if (!ojs_is_exception(nm)) { char* ms = ojs_to_cstring(J, nm, 0); if (ms) { trace_out("      name: %s", ms); ojs_free_cstring(J, ms); } }
             else J->has_exc = 0;
         }
         ojs_free_cstring(J, d);
     }
+    if (rooted) ojs_remove_root(J, &vv);
     busy = 0;
 }
 
@@ -156,7 +161,12 @@ void ojs_trace_miss(ojs* J, struct obj* o, pkey k, const char* what) {
     if (ojs_trace_miss_on <= 0 || busy || PK_IS_INDEX(k) || count >= MISS_SLOTS / 2) return;
     busy = 1;
     jv saved = J->exc; int had = J->has_exc;
-    jv ks = pkey_to_string(J, k);
+    // everything below is held across allocating calls (a GC can run) and may live only in
+    // registers — root the jvs and keep the receiver reachable for the same reason
+    jv ov = jv_from_obj(o), ks = JV_UNDEFINED, cv = JV_UNDEFINED, nv = JV_UNDEFINED;
+    int nr = ojs_add_root(J, &ov) == 0 && ojs_add_root(J, &ks) == 0 &&
+             ojs_add_root(J, &cv) == 0 && ojs_add_root(J, &nv) == 0;
+    ks = pkey_to_string(J, k);
     char* kn = jv_is_str(ks) ? ojs_to_cstring(J, ks, 0) : 0;
     if (kn) {
         if (!armed) { if (ojs_trace_miss_on > 1 || !strcmp(kn, "__traceReady")) armed = 1; }   // mode 2: from the start; mode 1: after the marker
@@ -165,10 +175,10 @@ void ojs_trace_miss(ojs* J, struct obj* o, pkey k, const char* what) {
             char* cs = 0;
             if (o == J->I.global) cn = "window";
             else {
-                jv c = ord_get(J, o, A(constructor), jv_from_obj(o));
-                if (c != JV_EXC && jv_is_obj(c)) {
-                    jv n = ord_get(J, jv_obj(c), A(name), c);
-                    if (n != JV_EXC && jv_is_str(n)) { cs = ojs_to_cstring(J, n, 0); if (cs) cn = cs; }
+                cv = ord_get(J, o, A(constructor), jv_from_obj(o));
+                if (cv != JV_EXC && jv_is_obj(cv)) {
+                    nv = ord_get(J, jv_obj(cv), A(name), cv);
+                    if (nv != JV_EXC && jv_is_str(nv)) { cs = ojs_to_cstring(J, nv, 0); if (cs) cn = cs; }
                 }
             }
             char line[160];
@@ -188,6 +198,7 @@ void ojs_trace_miss(ojs* J, struct obj* o, pkey k, const char* what) {
         }
         ojs_free_cstring(J, kn);
     }
+    if (nr) { ojs_remove_root(J, &ov); ojs_remove_root(J, &ks); ojs_remove_root(J, &cv); ojs_remove_root(J, &nv); }
     J->exc = saved; J->has_exc = had;
     busy = 0;
 }

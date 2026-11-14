@@ -56,6 +56,10 @@ ojs* ojs_new(void) {
         ojs_free(J);
         return 0;
     }
+    ojs_add_root_range(J, J->natf, 12);         // the synthetic native-frame templates
+    J->natf_frames = (struct ojs_frame*)ojs_sys_malloc(12 * sizeof(struct ojs_frame));
+    if (!J->natf_frames) { ojs_free(J); return 0; }
+    memset(J->natf_frames, 0, 12 * sizeof(struct ojs_frame));
     J->gc_disabled = 0;
     return J;
 }
@@ -71,6 +75,7 @@ void ojs_free(ojs* J) {
         J->jobs_head = n;
     }
     gc_free_all(J);
+    if (J->natf_frames) { ojs_sys_free(J->natf_frames); J->natf_frames = 0; }
     while (J->vchunks) {
         struct vstack_chunk* p = J->vchunks->prev;
         ojs_sys_free(J->vchunks);
@@ -521,22 +526,29 @@ void ojs_finish_dynamic_import(ojs* J, const char* referrer, const char* spec, o
 // ---------------------------------------------------------------- diagnostics
 
 char* ojs_describe(ojs* J, ojsv v) {
+    // reading "stack" runs the accessor and formats the trace; both allocate, so a GC can
+    // run here — and v may live only in registers (the conservative scan sees the C stack,
+    // not registers). Root everything held across the allocating calls.
+    jv vv = v;
+    ojs_add_root(J, &vv);
     jv saved = J->exc;
     int had = J->has_exc;
     J->has_exc = 0;
     jv s = JV_UNDEFINED;
-    if (jv_is_obj(v) && (jv_obj(v)->flags & OF_IS_ERROR)) {
-        s = get_v_str(J, v, "stack");
+    if (jv_is_obj(vv) && (jv_obj(vv)->flags & OF_IS_ERROR)) {
+        s = get_v_str(J, vv, "stack");
         if (!jv_is_str(s)) s = JV_UNDEFINED;
     }
     if (jv_is_undef(s)) {
         jv symbol_descriptive_string(ojs* J, jv s);
-        s = jv_is_sym(v) ? symbol_descriptive_string(J, v) : to_string(J, v);
+        s = jv_is_sym(vv) ? symbol_descriptive_string(J, vv) : to_string(J, vv);
     }
     char* r = 0;
     if (jv_is_str(s)) {
+        ojs_add_root(J, &s);
         struct str* f = str_flat(J, s);
         if (f) r = str_to_utf8(J, f, 0);
+        ojs_remove_root(J, &s);
     }
     if (!r) {
         take_exc(J);
@@ -546,6 +558,7 @@ char* ojs_describe(ojs* J, ojsv v) {
     }
     J->exc = saved;
     J->has_exc = had;
+    ojs_remove_root(J, &vv);
     return r;
 }
 
