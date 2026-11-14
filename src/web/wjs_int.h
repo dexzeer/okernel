@@ -67,7 +67,7 @@ struct wjs {
     ojsv h_fhead, h_fdata;   // prelude hooks: streaming fetch head / body piece
     ojsv h_msg;              // prelude hook: a message from another frame arrived (data, origin, kind, node)
     ojsv h_dispatch, h_ui, h_fetch, h_nextdue, h_rundue, h_frame, h_dcl, h_load,
-         h_script, h_image, h_proto, h_report, h_mo, h_click, h_ready, h_obs, h_iframe;
+         h_script, h_image, h_proto, h_report, h_mo, h_click, h_ready, h_obs, h_iframe, h_blob, h_restime;
     int link_q[32];          // <link rel=stylesheet> elements whose load/error event waits for the next task (wjs_link_event)
     uint8_t link_ok[32];
     int nlink_q;
@@ -120,6 +120,13 @@ struct wjs {
     // window.postMessage between frames: outgoing messages wait here for the shell to route them
     struct { int kind, node; char* origin; char* data; int len; } mq[WJS_MQ_MAX];
     int nmq;
+    // children of the windows this realm addresses through .frames / contentWindow (wjs_set_siblings;
+    // the shell refreshes the tables before every realm run): 0 parent's children, 1 top's, 2 own
+    struct wjs_sib sib[3][WJS_SIB_MAX];
+    int nsib[3];
+    // the ancestor documents (wjs_set_ancestors): 0 parent, 1 top
+    struct wjs_anc anc[2];
+    int nanc;
     struct wmedia* media;    // WM_MAX sessions, lazily allocated
     struct wcvs* canvas;     // 2D canvases (wjs_canvas.c), lazily allocated
     struct wgljs* glc;       // WebGL contexts (wjs_gl.c), lazily allocated

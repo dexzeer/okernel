@@ -1489,6 +1489,7 @@ static void tab_load_html(int id, int tab, const char* html, int len, const char
     wdoc_set_frame(T->doc, slot_is_frame(tab) ? T->frame_depth : 0);     // window.parent / window.top exist inside <iframe>s
     wdoc_set_frame_name(T->doc, slot_is_frame(tab) ? T->frame_name : "");   // window.name: a frame looks itself up as parent.frames[name]
     wdoc_set_scripting(T->doc, scripts);
+    T->load_tick = tick_count;                          // the bridge's epoch: node ids die with each load
     T->js_next_tick = 0;
     T->js_scroll_evt = 0;
     T->sub_js = T->sub_req = 0;
@@ -1907,6 +1908,17 @@ static void frames_sync(int bi, int slot) {
         const char* src = wdom_attr(d, n, A_src, &sl);
         int usable = 0;
         if (src && sl > 0 && wurl_resolve(P->url, src, sl, url, sizeof url) > 0 && url_is_http(url)) usable = 1;
+        else if (src && sl > 5 && !memcmp(src, "blob:", 5)) {
+            // a blob: frame document: the bytes live in the parent realm's blob store, the
+            // origin is the creator's (Turnstile nests its UI frame this way)
+            if (sl < (int)sizeof url) { memcpy(url, src, (size_t)sl); url[sl] = 0; usable = 1; }
+        }
+        else if (!src || sl == 0 || (sl >= 11 && !memcmp(src, "about:blank", 11))) {
+            // a src-less / about:blank frame is a real document: empty, scripting on, and it
+            // inherits the parent's origin (widgets stage their UI into it — reCAPTCHA's api.js)
+            scopy(url, "about:blank", sizeof url);
+            usable = 1;
+        }
         int found = -1;
         for (int s = OKAI_MAX_TABS; s < OKAI_SLOTS; s++)
             if (b->tabs[s].frame_used && b->tabs[s].parent_slot == slot && b->tabs[s].parent_node == n) { found = s; break; }
@@ -1921,6 +1933,16 @@ static void frames_sync(int bi, int slot) {
                 scopy(F->frame_src, url, OKAI_URL_LEN);
                 tab_reset_load(F);
                 serial_printf("[okai] frame %d: src -> %s\n", found, url);
+            }
+            {   // the name attribute can be set after the slot exists (widgets rename their frames):
+                // keep the slot's name and the child's window.name current so parent.frames[name] resolves
+                int nl2;
+                const char* nm2 = wdom_attr(d, n, A_name, &nl2);
+                if (nm2 && nl2 > 0 && nl2 < (int)sizeof F->frame_name && strncmp(F->frame_name, nm2, nl2)) {
+                    memcpy(F->frame_name, nm2, (size_t)nl2);
+                    F->frame_name[nl2] = 0;
+                    if (F->doc) wdoc_set_frame_name(F->doc, F->frame_name);
+                }
             }
             continue;
         }
@@ -1948,6 +1970,26 @@ static void frames_sync(int bi, int slot) {
         keep[s] = 1;
         made++;
         serial_printf("[okai] frame %d: %s (in slot %d, node %d, %dx%d, name=\"%s\")\n", s, F->url, slot, n, F->fw, F->fh, F->frame_name);
+        if (!strcmp(F->url, "about:blank")) {
+            // load the blank document NOW: the parent reads contentWindow.document in the same
+            // task it inserted the <iframe> (widgets stage their UI immediately)
+            static const char ab_html[] = "<!doctype html><html><head></head><body></body></html>";
+            tab_load_html(bi, s, ab_html, (int)sizeof(ab_html) - 1, "utf-8", 1);
+            F->load_state = 1;
+        }
+        else if (!memcmp(F->url, "blob:", 5)) {
+            // the blob bytes are in the creating realm (the parent document): load at once, the
+            // bootstrap polls for the child's effects (Turnstile's nested UI frame)
+            char* body = 0;
+            int bl = 0;
+            struct okai_tab* PP = &b->tabs[slot];
+            if (PP->doc && wdoc_js(PP->doc) && wjs_blob_content(wdoc_js(PP->doc), F->url, &body, &bl)) {
+                tab_load_html(bi, s, body, bl, "utf-8", 1);
+                F->load_state = 1;
+                wjs_blob_free(body);
+                serial_printf("[okai] blob frame loaded (%d bytes)\n", bl);
+            }
+        }
     }
     for (int s = OKAI_MAX_TABS; s < OKAI_SLOTS; s++)
         if (b->tabs[s].frame_used && b->tabs[s].parent_slot == slot && !keep[s]) {
@@ -2076,6 +2118,31 @@ static int start_main_fetch(int id, int tab) {
     struct okai* b = &okais[id];
     struct okai_tab* T = &b->tabs[tab];
     if (okai_is_home(T->url)) { load_home(id, tab); return 1; }
+    if (!strcmp(T->url, "about:blank")) {
+        static const char ab_html[] = "<!doctype html><html><head></head><body></body></html>";
+        tab_load_html(id, tab, ab_html, (int)sizeof(ab_html) - 1, "utf-8", 1);   // scripting on: the parent stages content and scripts into it
+        T->load_state = 1;
+        return 1;
+    }
+    if (!memcmp(T->url, "blob:", 5)) {
+        // the bytes live in the creating realm's blob store: the parent frame's realm, else this one
+        char* body = 0;
+        int bl = 0;
+        struct okai_tab* P = slot_is_frame(tab) && T->parent_slot >= 0 ? &b->tabs[T->parent_slot] : T;
+        int ok = 0;
+        if (P->doc && wdoc_js(P->doc)) ok = wjs_blob_content(wdoc_js(P->doc), T->url, &body, &bl);
+        if (!ok && T->doc && wdoc_js(T->doc)) ok = wjs_blob_content(wdoc_js(T->doc), T->url, &body, &bl);
+        if (ok) {
+            tab_load_html(id, tab, body, bl, "utf-8", 1);
+            T->load_state = 1;
+            wjs_blob_free(body);
+            serial_printf("[okai] blob frame loaded (%d bytes)\n", bl);
+            return 1;
+        }
+        serial_printf("[okai] blob frame has no content: %s\n", T->url);
+        show_error(id, tab);
+        return 1;
+    }
     if (!url_is_http(T->url)) {
         serial_printf("[okai] unsupported scheme in '%s'\n", T->url);
         show_error(id, tab);
@@ -2409,6 +2476,66 @@ static void navigate_slot(int id, int slot, const char* url, int push);
 // realm checks the target origin and builds the MessageEvent; the shell only moves bytes between documents.
 static void js_apply(int id, int tab, int flags);
 static int slot_valid(struct okai* b, int slot);
+
+// Tell a realm which child frames the windows it addresses through .frames / contentWindow have,
+// refreshed before every realm run and before a delivered message runs: table 0 = its parent's
+// children (a top-level document: its own children), 1 = its top's children, 2 = its own
+// document's iframes. Each child carries its <iframe name="">, routing node id, origin
+// (about:blank frames inherit the parent's origin), load epoch and document. A frame realm also
+// sees itself in its parent's children (its own WindowProxy for parent.frames[window.name] comes
+// from the prelude's FRAME_NAME check).
+static void frame_push_siblings(int bi, int slot) {
+    struct okai* b = &okais[bi];
+    struct okai_tab* T = &b->tabs[slot];
+    if (!T->doc) return;
+    struct wjs* js = wdoc_js(T->doc);
+    if (!js) return;
+    int views[3];
+    if (slot_is_frame(slot) && T->parent_slot >= 0) {
+        views[0] = T->parent_slot;
+        views[1] = (T->top_tab != T->parent_slot && T->top_tab >= 0 && T->top_tab < OKAI_SLOTS) ? T->top_tab : T->parent_slot;
+    } else {
+        views[0] = slot;                      // top-level document: parent/top views are its own children
+        views[1] = slot;
+    }
+    views[2] = slot;                          // own children (contentWindow documents)
+    for (int v = 0; v < 3; v++) {
+        struct wjs_sib sb[WJS_SIB_MAX];
+        int ns = 0;
+        const char* purl = b->tabs[views[v]].url;
+        for (int s = OKAI_MAX_TABS; s < OKAI_SLOTS && ns < WJS_SIB_MAX; s++) {
+            struct okai_tab* F = &b->tabs[s];
+            if (!F->frame_used || F->parent_slot != views[v] || !slot_valid(b, s)) continue;
+            struct wjs_sib* e = &sb[ns++];
+            scopy(e->name, F->frame_name, sizeof e->name);
+            if (!strcmp(F->url, "about:blank") || !memcmp(F->url, "blob:", 5))
+                url_origin(purl, e->origin, sizeof e->origin);    // inherited from the creator document
+            else url_origin(F->url, e->origin, sizeof e->origin);
+            e->node = F->parent_node;
+            e->epoch = (int)F->load_tick;
+            e->doc = F->doc;
+        }
+        wjs_set_siblings(js, v, sb, ns);
+    }
+    // ancestor documents (parent / top): the same-origin surface a nested frame's UI writes into
+    if (slot_is_frame(slot) && T->parent_slot >= 0) {
+        struct wjs_anc an[2];
+        int na = 0;
+        int slots2[2] = { T->parent_slot, T->top_tab };
+        for (int v = 0; v < 2 && na < 2; v++) {
+            int ps = slots2[v];
+            if (ps < 0 || ps >= OKAI_SLOTS || !slot_valid(b, ps)) continue;
+            struct okai_tab* PP = &b->tabs[ps];
+            if (!PP->doc) continue;
+            url_origin(PP->url, an[na].origin, sizeof an[na].origin);
+            an[na].epoch = (int)PP->load_tick;
+            an[na].doc = PP->doc;
+            na++;
+        }
+        wjs_set_ancestors(js, an, na);
+    }
+}
+
 static void frames_route_messages(int bi, int slot) {
     static int depth;
     struct okai* b = &okais[bi];
@@ -2427,6 +2554,14 @@ static void frames_route_messages(int bi, int slot) {
             for (int s2 = OKAI_MAX_TABS; s2 < OKAI_SLOTS; s2++)
                 if (b->tabs[s2].frame_used && b->tabs[s2].parent_slot == slot && b->tabs[s2].parent_node == node) { dst = s2; break; }
             src_kind = 0;
+        } else if (kind == 3) {
+            // to a sibling: a child of MY parent whose <iframe> element is `node` in the parent
+            // document. The receiver sees the sender as its own sibling (its parent's child).
+            int P = S->parent_slot;
+            if (P >= 0) for (int s2 = OKAI_MAX_TABS; s2 < OKAI_SLOTS; s2++)
+                if (b->tabs[s2].frame_used && b->tabs[s2].parent_slot == P && b->tabs[s2].parent_node == node) { dst = s2; break; }
+            src_kind = 3;
+            src_node = S->parent_node;
         } else if (slot_is_frame(slot)) {
             dst = kind == 1 ? S->top_tab : S->parent_slot;
             int cur = slot;
@@ -2436,6 +2571,7 @@ static void frames_route_messages(int bi, int slot) {
         }
         struct okai_tab* D = dst >= 0 ? &b->tabs[dst] : 0;
         if (D && D->doc && D->load_state == 1 && wdoc_js(D->doc) && (!slot_is_frame(dst) || D->frame_used)) {
+            frame_push_siblings(bi, dst);                     // the handler may resolve frames[] itself
             struct job j;
             memset(&j, 0, sizeof j);
             j.op = JOB_JS_MESSAGE;
@@ -2464,6 +2600,7 @@ static void js_apply(int id, int tab, int flags) {
     if (!js) return;
     int active = slot_is_active(b, tab);
     int frame = slot_is_frame(tab);
+    if (flags & WJS_FRAMES) frames_sync(id, tab);   // script-inserted/retargeted <iframe>: sync its slot in the same pump (widget bootstraps)
     if (flags & WJS_TITLE) {
         const char* t = wdoc_title(T->doc);
         scopy(T->title, t && t[0] ? t : T->url, sizeof T->title);
@@ -2584,6 +2721,7 @@ static void js_pump(void) {
             j.doc = T->doc;
             j.len = active ? 60 : 20;   // ms budget per pump
             uint32_t t0 = tick_count;
+            frame_push_siblings(bi, ti);              // parent.frames / top.frames see the current frame tree
             run_job(&j);
             if (tick_count - t0 >= 10)
                 serial_printf("[okai] js tab=%d ran %dms (stack %dKB)\n", ti, (int)(tick_count - t0) * 10,

@@ -1003,6 +1003,278 @@ NATIVE(n_zip) {
 
 // ---- install ------------------------------------------------------------------------
 
+// ---- same-origin frame document bridge ----------------------------------------------
+// RemoteWindow.document of a SAME-ORIGIN frame (own child via contentWindow, or a sibling via
+// parent.frames — about:blank stages reCAPTCHA's anchor UI this way) is a prelude proxy backed
+// by these ops. They run on the child document's C DOM directly: same process, no realm
+// reentrancy — reads are plain lookups, writes go through the CHILD realm's mutation hooks
+// (wjs_attr_changed & co.) so the child's own pipeline restyles, relayouts and repaints.
+// `which` names the shell-refreshed child table (0 parent's children, 1 top's, 2 own children),
+// `elnode` is the <iframe> element node in this document, `epoch` the child's load generation
+// (ops with stale epochs are refused — a navigated child has new node ids).
+enum { SB_VALID, SB_BYID, SB_TAG, SB_TYPE, SB_GETATTR, SB_SETATTR, SB_HASATTR, SB_REMOVEATTR,
+       SB_TEXT, SB_SETTEXT, SB_HTML, SB_SETHTML, SB_CHILDREN, SB_PARENT, SB_CONNECTED,
+       SB_RECT, SB_QUERY, SB_BODY, SB_ROOT, SB_CREATE, SB_CREATETEXT, SB_APPEND, SB_INSERTBEFORE,
+       SB_REMOVECHILD, SB_APPENDHTML, SB_COUNT };
+
+static struct wdoc* sib_doc(struct wjs* js, int which, int elnode, int epoch) {
+    if (which >= 3 && which <= 4) {          // 3 = parent document, 4 = top document (wjs_anc)
+        const struct wjs_anc* e = &js->anc[which - 3];
+        if (e->doc && (epoch < 0 || e->epoch == epoch)) return e->doc;
+        return 0;
+    }
+    if (which < 0 || which > 2 || elnode < 0 || elnode >= js->d->nn) return 0;
+    for (int i = 0; i < js->nsib[which]; i++) {
+        const struct wjs_sib* e = &js->sib[which][i];
+        if (e->node == elnode && e->doc && (epoch < 0 || e->epoch == epoch)) return e->doc;
+    }
+    return 0;
+}
+
+NATIVE(n_sibdom) {
+    struct wjs* js = JSX(ctx); UNUSED_THIS;
+    int32_t op = -1, which = -1, elnode = -1, epoch = -1;
+    if (argc < 4) return OJS_UNDEFINED;
+    ojs_to_int32(ctx, &op, argv[0]);
+    ojs_to_int32(ctx, &which, argv[1]);
+    ojs_to_int32(ctx, &elnode, argv[2]);
+    ojs_to_int32(ctx, &epoch, argv[3]);
+    struct wdoc* sd = sib_doc(js, which, elnode, epoch);
+    if (!sd || op < 0 || op >= SB_COUNT) return OJS_UNDEFINED;
+    struct wdom* d = wdoc_dom(sd);
+    struct wjs* cjs = wdoc_js(sd);          // child realm: NULL when its scripting is off
+    int n = -1;
+    if (op != SB_VALID && op != SB_BYID && op != SB_BODY && op != SB_ROOT && op != SB_QUERY &&
+        op != SB_CREATE && op != SB_CREATETEXT) {   // these carry a string or nothing in argv[4]
+        if (argc < 5 || ojs_to_int32(ctx, &n, argv[4]) < 0) return OJS_UNDEFINED;
+        if (n < 0 || n >= d->nn) return OJS_UNDEFINED;
+    }
+    switch (op) {
+    case SB_VALID: return d ? OJS_TRUE : OJS_FALSE;
+    case SB_BODY: return ojs_int(d->body);
+    case SB_ROOT: return ojs_int(d->root);
+    case SB_CREATE: case SB_CREATETEXT: {
+        size_t l;
+        const char* s = ojs_to_cstring(ctx, argc > 4 ? argv[4] : OJS_UNDEFINED, &l);
+        if (!s) return OJS_EXCEPTION;
+        int r = op == SB_CREATE
+                  ? wdom_create_element(d, NS_HTML, l ? watom_intern(&d->atoms, s, (int)l) : 0)
+                  : wdom_create_text(d, s, (int)l);
+        ojs_free_cstring(ctx, (char*)s);
+        return ojs_int(r);
+    }
+    case SB_APPEND: case SB_INSERTBEFORE: {
+        int32_t child = -1, ref = -1;
+        if (argc < 6 || ojs_to_int32(ctx, &child, argv[5]) < 0) return OJS_UNDEFINED;
+        if (child < 0 || child >= d->nn) return OJS_UNDEFINED;
+        if (op == SB_INSERTBEFORE) {
+            if (argc < 7 || ojs_to_int32(ctx, &ref, argv[6]) < 0) return OJS_UNDEFINED;
+            if (ref >= d->nn) ref = -1;
+        }
+        if (ref >= 0 && d->n[ref].parent != n) ref = -1;
+        if (op == SB_APPEND) wdom_append(d, n, child);
+        else wdom_insert_before(d, n, child, ref);
+        if (cjs) wjs_inserted(cjs, child);
+        else wdoc_dom_changed(sd, WDC_LAYOUT);
+        return OJS_UNDEFINED;
+    }
+    case SB_REMOVECHILD: {
+        if (d->n[n].type != WN_ELEM) return OJS_UNDEFINED;
+        int c = d->n[n].first;
+        if (c < 0) return OJS_UNDEFINED;
+        int32_t child = -1;
+        if (argc > 5) ojs_to_int32(ctx, &child, argv[5]);
+        if (child >= 0 && child < d->nn && d->n[child].parent == n) c = child;
+        wdom_remove(d, c);
+        if (cjs) wjs_removed(cjs, n, c);
+        else wdoc_dom_changed(sd, WDC_LAYOUT);
+        return OJS_UNDEFINED;
+    }
+    case SB_APPENDHTML: {
+        size_t l;
+        const char* s = ojs_to_cstring(ctx, argc > 5 ? argv[5] : OJS_UNDEFINED, &l);
+        if (!s) return OJS_EXCEPTION;
+        int f = wdom_create_fragment(d);
+        if (f >= 0) {
+            int ct = d->n[n].type == WN_ELEM && d->n[n].ns == NS_HTML ? d->n[n].tag : T_body;
+            whtml_parse_fragment_ctx(d, f, ct, s, (int)l);
+            if (cjs) mark_scripts_started(cjs, f);
+            while (d->n[f].first >= 0) {
+                int k = d->n[f].first;
+                wdom_append(d, n, k);
+                if (cjs) wjs_inserted(cjs, k);
+            }
+        }
+        ojs_free_cstring(ctx, (char*)s);
+        if (cjs) wjs_text_changed(cjs, n);
+        else wdoc_dom_changed(sd, WDC_LAYOUT);
+        return OJS_UNDEFINED;
+    }
+    case SB_BYID: {
+        const char* s = ojs_to_cstring(ctx, argc > 4 ? argv[4] : OJS_UNDEFINED, 0);
+        if (!s) return OJS_EXCEPTION;
+        int r = s[0] ? wdom_find_id(d, s) : -1;
+        ojs_free_cstring(ctx, (char*)s);
+        return ojs_int(r);
+    }
+    case SB_TAG: {
+        if (d->n[n].type != WN_ELEM) return ojs_string(ctx, "");
+        int l;
+        const char* t = wdom_tag_name(d, n, &l);
+        return ojs_string_len(ctx, t, (size_t)l);
+    }
+    case SB_TYPE: return ojs_int(d->n[n].type);
+    case SB_CONNECTED: return ojs_bool(wdom_is_connected(d, n));
+    case SB_PARENT: return ojs_int(d->n[n].parent);
+    case SB_CHILDREN: {
+        ojsv r = ojs_array(ctx);
+        uint32_t i = 0;
+        for (int c = d->n[n].first; c >= 0; c = d->n[c].next) ojs_set_index(ctx, r, i++, ojs_int(c));
+        return r;
+    }
+    case SB_GETATTR: {
+        size_t nl;
+        const char* nm = ojs_to_cstring(ctx, argc > 5 ? argv[5] : OJS_UNDEFINED, &nl);
+        if (!nm) return OJS_EXCEPTION;
+        int a = watom_find(&d->atoms, nm, (int)nl);
+        ojs_free_cstring(ctx, (char*)nm);
+        if (!a) return OJS_NULL;
+        int vl;
+        const char* v = wdom_attr(d, n, a, &vl);
+        return v ? ojs_string_len(ctx, v, (size_t)vl) : OJS_NULL;
+    }
+    case SB_HASATTR: {
+        size_t nl;
+        const char* nm = ojs_to_cstring(ctx, argc > 5 ? argv[5] : OJS_UNDEFINED, &nl);
+        if (!nm) return OJS_EXCEPTION;
+        int a = watom_find(&d->atoms, nm, (int)nl);
+        ojs_free_cstring(ctx, (char*)nm);
+        return ojs_bool(a && wdom_has_attr(d, n, a));
+    }
+    case SB_SETATTR: case SB_REMOVEATTR: {
+        size_t nl = 0, vl = 0;
+        const char* nm = ojs_to_cstring(ctx, argc > 5 ? argv[5] : OJS_UNDEFINED, &nl);
+        if (!nm) return OJS_EXCEPTION;
+        const char* val = op == SB_SETATTR ? ojs_to_cstring(ctx, argc > 6 ? argv[6] : OJS_UNDEFINED, &vl) : "";
+        if (!val) { ojs_free_cstring(ctx, (char*)nm); return OJS_EXCEPTION; }
+        int a = nl ? watom_intern(&d->atoms, nm, (int)nl) : 0;
+        if (!a) { ojs_free_cstring(ctx, (char*)nm); return OJS_UNDEFINED; }
+        if (op == SB_SETATTR) { wdom_set_attr(d, n, a, val, (int)vl); ojs_free_cstring(ctx, (char*)val); }
+        else wdom_remove_attr(d, n, a);
+        ojs_free_cstring(ctx, (char*)nm);
+        if (cjs) wjs_attr_changed(cjs, n, a);
+        else wdoc_dom_changed(sd, WDC_LAYOUT);
+        return OJS_UNDEFINED;
+    }
+    case SB_TEXT: {
+        int cap = 32768;
+        char* buf = (char*)w_malloc((size_t)cap);
+        if (!buf) return OJS_EXCEPTION;
+        int r = wdom_text_content(d, n, buf, cap);
+        ojsv out = ojs_string_len(ctx, buf, (size_t)r);
+        w_free(buf);
+        return out;
+    }
+    case SB_SETTEXT: {
+        size_t l;
+        const char* s = ojs_to_cstring(ctx, argc > 5 ? argv[5] : OJS_UNDEFINED, &l);
+        if (!s) return OJS_EXCEPTION;
+        while (d->n[n].first >= 0) {
+            int c = d->n[n].first;
+            wdom_remove(d, c);
+            if (cjs) wjs_removed(cjs, n, c);
+        }
+        if (l) {
+            int t = wdom_create_text(d, s, (int)l);
+            if (t >= 0) {
+                wdom_append(d, n, t);
+                if (cjs) wjs_inserted(cjs, t);
+            }
+        }
+        ojs_free_cstring(ctx, (char*)s);
+        if (cjs) wjs_text_changed(cjs, n);
+        else wdoc_dom_changed(sd, WDC_LAYOUT);
+        return OJS_UNDEFINED;
+    }
+    case SB_HTML: {
+        struct wbuf b;
+        memset(&b, 0, sizeof b);
+        wdom_serialize(d, n, argc > 5 && ojs_to_bool(ctx, argv[5]), &b);
+        ojsv out = b.p ? ojs_string_len(ctx, b.p, (size_t)b.len) : ojs_string(ctx, "");
+        w_free(b.p);
+        return out;
+    }
+    case SB_SETHTML: {
+        size_t l;
+        const char* s = ojs_to_cstring(ctx, argc > 5 ? argv[5] : OJS_UNDEFINED, &l);
+        if (!s) return OJS_EXCEPTION;
+        while (d->n[n].first >= 0) {
+            int c = d->n[n].first;
+            wdom_remove(d, c);
+            if (cjs) wjs_removed(cjs, n, c);
+        }
+        int f = wdom_create_fragment(d);
+        if (f >= 0) {
+            int ct = d->n[n].type == WN_ELEM && d->n[n].ns == NS_HTML ? d->n[n].tag : T_body;
+            whtml_parse_fragment_ctx(d, f, ct, s, (int)l);
+            if (cjs) mark_scripts_started(cjs, f);
+            while (d->n[f].first >= 0) {
+                int k = d->n[f].first;
+                wdom_append(d, n, k);
+                if (cjs) wjs_inserted(cjs, k);
+            }
+        }
+        ojs_free_cstring(ctx, (char*)s);
+        if (cjs) wjs_text_changed(cjs, n);
+        else wdoc_dom_changed(sd, WDC_LAYOUT);
+        return OJS_UNDEFINED;
+    }
+    case SB_RECT: {
+        int x, y, w, h;
+        if (d->n[n].type != WN_ELEM || !wdom_is_connected(d, n) || !wdoc_node_rect(sd, n, &x, &y, &w, &h))
+            return OJS_NULL;
+        ojsv r = ojs_array(ctx);
+        ojs_set_index(ctx, r, 0, ojs_int(x));
+        ojs_set_index(ctx, r, 1, ojs_int(y));
+        ojs_set_index(ctx, r, 2, ojs_int(w));
+        ojs_set_index(ctx, r, 3, ojs_int(h));
+        return r;
+    }
+    case SB_QUERY: {
+        int32_t root = -1;
+        if (argc < 6 || ojs_to_int32(ctx, &root, argv[4]) < 0) return OJS_UNDEFINED;
+        int32_t all = 0;
+        if (argc > 6) ojs_to_int32(ctx, &all, argv[6]);
+        size_t sl;
+        const char* s = ojs_to_cstring(ctx, argv[5], &sl);
+        if (!s) return OJS_EXCEPTION;
+        struct wselq* q = sl ? css_selq_compile(d, s, (int)sl) : 0;
+        ojs_free_cstring(ctx, (char*)s);
+        if (!q) return OJS_NULL;
+        ojsv r;
+        if (root < 0 || root >= d->nn) root = d->root;
+        if (all) {
+            r = ojs_array(ctx);
+            uint32_t i = 0;
+            for (int c = d->n[root].first; c >= 0; c = wdom_next(d, c, root))
+                if (d->n[c].type == WN_ELEM && css_selq_match(q, d, c)) ojs_set_index(ctx, r, i++, ojs_int(c));
+        } else {
+            r = ojs_int(-1);
+            for (int c = d->n[root].first; c >= 0; c = wdom_next(d, c, root))
+                if (d->n[c].type == WN_ELEM && css_selq_match(q, d, c)) { r = ojs_int(c); break; }
+        }
+        css_selq_free(q);
+        return r;
+    }
+    }
+    return OJS_UNDEFINED;
+}
+
+NATIVE(n_node_id) {
+    struct wjs* js = JSX(ctx); UNUSED_THIS;
+    return ojs_int(argc > 0 ? wjs_node_of(js, argv[0]) : -1);
+}
+
 static const struct ojs_func_entry dom_funcs[] = {
     { "ntype", n_ntype, 1 },
     { "ns", n_ns, 1 },
@@ -1064,6 +1336,8 @@ static const struct ojs_func_entry dom_funcs[] = {
     { "setMutationHook", n_set_mo, 1 },
     { "setProtoFor", n_set_proto_for, 1 },
     { "zip", n_zip, 3 },
+    { "sibdom", n_sibdom, 4 },
+    { "nodeId", n_node_id, 1 },
 };
 
 void wjs_dom_install(struct wjs* js, ojsv natives) {

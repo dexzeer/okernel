@@ -4691,6 +4691,15 @@ methods(D, {
     startViewTransition(cb) { const p = Promise.resolve().then(() => cb && cb()); return { finished: p, ready: p, updateCallbackDone: p, skipTransition() {} }; }
 });
 accessor(D, 'documentElement', function () { return W.root(); });
+// document.featurePolicy: the Permissions-Policy Policy object. We serve no Permissions-Policy
+// header, so every standard feature is allowed in this document (the spec default).
+const featurePolicy = {
+    features() { return []; },
+    allowedFeatures() { return []; },
+    allowsFeature(f) { return typeof f === 'string'; },
+    getAllowlistForFeature() { return '*'; }
+};
+accessor(D, 'featurePolicy', function () { return featurePolicy; });
 accessor(D, 'head', function () { return W.query(document, 'head', false); });
 accessor(D, 'body', function () { return W.query(document, 'body', false) || W.query(document, 'frameset', false); },
     function (b) { const old = this.body; const html = W.root(); if (!html || !b) return; if (old) html.replaceChild(b, old); else html.appendChild(b); });
@@ -5010,6 +5019,21 @@ class CSSRule {
 }
 CSSRule.STYLE_RULE = 1; CSSRule.IMPORT_RULE = 3; CSSRule.MEDIA_RULE = 4; CSSRule.FONT_FACE_RULE = 5; CSSRule.KEYFRAMES_RULE = 7;
 class StyleSheet {}
+// CSSRuleList is LIVE in browsers: scripts capture it once (const {cssRules} = sheet) and
+// keep reading it after insertRule/deleteRule — it must reflect the sheet's current rules,
+// including indexed access (cssRules[0].selectorText)
+class CSSRuleList {
+    constructor(sheet) { hidden(this, '_sheet', sheet); hidden(this, '_n', 0); }
+    get length() { return this._sheet._rules.length; }
+    item(i) { const r = this._sheet._rules[i]; return r === undefined ? null : new CSSRule(r, this._sheet); }
+    [Symbol.iterator]() { const s = this._sheet; let i = 0; return { next() { return i < s._rules.length ? { value: new CSSRule(s._rules[i++], s), done: false } : { value: undefined, done: true } } } }
+    _sync() {
+        for (let i = this._sheet._rules.length; i < this._n; i++) delete this[i];
+        for (let i = 0; i < this._sheet._rules.length; i++)
+            Object.defineProperty(this, i, { value: new CSSRule(this._sheet._rules[i], this._sheet), enumerable: true, configurable: true, writable: false });
+        this._n = this._sheet._rules.length;
+    }
+}
 class CSSStyleSheet extends StyleSheet {
     constructor(opts) {
         super();
@@ -5023,7 +5047,10 @@ class CSSStyleSheet extends StyleSheet {
         const m = opts && opts.media ? String(opts.media) : '';
         this.media = Object.assign(m ? m.split(',').map(s => s.trim()) : [], { mediaText: m, appendMedium() {}, deleteMedium() {} });
     }
-    get cssRules() { return this._rules.map(t => new CSSRule(t, this)); }
+    get cssRules() {
+        if (!this._rl) { hidden(this, '_rl', new CSSRuleList(this)); this._rl._sync(); }
+        return this._rl;
+    }
     get rules() { return this.cssRules; }
     get ownerRule() { return null; }
     replaceSync(text) { this._rules = splitRules(String(text)); this._sync(); }
@@ -5032,10 +5059,11 @@ class CSSStyleSheet extends StyleSheet {
         index = index === undefined ? 0 : index | 0;
         if (index < 0 || index > this._rules.length) throw new DOMException('index out of range', 'IndexSizeError');
         this._rules.splice(index, 0, String(rule));
+        if (this._rl) this._rl._sync();
         this._sync();
         return index;
     }
-    deleteRule(i) { this._rules.splice(i | 0, 1); this._sync(); }
+    deleteRule(i) { this._rules.splice(i | 0, 1); if (this._rl) this._rl._sync(); this._sync(); }
     addRule(sel, style, idx) { return this.insertRule(sel + '{' + style + '}', idx === undefined ? this._rules.length : idx); }
     removeRule(i) { this.deleteRule(i || 0); }
     _text() { return this._rules.join('\n'); }
@@ -5102,7 +5130,7 @@ function idlGet(proto, k, fn) {
 const navData = {
     userAgent: W.userAgent(),     // the same string the HTTP User-Agent header carries (src/web/wua.h)
     appName: 'Netscape', appCodeName: 'Mozilla', appVersion: W.userAgent().replace(/^Mozilla\//, ''), product: 'Gecko', productSub: '20030107',
-    vendor: 'okernel', vendorSub: '', platform: 'Linux i686', language: 'en-US', languages: ['en-US', 'en'],
+    vendor: 'okernel', vendorSub: '', platform: 'Linux x86_64', language: 'en-US', languages: ['en-US', 'en'],
     cookieEnabled: true, onLine: true, doNotTrack: '1', hardwareConcurrency: 1, maxTouchPoints: 0, deviceMemory: 1,
     pdfViewerEnabled: false, webdriver: false, plugins: [], mimeTypes: [],
     javaEnabled() { return false; },
@@ -5594,7 +5622,26 @@ function perfMeasure(name, a, b) {
     perfAdd(e);
     return e;
 }
-const navEntry = () => perfEntry(PerformanceNavigationTiming.prototype, { name: W.docURL(), entryType: 'navigation', startTime: 0, duration: W.now(), type: 'navigate', redirectCount: 0, initiatorType: 'navigation', nextHopProtocol: 'h2' });
+// Navigation Timing level 2: relative (ms since timeOrigin) phases. The engine does not
+// measure every sub-phase, so the deltas mirror performance.timing (mostly 0 — the same
+// class of value a cached load reports); transfer/encoded sizes are 0 ("not exposed",
+// which is what the spec says for cross-origin resources without Timing-Allow-Origin).
+const navEntry = () => {
+    const t = performance.timing || {}, ns = +t.navigationStart || 0, rel = k => (+t[k] || ns) - ns;
+    return perfEntry(PerformanceNavigationTiming.prototype, {
+        name: W.docURL(), entryType: 'navigation', startTime: 0, duration: W.now(),
+        type: 'navigate', redirectCount: 0, initiatorType: 'navigation', nextHopProtocol: 'h2',
+        unloadEventStart: rel('unloadEventStart'), unloadEventEnd: rel('unloadEventEnd'),
+        domInteractive: rel('domInteractive'), domContentLoadedEventStart: rel('domContentLoadedEventStart'),
+        domContentLoadedEventEnd: rel('domContentLoadedEventEnd'), domComplete: rel('domComplete'),
+        loadEventStart: rel('loadEventStart'), loadEventEnd: rel('loadEventEnd'),
+        redirectStart: 0, redirectEnd: 0, fetchStart: rel('fetchStart'), domainLookupStart: rel('domainLookupStart'),
+        domainLookupEnd: rel('domainLookupEnd'), connectStart: rel('connectStart'), secureConnectionStart: 0,
+        connectEnd: rel('connectEnd'), requestStart: rel('requestStart'), responseStart: rel('responseStart'),
+        responseEnd: rel('responseEnd'), transferSize: 0, encodedBodySize: 0, decodedBodySize: 0,
+        serverTiming: []
+    });
+};
 Object.assign(Performance.prototype, {
     mark: perfMark, measure: perfMeasure,
     clearMarks(n) { for (let i = PERF_ENTRIES.length - 1; i >= 0; i--) if (PERF_ENTRIES[i].entryType === 'mark' && (n === undefined || PERF_ENTRIES[i].name === String(n))) PERF_ENTRIES.splice(i, 1); },
@@ -6319,10 +6366,265 @@ const FRAME_DEPTH = W.frameDepth();
 const FRAME_NAME = (W.frameName && W.frameName()) || '';   // the <iframe name=""> this realm lives in (window.name)
 const REMOTE_TOKEN = {};
 const REMOTES = new WeakMap();
+// Sibling WindowProxies (parent.frames[name] of a frame realm), cached per <iframe> node id in
+// the parent document so repeated lookups and event.source are the same object.
+const SIBREMOTES = new Map();
+// Frame debugging: every RemoteWindow / frames access the engine cannot serve is traced here
+// (level 4 = engine trace with its own budget). This is the "what does the widget want" list
+// used to grow the cross-frame surface honestly.
+const FW_TAG = (() => { try { const u = W.docURL().split('/').pop() || W.docURL(); return u.slice(0, 28); } catch (e) { return '?'; } })();
+let fw_n = 0, fw_last = '', fw_rep = 0;
+function fw(m) {
+    if (fw_n >= 400) return;
+    if (m === fw_last) { fw_rep++; if (fw_rep % 10) return; } else { fw_last = m; fw_rep = 0; }
+    try { W.log(4, '[fwtrace ' + FW_TAG + '] ' + m + (fw_rep ? ' (x' + (fw_rep + 1) + ')' : '')); } catch (e) { /* tracing must never break the page */ }
+    fw_n++;
+}
+function fwStack() {
+    try {
+        const s = String(new Error().stack || '');
+        return s.split('\n').slice(3, 8).map(x => x.trim().replace(/\?.*:/, ':').slice(0, 90)).join(' | ');
+    } catch (e) { return ''; }
+}
+// The shell's table of the child frames of one of this realm's ancestor windows, refreshed
+// before every realm run: [{name, node, origin}, ...]. which 0 = my parent's children (for a
+// top-level document: its own children), 1 = my top's children.
+function sibTable(which) {
+    try { const t = JSON.parse(W.frameSiblings(which) || '[]'); return Array.isArray(t) ? t : []; } catch (e) { return []; }
+}
+function sibOriginOf(node) {
+    for (const s of sibTable(0)) if (s.node === node) return s.origin || '';
+    return '';
+}
+// ---- same-origin frame documents (the bridge) ----------------------------------------
+// A same-origin frame's document is reachable: own children through contentWindow, siblings
+// through parent.frames[name]. The proxies below forward every access to the C sibdom()
+// dispatcher (wjs_dom.c), which works on the child document's DOM directly — same process,
+// no realm reentrancy: reads are plain lookups, writes run the child realm's own mutation
+// hooks so its pipeline restyles, relayouts and repaints. The surface grows with the
+// [fwtrace] list as widgets ask for more; unserved accesses are traced, never faked.
+// sibdom() op codes — keep in sync with the SB_* enum in wjs_dom.c
+const SB_VALID = 0, SB_BYID = 1, SB_TAG = 2, SB_TYPE = 3, SB_GETATTR = 4, SB_SETATTR = 5, SB_HASATTR = 6,
+      SB_REMOVEATTR = 7, SB_TEXT = 8, SB_SETTEXT = 9, SB_HTML = 10, SB_SETHTML = 11, SB_CHILDREN = 12,
+      SB_PARENT = 13, SB_CONNECTED = 14, SB_RECT = 15, SB_QUERY = 16, SB_BODY = 17, SB_ROOT = 18,
+      SB_CREATE = 19, SB_CREATETEXT = 20, SB_APPEND = 21, SB_INSERTBEFORE = 22, SB_REMOVECHILD = 23,
+      SB_APPENDHTML = 24;
+const SIBDOCS = new Map(), SIBELS = new Map();
+const SB_NAMES = ['valid', 'byId', 'tag', 'type', 'getAttr', 'setAttr', 'hasAttr', 'rmAttr', 'text', 'setText', 'html', 'setHTML', 'children', 'parent', 'conn', 'rect', 'query', 'body', 'root', 'create', 'createText', 'append', 'insBefore', 'rmChild', 'appendHTML'];
+function sibTraceOp(which, elnode, opName, n, a) {
+    fw('sibop ' + which + ':' + elnode + ' ' + opName + ' n=' + n + (typeof a === 'string' ? ' [' + a.slice(0, 48) + ']' : ''));
+}
+function sibEntry(which, elnode) {
+    if (typeof elnode !== 'number' || elnode < 0) return null;
+    for (const e of sibTable(which)) if (e.node === elnode) return e;
+    return null;
+}
+function ancEntry(kind) {                     // 0 = parent document, 1 = top document
+    try { const t = JSON.parse(W.frameAncestors() || '[]'); return (Array.isArray(t) && t[kind]) || null; } catch (e) { return null; }
+}
+function sibStyleProxy(doc, node) {
+    const op = doc._op;
+    const attr = (v) => { if (v === undefined) { const s = op(SB_GETATTR, node, 'style'); return s === null ? '' : s; } op(SB_SETATTR, node, 'style', String(v)); };
+    const decls = () => parseDecls(attr());
+    const commit = list => attr(serializeDecls(list));
+    return new Proxy({
+        get cssText() { return attr(); },
+        set cssText(v) { attr(String(v)); },
+        get length() { return decls().length; },
+        item(i) { const d = decls()[i]; return d ? d[0] : ''; },
+        getPropertyValue(p) { const n = String(p).startsWith('--') ? String(p) : String(p).toLowerCase(); const d = decls().find(x => x[0] === n); return d ? d[1] : ''; },
+        setProperty(p, v, prio) {
+            const name = String(p).startsWith('--') ? String(p) : String(p).toLowerCase();
+            const list = decls();
+            const i = list.findIndex(x => x[0] === name);
+            if (v === null || v === undefined || String(v) === '') { if (i >= 0) { list.splice(i, 1); commit(list); } return; }
+            const d = [name, String(v).trim(), prio === 'important' ? 'important' : ''];
+            if (i >= 0) list[i] = d; else list.push(d);
+            commit(list);
+        },
+        removeProperty(p) { const old = this.getPropertyValue(p); this.setProperty(p, ''); return old; }
+    }, styleProxyHandler);
+}
+function sibClassList(doc, node) {
+    const op = doc._op;
+    const set = () => new Set((op(SB_GETATTR, node, 'class') || '').split(/\s+/).filter(Boolean));
+    const put = s => op(SB_SETATTR, node, 'class', Array.from(s).join(' '));
+    return {
+        add(...cs) { const s = set(); for (const c of cs) s.add(c); put(s); },
+        remove(...cs) { const s = set(); for (const c of cs) s.delete(c); put(s); },
+        contains(c) { return set().has(c); },
+        toggle(c, force) { const s = set(); const has = s.has(c); if (force === undefined ? !has : force) s.add(c); else s.delete(c); put(s); return !has; }
+    };
+}
+function sibEl(doc, node) {
+    if (typeof node !== 'number' || node < 0) return null;
+    const key = doc._k + ':' + node;
+    let el = SIBELS.get(key);
+    if (el) return el;
+    const op = doc._op;
+    const self = { _doc: doc, _node: node, _op: op };
+    const attr = nm => { const v = op(SB_GETATTR, node, nm); return v === null ? null : v; };
+    const rect = () => { const r = op(SB_RECT, node); return r ? { x: r[0], y: r[1], width: r[2], height: r[3], top: r[1], left: r[0], bottom: r[1] + r[3], right: r[0] + r[2] } : null; };
+    el = new Proxy(self, {
+        get(t, k) {
+            if (typeof k === 'symbol') return undefined;
+            switch (k) {
+            case '_node': return node;
+            case 'nodeType': { const ty = op(SB_TYPE, node); return ty === 1 ? 1 : ty === 2 ? 3 : ty === 3 ? 8 : ty === 0 ? 9 : 11; }
+            case 'tagName': case 'nodeName': { const tg = op(SB_TAG, node); return tg ? String(tg).toUpperCase() : undefined; }
+            case 'localName': return op(SB_TAG, node) || undefined;
+            case 'id': { const v = attr('id'); return v === null ? '' : v; }
+            case 'className': { const v = attr('class'); return v === null ? '' : v; }
+            case 'isConnected': return op(SB_CONNECTED, node) === true;
+            case 'parentNode': case 'parentElement': { const p = op(SB_PARENT, node); return p >= 0 ? sibEl(doc, p) : null; }
+            case 'childNodes': { const a = op(SB_CHILDREN, node) || []; return a.map(n => sibEl(doc, n)); }
+            case 'children': {
+                const a = op(SB_CHILDREN, node) || [];
+                return a.filter(n => op(SB_TYPE, n) === 1).map(n => sibEl(doc, n));
+            }
+            case 'firstChild': case 'firstElementChild': { const a = op(SB_CHILDREN, node) || []; return a.length ? sibEl(doc, a[0]) : null; }
+            case 'lastChild': case 'lastElementChild': { const a = op(SB_CHILDREN, node) || []; return a.length ? sibEl(doc, a[a.length - 1]) : null; }
+            case 'nextSibling': case 'nextElementSibling': case 'previousSibling': case 'previousElementSibling': {
+                const p = op(SB_PARENT, node);
+                if (p < 0) return null;
+                const a = op(SB_CHILDREN, p) || [];
+                const i = a.indexOf(node);
+                if (i < 0) return null;
+                const j = k.startsWith('next') ? i + 1 : i - 1;
+                return j >= 0 && j < a.length ? sibEl(doc, a[j]) : null;
+            }
+            case 'textContent': return op(SB_TEXT, node) || '';
+            case 'innerHTML': return op(SB_HTML, node, false) || '';
+            case 'outerHTML': return op(SB_HTML, node, true) || '';
+            case 'value': { const v = attr('value'); return v === null ? '' : v; }
+            case 'checked': return attr('checked') !== null;
+            case 'type': case 'name': case 'title': { const v = attr(k); return v === null ? '' : v; }
+            case 'style': return sibStyleProxy(doc, node);
+            case 'classList': return sibClassList(doc, node);
+            case 'offsetWidth': case 'clientWidth': case 'scrollWidth': { const r = op(SB_RECT, node); return r ? r.width : 0; }
+            case 'offsetHeight': case 'clientHeight': case 'scrollHeight': { const r = op(SB_RECT, node); return r ? r.height : 0; }
+            case 'offsetLeft': { const r = op(SB_RECT, node); return r ? r.left : 0; }
+            case 'offsetTop': { const r = op(SB_RECT, node); return r ? r.top : 0; }
+            }
+            switch (k) {
+            case 'getAttribute': return nm => { const v = op(SB_GETATTR, node, String(nm)); return v === null ? null : v; };
+            case 'setAttribute': return (nm, v) => { op(SB_SETATTR, node, String(nm), v === null || v === undefined ? '' : String(v)); };
+            case 'removeAttribute': return nm => { op(SB_REMOVEATTR, node, String(nm)); };
+            case 'hasAttribute': return nm => op(SB_HASATTR, node, String(nm)) === true;
+            case 'getAttributeNames': return () => { fw('sibel.getAttributeNames — not served'); return []; };
+            case 'appendChild': return c => {
+                if (!c || typeof c._node !== 'number') { fw('sibel.appendChild(foreign)'); return c; }
+                op(SB_APPEND, node, c._node);
+                return c;
+            };
+            case 'insertBefore': return (c, ref) => {
+                if (!c || typeof c._node !== 'number') { fw('sibel.insertBefore(foreign)'); return c; }
+                op(SB_INSERTBEFORE, node, c._node, ref && typeof ref._node === 'number' ? ref._node : -1);
+                return c;
+            };
+            case 'removeChild': return c => {
+                if (!c || typeof c._node !== 'number') return c;
+                op(SB_REMOVECHILD, node, c._node);
+                return c;
+            };
+            case 'remove': return () => { const p = op(SB_PARENT, node); if (p >= 0) op(SB_REMOVECHILD, p, node); };
+            case 'querySelector': return s => { const n = op(SB_QUERY, node, String(s), 0); return typeof n === 'number' && n >= 0 ? sibEl(doc, n) : null; };
+            case 'querySelectorAll': return s => { const a = op(SB_QUERY, node, String(s), 1); return a || []; };
+            case 'getBoundingClientRect': return () => rect();
+            case 'addEventListener': return (ty) => { fw('sibel.addEventListener(' + ty + ') recorded, not delivered'); };
+            case 'removeEventListener': return () => {};
+            case 'focus': case 'blur': case 'click': return () => { fw('sibel.' + k + '() — not delivered'); };
+            case 'contains': return () => false;
+            }
+            fw('sibel.' + op(SB_TAG, node) + '#' + node + '.' + String(k) + ' — not served');
+            return undefined;
+        },
+        set(t, k, v) {
+            if (typeof k !== 'string') return true;
+            switch (k) {
+            case 'id': case 'name': case 'title': case 'type': op(SB_SETATTR, node, k, String(v)); return true;
+            case 'className': op(SB_SETATTR, node, 'class', String(v)); return true;
+            case 'value': op(SB_SETATTR, node, 'value', String(v)); return true;
+            case 'checked': if (v) op(SB_SETATTR, node, 'checked', ''); else op(SB_REMOVEATTR, node, 'checked'); return true;
+            case 'textContent': op(SB_SETTEXT, node, v === null || v === undefined ? '' : String(v)); return true;
+            case 'innerHTML': op(SB_SETHTML, node, v === null || v === undefined ? '' : String(v)); return true;
+            case 'outerHTML': fw('sibel.outerHTML set — not served'); return true;
+            case 'hidden': if (v) op(SB_SETATTR, node, 'hidden', ''); else op(SB_REMOVEATTR, node, 'hidden'); return true;
+            }
+            fw('sibel.' + String(k) + ' set — not served');
+            return true;
+        },
+        has(t, k) { return typeof k === 'string'; }
+    });
+    SIBELS.set(key, el);
+    return el;
+}
+function sibDocProxy(which, elnode, epoch) {
+    const key = which + ':' + elnode + ':' + epoch;
+    let doc = SIBDOCS.get(key);
+    if (doc) return doc;
+    const op = (o, n, a, b) => {
+        sibTraceOp(which, elnode, SB_NAMES[o] || o, n, a);
+        return W.sibdom(o, which, elnode, epoch, n, a === undefined ? 0 : a, b === undefined ? 0 : b);
+    };
+    const bodyNode = () => { const n = op(SB_BODY, -1); return typeof n === 'number' ? n : -1; };
+    doc = new Proxy({ _which: which, _elnode: elnode, _epoch: epoch, _op: op }, {
+        get(t, k) {
+            if (typeof k === 'symbol') return undefined;
+            switch (k) {
+            case '_k': return key;
+            case 'nodeType': return 9;
+            case 'nodeName': return '#document';
+            case 'readyState': return 'complete';
+            case 'body': { const n = bodyNode(); return n >= 0 ? sibEl(doc, n) : null; }
+            case 'documentElement': { const n = op(SB_ROOT, -1); return typeof n === 'number' && n >= 0 ? sibEl(doc, n) : null; }
+            case 'hidden': return false;
+            case 'visibilityState': case 'visibilitystate': return 'visible';
+            }
+            switch (k) {
+            case 'getElementById': return id => { const n = op(SB_BYID, String(id)); return typeof n === 'number' && n >= 0 ? sibEl(doc, n) : null; };
+            case 'querySelector': return s => { const n = op(SB_QUERY, -1, String(s), 0); return typeof n === 'number' && n >= 0 ? sibEl(doc, n) : null; };
+            case 'querySelectorAll': return s => { const a = op(SB_QUERY, -1, String(s), 1); return a || []; };
+            case 'createElement': return tag => { const n = op(SB_CREATE, String(tag)); return typeof n === 'number' && n >= 0 ? sibEl(doc, n) : null; };
+            case 'createTextNode': return s => { const n = op(SB_CREATETEXT, String(s)); return typeof n === 'number' && n >= 0 ? sibEl(doc, n) : null; };
+            case 'addEventListener': return ty => { fw('sibdoc.addEventListener(' + ty + ') recorded, not delivered'); };
+            case 'removeEventListener': return () => {};
+            case 'write': return s => { const n = bodyNode(); if (n >= 0) op(SB_APPENDHTML, n, String(s)); };
+            case 'open': case 'close': return () => {};
+            }
+            fw('sibdoc[' + key + '].' + String(k) + ' — not served');
+            return undefined;
+        },
+        has(t, k) { return typeof k === 'string'; }
+    });
+    SIBDOCS.set(key, doc);
+    return doc;
+}
 class RemoteWindow {
-    constructor(tok, kind, node) {
+    constructor(tok, kind, node, origin) {
         if (tok !== REMOTE_TOKEN) illegal();
-        hidden(this, '_kind', kind); hidden(this, '_node', node);
+        hidden(this, '_kind', kind); hidden(this, '_node', node); hidden(this, '_origin', origin || '');
+    }
+    _tag() { return this._kind === 0 ? 'parent' : this._kind === 1 ? 'top' : this._kind === 3 ? 'sib#' + this._node : 'child#' + this._node; }
+    _elDesc() {
+        if (this._kind !== 2 || !this._node || typeof this._node.getAttribute !== 'function') return '';
+        let s = '';
+        try {
+            const src = this._node.getAttribute('src'), nm = this._node.getAttribute('name');
+            s = ' src=' + (src ? JSON.stringify(src).slice(0, 60) : '(none)');
+            if (nm) s += ' name=' + JSON.stringify(nm).slice(0, 40);
+            const id = this._node.id;
+            if (id) s += ' id=' + JSON.stringify(String(id)).slice(0, 40);
+        } catch (e) { /* the element may be stale */ }
+        return s;
+    }
+    _blocked(k) {
+        if (this._kind === 3 && this._origin && this._origin === location.origin)
+            fw('sib#' + this._node + ' SAME-ORIGIN .' + k + ' wanted (bridge pending) @' + fwStack());
+        else if (this._kind === 2)
+            fw(this._tag() + '.' + k + ' blocked' + this._elDesc() + ' @' + fwStack());
+        else fw(this._tag() + '.' + k + ' blocked @' + fwStack());
+        throw new DOMException("Blocked a frame from accessing a cross-origin frame.", 'SecurityError');
     }
     postMessage(msg, opts, transfer) {
         if (arguments.length === 0) throw new TypeError("Failed to execute 'postMessage' on 'Window': 1 argument required, but only 0 present.");
@@ -6349,21 +6651,55 @@ class RemoteWindow {
         W.postFrameMsg(this._kind, this._node === null ? -1 : this._node, xser(payload), target);
     }
     get closed() { return false; }
-    get length() { return 0; }
+    get length() {
+        // window.length = the number of child frames of THAT window
+        if (this._kind === 0 || this._kind === 1) return sibTable(this._kind === 1 ? 1 : 0).length;
+        return 0;
+    }
     get window() { return this; }
     get self() { return this; }
     get parent() { return FRAME_DEPTH > 0 ? remoteWindow(0, null) : G; }
     get top() { return FRAME_DEPTH > 0 ? remoteWindow(1, null) : G; }
     get opener() { return null; }
     get frames() { return framesRemote(this); }
-    get location() { throw new DOMException("Blocked a frame from accessing a cross-origin frame.", 'SecurityError'); }
-    get document() { throw new DOMException("Blocked a frame from accessing a cross-origin frame.", 'SecurityError'); }
+    get location() { return this._blocked('location'); }
+    get document() {
+        // same-origin frames expose their document through the bridge; everything else stays blocked
+        if (this._kind === 2 && this._node && typeof this._node.getAttribute === 'function') {
+            const nd = W.nodeId(this._node);
+            const e = sibEntry(2, nd);
+            if (e && e.origin && e.origin === location.origin) return sibDocProxy(2, nd, e.epoch);
+            fw('child#' + nd + '.document unavailable (origin=' + (e ? e.origin : 'no-slot') + ' own=' + location.origin + ')');
+        }
+        if (this._kind === 3 && this._origin && this._origin === location.origin) {
+            const e = sibEntry(0, this._node);
+            if (e && e.origin === location.origin) return sibDocProxy(0, this._node, e.epoch);
+            fw('sib#' + this._node + '.document unavailable (no current table entry)');
+        }
+        if ((this._kind === 0 || this._kind === 1) && FRAME_DEPTH > 0) {
+            // a nested frame reaching its parent/top document (a blob frame's UI writes into its parent)
+            const a = ancEntry(this._kind === 1 ? 1 : 0);
+            if (a && a.origin && a.origin === location.origin) return sibDocProxy(this._kind === 1 ? 4 : 3, -1, a.epoch);
+            fw('RW(' + this._tag() + ').document unavailable (anc origin=' + (a ? a.origin : 'none') + ' own=' + location.origin + ')');
+        }
+        return this._blocked('document');
+    }
     focus() {}
     blur() {}
     close() {}
 }
 Object.defineProperty(RemoteWindow.prototype, Symbol.toStringTag, { value: 'Window', configurable: true });
+function sibRemote(node, originHint) {
+    let r = SIBREMOTES.get(node);
+    if (!r) {
+        r = wrapRemote(new RemoteWindow(REMOTE_TOKEN, 3, node, originHint !== undefined ? originHint : sibOriginOf(node)));
+        SIBREMOTES.set(node, r);
+        fw('frames -> sib#' + node + ' origin=' + (r._origin || '?'));
+    }
+    return r;
+}
 function remoteWindow(kind, el) {
+    if (kind === 3) return sibRemote(el);
     if (kind === 2) {
         let r = REMOTES.get(el);
         if (!r) REMOTES.set(el, r = wrapRemote(new RemoteWindow(REMOTE_TOKEN, 2, el)));
@@ -6392,21 +6728,38 @@ function wrapRemote(w) {
             if (REMOTE_GLOBALS.has(k) && G[k] !== undefined) return G[k];
             // anything else is not reachable from this realm: undefined, not a throw (a
             // throw here breaks widgets that probe `frame[name]` while they set up)
+            fw('RW(' + (w._kind === 2 ? 'child{' + w._elDesc() + '}' : w._tag()) + ').' + String(k) + ' -> undefined');
             return undefined;
         },
         has(t, k) { return k in t; },
         set(t, k, v) { return Reflect.set(t, k, v, t); }
     });
 }
-// Another window's `frames`: a frame that looks itself up by name in an ancestor
-// (parent.frames[window.name], which is how reCAPTCHA's bframe finds its own window)
-// gets this realm's window; everything else is not reachable from here.
+// Another window's `frames`: indexed and named access to that window's child frames, from the
+// shell's table (frameSiblings, refreshed before every realm run). A frame that looks itself up
+// by name in an ancestor (parent.frames[window.name], which is how reCAPTCHA's bframe finds its
+// own window) gets this realm's window; a named sibling gets its WindowProxy — per spec this
+// works across origins (postMessage, frames, length, ...), and it is the SAME-ORIGIN case (both
+// frames of a reCAPTCHA widget are google.com) that unlocks .document on it. Child windows' own
+// children live in their document and stay unreachable from here.
 function framesRemote(w) {
+    if (w._kind === 2) {
+        if (!w._frames) hidden(w, '_frames', new Proxy({}, {
+            get(t, k) { if (k === 'length') return 0; if (typeof k !== 'symbol') fw('child#' + w._node + '.frames[' + String(k) + '] miss'); return undefined; },
+            has(t, k) { return typeof k === 'string'; }
+        }));
+        return w._frames;
+    }
+    const which = w._kind === 1 ? 1 : 0;
     if (!w._frames) hidden(w, '_frames', new Proxy({}, {
         get(t, k) {
             if (typeof k === 'symbol') return undefined;
-            if (k === 'length') return 0;
+            const tb = sibTable(which);
+            if (k === 'length') return tb.length;
+            if (/^\d+$/.test(String(k))) { const e = tb[+k]; if (e) return sibRemote(e.node, e.origin); fw('frames[' + String(k) + '] miss'); return undefined; }
             if (FRAME_NAME && String(k) === FRAME_NAME) return G;
+            for (const e of tb) if (e.name === String(k)) { fw('frames[' + String(k) + '] -> sib#' + e.node + ' epoch=' + e.epoch); return sibRemote(e.node, e.origin); }
+            fw('frames[' + String(k) + '] miss (which=' + which + ' have[' + tb.map(x => x.name).join(',') + '])');
             return undefined;
         },
         has(t, k) { return typeof k === 'string'; }
@@ -6503,12 +6856,15 @@ function xdes(text) {
 function onFrameMessage(data, fromOrigin, targetOrigin, srcKind, srcEl) {
     const own = location.origin;
     if (targetOrigin !== '*' && targetOrigin !== own) return;           // addressed to another origin: dropped, as a browser does
+    fw('MSG from=' + fromOrigin + ' [' + String(data).slice(0, 600) + ']');
     // a cross-frame message is dispatched by the user agent, so isTrusted must be true:
     // widget scripts (Cloudflare Turnstile) drop untrusted messages outright
     const mk = (type, init) => { const e = new MessageEvent(type, init); hidden(e, 'isTrusted', true); return e; };
     let v, ports = [];
     try { v = xdes(data); } catch (e) { dispatch(G, mk('messageerror', { origin: fromOrigin })); return; }
-    const source = srcKind === 2 && srcEl ? remoteWindow(2, srcEl) : remoteWindow(0, null);
+    const source = srcKind === 2 && srcEl ? remoteWindow(2, srcEl)
+                 : srcKind === 3 ? sibRemote(typeof srcEl === 'number' ? srcEl : -1)
+                 : remoteWindow(0, null);
     if (v && typeof v === 'object' && !Array.isArray(v)) {
         if (Array.isArray(v[XFER_TAG])) {                       // transferred MessagePorts
             for (const id of v[XFER_TAG]) ports.push(xportProxy(String(id), source));
@@ -7528,7 +7884,29 @@ function activate(el) {
     if (name === 'summary') { const d = W.parent(el); if (d && W.name(d) === 'details') d.open = !d.open; }
 }
 
+// the shell asks for a blob: URL's bytes when an <iframe src="blob:..."> gets its frame slot:
+// blob documents are real same-origin documents (the Turnstile challenge nests its UI frame this way)
+function blobContent(url) {
+    const b = OBJURLS.get(String(url));
+    if (b instanceof Blob) return new Uint8Array(b._b);
+    return null;
+}
+// a resource completed: performance resource timing entry (per-resource durations are not
+// tracked yet, so startTime/duration are coarse; sizes are 0 = "not exposed", which is what
+// the spec says for cross-origin resources without Timing-Allow-Origin)
+function onResourceTiming(url, status, bytes) {
+    try {
+        const t = W.now();
+        perfAdd(perfEntry(PerformanceResourceTiming.prototype, {
+            name: String(url), entryType: 'resource', startTime: t, duration: 0,
+            initiatorType: 'other', nextHopProtocol: 'h2',
+            transferSize: 0, encodedBodySize: 0, decodedBodySize: 0,
+            responseStart: Math.max(0, t - 1), responseEnd: t, serverTiming: []
+        }));
+    } catch (e) { /* timing must never break the load */ }
+}
+
 // hide the natives; freeze what pages must not break
 return { dispatch, uiEvent, onFetch, onFetchHead, onFetchData, nextDue, runDue, runFrame, fireDCL, fireLoad, setReady, scriptEvent, imageEvent, iframeEvent,
-         protoFor, report, moChildList, ceConnect, ceUpgradeTree, dispatchClick, observersCheck, onFrameMessage };
+         protoFor, report, moChildList, ceConnect, ceUpgradeTree, dispatchClick, observersCheck, onFrameMessage, blobContent, onResourceTiming };
 })

@@ -492,6 +492,100 @@ NATIVE(n_post_frame) {
 NATIVE(n_frame_depth) { (void)this_val; (void)argc; (void)argv; struct wjs* js = JSX(ctx); return ojs_int(js && js->doc ? wdoc_frame_depth(js->doc) : 0); }
 NATIVE(n_frame_name) { (void)this_val; (void)argc; (void)argv; struct wjs* js = JSX(ctx); return ojs_string(ctx, js && js->doc ? wdoc_frame_name(js->doc) : ""); }
 
+void wjs_set_siblings(struct wjs* js, int which, const struct wjs_sib* s, int n) {
+    if (!js || which < 0 || which > 2) return;
+    if (n < 0) n = 0;
+    if (n > WJS_SIB_MAX) n = WJS_SIB_MAX;
+    if (n) memcpy(js->sib[which], s, (size_t)n * sizeof(js->sib[which][0]));
+    js->nsib[which] = n;
+}
+
+void wjs_set_ancestors(struct wjs* js, const struct wjs_anc* a, int n) {
+    if (!js) return;
+    if (n < 0) n = 0;
+    if (n > 2) n = 2;
+    if (n) memcpy(js->anc, a, (size_t)n * sizeof(js->anc[0]));
+    js->nanc = n;
+}
+
+// frameSiblings(which): the children of the window `which` (0 = my parent's children — for a
+// top-level document its own children —, 1 = my top's children) as JSON for the prelude's
+// parent.frames / top.frames proxies. Built by hand: no snprintf in the kernel.
+static int sib_put(char* b, int cap, int n, const char* s) {
+    while (*s && n < cap - 1) b[n++] = *s++;
+    return n;
+}
+static int sib_put_str(char* b, int cap, int n, const char* s) {
+    static const char hx[] = "0123456789abcdef";
+    if (n >= cap - 1) return n;
+    b[n++] = '"';
+    for (; *s && n < cap - 8; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c == '"' || c == '\\') { b[n++] = '\\'; b[n++] = (char)c; }
+        else if (c < 0x20) { b[n++] = '\\'; b[n++] = 'u'; b[n++] = '0'; b[n++] = '0'; b[n++] = hx[c >> 4]; b[n++] = hx[c & 15]; }
+        else b[n++] = (char)c;
+    }
+    if (n < cap - 1) b[n++] = '"';
+    return n;
+}
+static int sib_put_int(char* b, int cap, int n, int v) {
+    char d[12]; int dl = 0;
+    if (n >= cap - 1) return n;
+    if (!v) d[dl++] = '0';
+    while (v > 0 && dl < 11) { d[dl++] = (char)('0' + v % 10); v /= 10; }
+    while (dl && n < cap - 1) b[n++] = d[--dl];
+    return n;
+}
+// frameAncestors(): this realm's ancestor documents as JSON ([{origin, epoch}, ...], 0 = parent,
+// 1 = top) for the prelude's parent.document / top.document bridge.
+NATIVE(n_frame_ancs) {
+    (void)this_val;
+    (void)argc;
+    (void)argv;
+    struct wjs* js = JSX(ctx);
+    char buf[480];
+    int n = 0, cap = (int)sizeof buf;
+    n = sib_put(buf, cap, n, "[");
+    for (int i = 0; js && i < js->nanc; i++) {
+        if (i) n = sib_put(buf, cap, n, ",");
+        n = sib_put(buf, cap, n, "{\"origin\":");
+        n = sib_put_str(buf, cap, n, js->anc[i].origin);
+        n = sib_put(buf, cap, n, ",\"epoch\":");
+        n = sib_put_int(buf, cap, n, js->anc[i].epoch);
+        n = sib_put(buf, cap, n, "}");
+    }
+    n = sib_put(buf, cap, n, "]");
+    buf[n] = 0;
+    return ojs_string_len(ctx, buf, (size_t)n);
+}
+
+NATIVE(n_frame_sibs) {
+    (void)this_val;
+    struct wjs* js = JSX(ctx);
+    int32_t which = 0;
+    if (argc > 0) ojs_to_int32(ctx, &which, argv[0]);
+    if (!js || which < 0 || which > 2) which = 0;
+    char buf[WJS_SIB_MAX * 320 + 16];
+    int n = 0, cap = (int)sizeof buf;
+    n = sib_put(buf, cap, n, "[");
+    for (int i = 0; i < js->nsib[which]; i++) {
+        const struct wjs_sib* e = &js->sib[which][i];
+        if (i) n = sib_put(buf, cap, n, ",");
+        n = sib_put(buf, cap, n, "{\"name\":");
+        n = sib_put_str(buf, cap, n, e->name);
+        n = sib_put(buf, cap, n, ",\"node\":");
+        n = sib_put_int(buf, cap, n, e->node);
+        n = sib_put(buf, cap, n, ",\"epoch\":");
+        n = sib_put_int(buf, cap, n, e->epoch);
+        n = sib_put(buf, cap, n, ",\"origin\":");
+        n = sib_put_str(buf, cap, n, e->origin);
+        n = sib_put(buf, cap, n, "}");
+    }
+    n = sib_put(buf, cap, n, "]");
+    buf[n] = 0;
+    return ojs_string_len(ctx, buf, (size_t)n);
+}
+
 static const struct ojs_func_entry env_funcs[] = {
     { "log", n_log, 2 },
     { "now", n_now, 0 },
@@ -514,6 +608,8 @@ static const struct ojs_func_entry env_funcs[] = {
     { "postFrameMsg", n_post_frame, 4 },
     { "frameDepth", n_frame_depth, 0 },
     { "frameName", n_frame_name, 0 },
+    { "frameSiblings", n_frame_sibs, 1 },
+    { "frameAncestors", n_frame_ancs, 0 },
     { "utf8enc", n_utf8enc, 1 },
     { "utf8dec", n_utf8dec, 1 },
 };
@@ -1337,6 +1433,7 @@ void wjs_inserted(struct wjs* js, int node) {
             if (t == T_style || t == T_link) what |= WDC_STYLE;
             else if (t == T_img || t == T_source || t == T_video || t == T_picture || t == T_input) what |= WDC_IMG;
             else if (t == T_script && ns < 32 && !(e < js->node_cap && (js->node_flags[e] & NF_STARTED))) scripts[ns++] = e;
+            else if (t == T_iframe) js->flags |= WJS_FRAMES;   // the shell syncs the frame slot in the same pump
         }
         if (wdom_has_attr(d, e, A_style)) what |= WDC_IMG;   // background-image urls
     }
@@ -1370,6 +1467,7 @@ void wjs_attr_changed(struct wjs* js, int el, int a) {
             const char* nm = watom_name(&d->atoms, a, &nl);
             if (nl > 5 && !memcmp(nm, "data-", 5) && (t == T_img || t == T_source)) what |= WDC_IMG;
         }
+        if (t == T_iframe && a == A_src) js->flags |= WJS_FRAMES;   // retargeted frame: sync its slot now
         if (t == T_script && a == A_src && wdom_is_connected(d, el) &&
             !(el < js->node_cap && (js->node_flags[el] & NF_STARTED)))
             wjs_dynamic_script(js, el);
@@ -1437,7 +1535,7 @@ struct wjs* wjs_new(struct wdoc* doc) {
     for (int i = 0; i < 2 * WJS_REJ_MAX; i++) js->rej[i] = OJS_UNDEFINED;
     ojsv* hv[] = { &js->hooks, &js->h_msg, &js->h_fhead, &js->h_fdata, &js->h_dispatch, &js->h_ui, &js->h_fetch, &js->h_nextdue, &js->h_rundue, &js->h_frame,
                    &js->h_dcl, &js->h_load, &js->h_script, &js->h_image, &js->h_proto, &js->h_report,
-                   &js->h_mo, &js->h_click, &js->h_ready, &js->h_obs, &js->h_iframe, &js->proto_svg, &js->proto_svgroot,
+                   &js->h_mo, &js->h_click, &js->h_ready, &js->h_obs, &js->h_iframe, &js->h_blob, &js->h_restime, &js->proto_svg, &js->proto_svgroot,
                    &js->proto_math, &js->proto_text, &js->proto_comment, &js->proto_doc, &js->proto_frag, &js->proto_xml };
     for (unsigned i = 0; i < sizeof hv / sizeof hv[0]; i++) *hv[i] = OJS_UNDEFINED;
     if (!wjs_grow_nodes(js)) { w_free(js); return 0; }
@@ -1506,7 +1604,7 @@ struct wjs* wjs_new(struct wdoc* doc) {
         { &js->h_image, "imageEvent" }, { &js->h_proto, "protoFor" }, { &js->h_report, "report" },
         { &js->h_mo, "moChildList" }, { &js->h_click, "dispatchClick" }, { &js->h_ready, "setReady" },
         { &js->h_obs, "observersCheck" }, { &js->h_msg, "onFrameMessage" }, { &js->h_fhead, "onFetchHead" }, { &js->h_fdata, "onFetchData" },
-        { &js->h_iframe, "iframeEvent" } };
+        { &js->h_iframe, "iframeEvent" }, { &js->h_blob, "blobContent" }, { &js->h_restime, "onResourceTiming" } };
     for (unsigned i = 0; i < sizeof hk / sizeof hk[0]; i++) {
         ojsv v = ojs_get(ctx, hooks, hk[i].name);
         if (ojs_is_exception(v)) { ojs_take_exception(ctx); v = OJS_UNDEFINED; }
@@ -1581,6 +1679,16 @@ static void refresh_due(struct wjs* js) {
     js->next_due = due;
 }
 
+// performance resource timing for one completed resource (url, status, byte length; durations
+// are not tracked per resource yet). Called for scripts, stylesheets, images, XHR and fetch.
+static void restime_notify(struct wjs* js, const char* url, int status, int len) {
+    if (!js || js->dead || !js->J || ojs_is_undefined(js->h_restime) || !url || !url[0]) return;
+    GUARD(js, );
+    ojsv a[3] = { ojs_string(js->J, url), ojs_int(status), ojs_int(len) };
+    call_hook(js, js->h_restime, 3, a, TASK_BUDGET_MS);
+    UNGUARD(js);
+}
+
 void wjs_resource_done(struct wjs* js, int res, int status, const char* headers, const char* body, int len,
                        const char* final_url) {
     if (!js || js->dead) return;
@@ -1593,6 +1701,7 @@ void wjs_resource_done(struct wjs* js, int res, int status, const char* headers,
             s->text = script_text(body, len, &s->len);
             s->state = s->text ? SS_READY : SS_FAILED;
         } else s->state = SS_FAILED;
+        restime_notify(js, final_url, status, len);
         return;
     }
     for (int i = 0; i < js->nmod; i++) {
@@ -1611,9 +1720,11 @@ void wjs_resource_done(struct wjs* js, int res, int status, const char* headers,
             for (const char* b = m->url; *b && n < 290; b++) msg[n++] = *b;
             wjs_logf(js, 2, msg, n);
         }
+        restime_notify(js, final_url, status, len);
         return;
     }
     // a fetch()/XHR request
+    restime_notify(js, final_url, status, len);
     GUARD(js, );
     ojs* ctx = js->J;
     ojsv a[6];
@@ -1904,7 +2015,8 @@ int wjs_deliver_message(struct wjs* js, const char* data, int len, const char* f
     if (!js || js->dead || ojs_is_undefined(js->h_msg)) return 0;
     GUARD(js, 0);
     ojs* ctx = js->J;
-    ojsv a[6] = { ojs_string_len(ctx, data, (size_t)len), ojs_string(ctx, from_origin), ojs_string(ctx, target_origin), ojs_int(src_kind), src_kind == 2 && src_node >= 0 ? wjs_wrap(js, src_node) : OJS_NULL, OJS_UNDEFINED };
+    ojsv a[6] = { ojs_string_len(ctx, data, (size_t)len), ojs_string(ctx, from_origin), ojs_string(ctx, target_origin), ojs_int(src_kind),
+                  src_kind == 2 && src_node >= 0 ? wjs_wrap(js, src_node) : src_kind == 3 && src_node >= 0 ? ojs_int(src_node) : OJS_NULL, OJS_UNDEFINED };
     call_hook(js, js->h_msg, 5, a, TASK_BUDGET_MS);
     {
         ojsv r2 = call_hook(js, js->h_nextdue, 0, 0, TASK_BUDGET_MS);
@@ -1919,6 +2031,36 @@ int wjs_deliver_message(struct wjs* js, const char* data, int len, const char* f
 }
 
 int wjs_busy(struct wjs* js) { return js && !js->dead && (any_script_pending(js) || !js->dcl_fired); }
+
+// Bytes of a blob: URL created in this realm (the prelude's OBJURLS map), for the shell to load
+// an <iframe src="blob:..."> document. Returns 1 and w_malloc'ed bytes in *out (wjs_blob_free to
+// release), 0 when the URL is unknown. Guarded: entering the realm runs page-adjacent code.
+int wjs_blob_content(struct wjs* js, const char* url, char** out, int* len) {
+    *out = 0;
+    *len = 0;
+    if (!js || js->dead || !js->J || ojs_is_undefined(js->h_blob) || !url || memcmp(url, "blob:", 5)) return 0;
+    GUARD(js, 0);
+    ojsv a[1] = { ojs_string(js->J, url) };
+    ojsv r = call_hook(js, js->h_blob, 1, a, TASK_BUDGET_MS);
+    int ok = 0;
+    if (!ojs_is_exception(r) && !ojs_is_undefined(r) && !ojs_is_null(r)) {
+        size_t bl = 0;
+        uint8_t* b = ojs_bytes(js->J, r, &bl);
+        if (b && bl > 0 && bl < (64u << 20)) {
+            char* copy = (char*)w_malloc(bl);
+            if (copy) {
+                memcpy(copy, b, bl);
+                *out = copy;
+                *len = (int)bl;
+                ok = 1;
+            }
+        }
+    }
+    UNGUARD(js);
+    return ok;
+}
+
+void wjs_blob_free(char* p) { w_free(p); }
 
 int wjs_take_nav(struct wjs* js, char* url, int cap, int* replace) {
     if (!js) return 0;

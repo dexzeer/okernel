@@ -82,17 +82,37 @@ int ojs_snprintf(char* out, int cap, const char* fmt, ...) {
 
 jv err_new(ojs* J, int ne, jv message);     // b_error.c (ne < 0: plain Error)
 
+// Debug tracers, host AND kernel. Host: OJS_TRACE_THROW=1|2 and OJS_TRACE_MISS=1|2 environment
+// variables (stderr). Kernel: the shell commands `jstrace on|2|off` and `jsmiss on|2|off` set the
+// globals and point ojs_trace_sink at the serial writer (desktop.c).
 #if !defined(KERNEL) || !KERNEL
-// host debugging: OJS_TRACE_THROW=1 prints every exception when it is thrown, caught or not (which web API did a script
-// probe and find missing?); OJS_TRACE_THROW=2 also prints the first stack lines
 #include <stdlib.h>
 #include <stdio.h>
-char* ojs_describe(ojs* J, jv v);
-void ojs_free_cstring(ojs* J, char* s);
+#endif
+void (*ojs_trace_sink)(const char* s) = 0;      // set by the shell host; NULL = host stderr
+int ojs_trace_throw_on = -1;                    // -1: unset (host getenv); 0 off; 1|2 on
+int ojs_trace_miss_on = -1;                     // same protocol (see ojs_trace_miss)
+static void trace_out(const char* fmt, ...) {
+    char buf[600];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = ojs_vsnprintf(buf, sizeof buf - 1, fmt, ap);
+    va_end(ap);
+    if (n <= 0) return;
+    buf[n] = '\n';
+    buf[n + 1] = 0;
+    if (ojs_trace_sink) ojs_trace_sink(buf);
+#if !defined(KERNEL) || !KERNEL
+    else fprintf(stderr, "%s", buf);
+#endif
+}
 static void trace_throw(ojs* J, jv v) {
-    static int mode = -1, busy;
+    int mode = ojs_trace_throw_on;
+    static int busy;
+#if !defined(KERNEL) || !KERNEL
     if (mode < 0) { const char* e = getenv("OJS_TRACE_THROW"); mode = e ? atoi(e) : 0; }
-    if (!mode || busy) return;
+#endif
+    if (mode <= 0 || busy) return;
     busy = 1;
     jv saved = J->exc; int had = J->has_exc;
     char* d = ojs_describe(J, v);
@@ -100,14 +120,14 @@ static void trace_throw(ojs* J, jv v) {
     if (d) {
         int lines = 0;
         for (char* p = d; *p; p++) if (*p == '\n' && ++lines == (mode > 1 ? 4 : 1)) { *p = 0; break; }
-        fprintf(stderr, "THROW %s\n", d);
+        trace_out("THROW %s", d);
         if (mode > 1 && d[0] == '<') {
-            fprintf(stderr, "      raw value %016llx\n", (unsigned long long)v);
+            trace_out("      raw value %016llx", (unsigned long long)(uintptr_t)v);
             jv m = ojs_get(J, v, "message");
-            if (!ojs_is_exception(m)) { char* ms = ojs_to_cstring(J, m, 0); if (ms) { fprintf(stderr, "      message: %s\n", ms); ojs_free_cstring(J, ms); } }
+            if (!ojs_is_exception(m)) { char* ms = ojs_to_cstring(J, m, 0); if (ms) { trace_out("      message: %s", ms); ojs_free_cstring(J, ms); } }
             else J->has_exc = 0;
             jv nm = ojs_get(J, v, "name");
-            if (!ojs_is_exception(nm)) { char* ms = ojs_to_cstring(J, nm, 0); if (ms) { fprintf(stderr, "      name: %s\n", ms); ojs_free_cstring(J, ms); } }
+            if (!ojs_is_exception(nm)) { char* ms = ojs_to_cstring(J, nm, 0); if (ms) { trace_out("      name: %s", ms); ojs_free_cstring(J, ms); } }
             else J->has_exc = 0;
         }
         ojs_free_cstring(J, d);
@@ -115,23 +135,31 @@ static void trace_throw(ojs* J, jv v) {
     busy = 0;
 }
 
-// host debugging: OJS_TRACE_MISS=1 prints every distinct failed property lookup ("get") and failed `in` test ("has") with the
-// receiver's constructor name - which browser features a page probes for and does not find. `typeof chrome` / `chrome` on the
-// global object arrive with the receiver "window". Lines: "MISS get Navigator.userAgentData".
-int ojs_trace_miss_on = -1;
+// OJS_TRACE_MISS=1 prints every distinct failed property lookup ("get") and failed `in` test
+// ("has") with the receiver's constructor name - which browser features a page probes for and
+// does not find. `typeof chrome` / `chrome` on the global object arrive with the receiver
+// "window". Lines: "MISS get Navigator.userAgentData". =2: from the start, =1: after the
+// page's own marker (the host tracer sets it with `window.__traceReady = 1`).
 #define MISS_SLOTS 262144
 void ojs_trace_miss(ojs* J, struct obj* o, pkey k, const char* what) {
     static int busy, armed;
     static char* tab;                                   // hash set of the distinct lines already printed
     static int count;
-    if (ojs_trace_miss_on < 0) { const char* e = getenv("OJS_TRACE_MISS"); ojs_trace_miss_on = e ? 1 : 0; armed = e && e[0] == '2'; }
-    if (!ojs_trace_miss_on || busy || PK_IS_INDEX(k) || count >= MISS_SLOTS / 2) return;
+    static int getenv_done;
+    if (!getenv_done) {
+        getenv_done = 1;
+#if !defined(KERNEL) || !KERNEL
+        if (ojs_trace_miss_on < 0) { const char* e = getenv("OJS_TRACE_MISS"); ojs_trace_miss_on = e ? 1 : 0; armed = e && e[0] == '2'; }
+#endif
+        if (ojs_trace_miss_on < 0) ojs_trace_miss_on = 0;
+    }
+    if (ojs_trace_miss_on <= 0 || busy || PK_IS_INDEX(k) || count >= MISS_SLOTS / 2) return;
     busy = 1;
     jv saved = J->exc; int had = J->has_exc;
     jv ks = pkey_to_string(J, k);
     char* kn = jv_is_str(ks) ? ojs_to_cstring(J, ks, 0) : 0;
     if (kn) {
-        if (!armed) { if (!strcmp(kn, "__traceReady")) armed = 1; }       // OJS_TRACE_MISS=1: silent until the tracer's marker; =2: from the start
+        if (!armed) { if (ojs_trace_miss_on > 1 || !strcmp(kn, "__traceReady")) armed = 1; }   // mode 2: from the start; mode 1: after the marker
         else {
             const char* cn = "?";
             char* cs = 0;
@@ -144,15 +172,18 @@ void ojs_trace_miss(ojs* J, struct obj* o, pkey k, const char* what) {
                 }
             }
             char line[160];
-            snprintf(line, sizeof line, "%s %s.%s", what, cn, kn);
+            ojs_snprintf(line, (int)sizeof line, "%s %s.%s", what, cn, kn);
             if (cs) ojs_free_cstring(J, cs);
-            if (!tab) tab = (char*)calloc(MISS_SLOTS, 1);
+            if (!tab) {
+                tab = (char*)ojs_sys_malloc(MISS_SLOTS);
+                if (tab) memset(tab, 0, MISS_SLOTS);
+            }
             if (tab) {
                 unsigned h = 2166136261u;
                 for (const char* p = line; *p; p++) h = (h ^ (unsigned char)*p) * 16777619u;
                 unsigned slot = h & (MISS_SLOTS - 1);
                 while (tab[slot] && tab[slot] != (char)(h >> 24 | 1)) slot = (slot + 1) & (MISS_SLOTS - 1);
-                if (!tab[slot]) { tab[slot] = (char)(h >> 24 | 1); count++; fprintf(stderr, "MISS %s\n", line); }
+                if (!tab[slot]) { tab[slot] = (char)(h >> 24 | 1); count++; trace_out("MISS %s", line); }
             }
         }
         ojs_free_cstring(J, kn);
@@ -160,12 +191,9 @@ void ojs_trace_miss(ojs* J, struct obj* o, pkey k, const char* what) {
     J->exc = saved; J->has_exc = had;
     busy = 0;
 }
-#endif
 
 jv ojs_throw(ojs* J, jv v) {
-#if !defined(KERNEL) || !KERNEL
     trace_throw(J, v);
-#endif
     J->exc = v;
     J->has_exc = 1;
     return JV_EXC;

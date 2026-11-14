@@ -1153,6 +1153,24 @@ static void shell_execute(int win_id, const char* input) {
         wdoc_paint_check = str_eq(args, "check");
         window_puts(win_id, str_eq(args, "off") ? "damage-based repaint off\n" : str_eq(args, "check") ? "damage-based repaint on, checked against full paints\n" : "damage-based repaint on\n");
     }
+    else if (str_eq(cmd_buf, "jstrace")) {
+        // `jstrace on` logs every exception thrown in page realms to the serial log (message + stack), `jstrace 2` adds the
+        // raw value; `jsmiss on` logs every failed property lookup (which browser API a page probed and did not find)
+        extern void (*ojs_trace_sink)(const char* s);
+        extern int ojs_trace_throw_on, ojs_trace_miss_on;
+        ojs_trace_sink = serial_puts;
+        if (str_eq(args, "off")) ojs_trace_throw_on = 0;
+        else ojs_trace_throw_on = args[0] == '2' ? 2 : 1;
+        window_puts(win_id, ojs_trace_throw_on ? "JS throw trace on (serial)\n" : "JS throw trace off\n");
+    }
+    else if (str_eq(cmd_buf, "jsmiss")) {
+        extern void (*ojs_trace_sink)(const char* s);
+        extern int ojs_trace_throw_on, ojs_trace_miss_on;
+        ojs_trace_sink = serial_puts;
+        if (str_eq(args, "off")) ojs_trace_miss_on = 0;
+        else ojs_trace_miss_on = args[0] == '2' ? 2 : 1;
+        window_puts(win_id, ojs_trace_miss_on ? "JS miss trace on (serial)\n" : "JS miss trace off\n");
+    }
     else if (str_eq(cmd_buf, "progress")) {
         // `progress off` / `progress on`: whether style, layout and paint passes keep the video going (okai.c render_progress); for A/B tests
         okai_set_render_progress(!str_eq(args, "off"));

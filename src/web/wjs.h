@@ -18,6 +18,7 @@ struct wjs;
 #define WJS_FETCH   0x10   // new resources queued
 #define WJS_URL     0x20   // history.pushState/replaceState changed the URL
 #define WJS_FOCUS   0x40   // focus moved by script
+#define WJS_FRAMES  0x80   // an <iframe> was inserted or retargeted: sync its frame slot NOW (widget bootstraps create and tear down frames within one task)
 
 // Host services (set by the shell; defaults are host-test friendly).
 struct wjs_host {
@@ -90,11 +91,46 @@ int  wjs_media_active(struct wjs* js);       // something is playing: keep the m
 int  wjs_media_any(struct wjs* js);          // sessions exist (loading, paused...): poll them now and then
 
 // Frames: window.postMessage across <iframe> documents. A script's outgoing message is taken by the shell
-// (kind 0 = to the parent, 1 = to the top document, 2 = to the child frame whose <iframe> element is `node`),
+// (kind 0 = to the parent, 1 = to the top document, 2 = to the child frame whose <iframe> element is `node`,
+// 3 = to the sibling frame whose <iframe> element in the parent document is `node`),
 // delivered to the other realm, and shown there as a MessageEvent whose source is the sending frame.
 int  wjs_take_message(struct wjs* js, int* kind, int* node, char* origin, int ocap, char** data, int* len);   // data: w_malloc'ed (w_free it)
-// src_kind: 0 = the message comes from the parent/top, 2 = from the child frame at <iframe> node src_node.
+// src_kind: 0 = the message comes from the parent/top, 2 = from the child frame at <iframe> node src_node,
+// 3 = from the sibling frame at <iframe> node src_node of the shared parent.
 int  wjs_deliver_message(struct wjs* js, const char* data, int len, const char* from_origin, const char* target_origin, int src_kind, int src_node);
+
+// Sibling frames: the shell tells each realm which child frames the windows it addresses through .frames
+// have, refreshed before every realm run (okai.c frame_push_siblings). `which` 0 = the realm's parent's
+// children (for a top-level document: its own children), 1 = its top's children, 2 = the realm's OWN
+// document's iframes (kind-2 contentWindow remotes). A child carries its <iframe name="">
+// (window.frames[name]), its <iframe> node id in the parent document (WindowProxy identity + message
+// routing) and its document origin; `doc` is the child's document for the same-origin surface (may be
+// NULL); `epoch` is the child's load generation (bridge ops on stale node ids are refused).
+#define WJS_SIB_MAX 12
+struct wjs_sib {
+    char name[64];
+    char origin[160];
+    int node;
+    int epoch;
+    struct wdoc* doc;
+};
+void wjs_set_siblings(struct wjs* js, int which, const struct wjs_sib* s, int n);   // copies up to WJS_SIB_MAX
+
+// Ancestor documents of a frame realm (the same-origin parent/top surface — a nested frame's
+// UI code writes into its parent document). Pushed with the sibling tables: 0 = the parent
+// document, 1 = the top document.
+struct wjs_anc {
+    char origin[160];
+    int epoch;
+    struct wdoc* doc;
+};
+void wjs_set_ancestors(struct wjs* js, const struct wjs_anc* a, int n);   // copies up to 2
+
+// Bytes of a blob: URL created in this realm (for <iframe src="blob:..."> documents; the shell
+// loads them like about:blank). Returns 1 with w_malloc'ed bytes (wjs_blob_free releases), 0 when
+// the URL is unknown or the realm cannot run.
+int  wjs_blob_content(struct wjs* js, const char* url, char** out, int* len);
+void wjs_blob_free(char* p);
 
 // Stats line for diagnostics ("scripts=.. errors=.. heap=..KB").
 void wjs_stats(struct wjs* js, char* out, int cap);
