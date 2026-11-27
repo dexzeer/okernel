@@ -4,6 +4,9 @@
 #include "../crypto/tls_client.h" // http_parse_framing (shared framing)
 #include "e1000.h"
 #include "fetch.h"            // DNS over HTTPS rides the fetch engine
+#include "../bw.h"            // the blackwall: packet sanity + posture policy
+#include "../filesystem.h"    // bw.db persistence (fs_write goes through to OKPFS1)
+#include "../crypto/rand.h"   // the CPRNG for the wall's MAC randomization
 #include "../rtw/rtw.h"
 #include "../devlog.h"
 #include <stdarg.h>
@@ -21,7 +24,12 @@ static uint8_t broadcast_mac[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 // ---- the network interface: the e1000 (QEMU) or, when its link is up, the Wi-Fi adapter ----------------------------------
 static int nic_wifi;
 static uint8_t* nic_mac(void) { return nic_wifi ? (uint8_t*)rtw_net_mac() : e1000_get_mac(); }
-static int nic_send(uint8_t* f, uint32_t len) { return nic_wifi ? rtw_net_send(f, (int)len) : e1000_send(f, len); }
+static int nic_send(uint8_t* f, uint32_t len) {
+#ifdef BW_ENABLED
+    bw_tx_frame(f, len);           // the wall audits every frame that leaves, from any consumer
+#endif
+    return nic_wifi ? rtw_net_send(f, (int)len) : e1000_send(f, len);
+}
 
 // is this address on our subnet? (otherwise the gateway is the next hop)
 static int on_link(const uint8_t* ip) {
@@ -227,10 +235,24 @@ static void handle_arp(uint8_t* data, uint32_t len) {
     serial_putchar('0' + opcode);
     serial_putchar('\n');
 
+#ifdef BW_ENABLED
+    {   // the wall watches ARP: gateway spoofing is the classic LAN MITM
+        int for_us = opcode == 2 && arp->target_ip[0] == our_ip[0] && arp->target_ip[1] == our_ip[1] &&
+                     arp->target_ip[2] == our_ip[2] && arp->target_ip[3] == our_ip[3];
+        bw_arp_seen(arp->sender_ip, arp->sender_mac, for_us);
+    }
+#endif
+
     if (opcode == 2) { // ARP Reply
         // Check if it's a reply for us
         if (arp->target_ip[0] == our_ip[0] && arp->target_ip[1] == our_ip[1] &&
             arp->target_ip[2] == our_ip[2] && arp->target_ip[3] == our_ip[3]) {
+#ifdef BW_ENABLED
+            if (!bw_arp_reply(arp->sender_ip, arp->sender_mac)) {
+                serial_puts("[arp] reply refused by the wall (gateway MAC changed)\n");
+                return;
+            }
+#endif
             // Cache the MAC (add new entry or update existing)
             int found = -1;
             for (int i = 0; i < arp_cache_count; i++) {
@@ -498,6 +520,77 @@ int net_parse_ip(const char* s, uint32_t* out) {
     return 1;
 }
 
+// ---- Static host table (the kernel's hosts file) ----
+// Entries are consulted before any DNS path (DoH or plain UDP), exactly like
+// a hosts file on a mainstream OS: a name present here never reaches the
+// resolver. Runtime-only, set through the `hosts` shell command.
+#define HOSTS_N 8
+static struct {
+    char host[128];
+    uint32_t ip;                 // host order, see net_parse_ip; 0 = slot free
+} hosts_tab[HOSTS_N];
+
+int hosts_set(const char* host, const char* ip) {
+    if (!host || !host[0]) return 0;
+    if (ip == 0) {                        // remove the entry for this host
+        for (int i = 0; i < HOSTS_N; i++)
+            if (hosts_tab[i].ip != 0 && dns_host_matches(hosts_tab[i].host, host)) {
+                hosts_tab[i].ip = 0;
+                hosts_tab[i].host[0] = 0;
+                return 1;
+            }
+        return 0;
+    }
+    uint32_t v;
+    if (!net_parse_ip(ip, &v)) return 0;
+    int slot = -1;
+    for (int i = 0; i < HOSTS_N && slot < 0; i++)
+        if (hosts_tab[i].ip != 0 && dns_host_matches(hosts_tab[i].host, host)) slot = i;
+    if (slot < 0)
+        for (int i = 0; i < HOSTS_N; i++)
+            if (hosts_tab[i].ip == 0) { slot = i; break; }
+    if (slot < 0) return 0;
+    net_copy_str(hosts_tab[slot].host, host);
+    hosts_tab[slot].ip = v;
+    return 1;
+}
+
+void hosts_clear(void) {
+    for (int i = 0; i < HOSTS_N; i++) { hosts_tab[i].ip = 0; hosts_tab[i].host[0] = 0; }
+}
+
+static int hosts_lookup(const char* host, uint32_t* ip) {
+    for (int i = 0; i < HOSTS_N; i++)
+        if (hosts_tab[i].ip != 0 && dns_host_matches(hosts_tab[i].host, host)) {
+            *ip = hosts_tab[i].ip;
+            return 1;
+        }
+    return 0;
+}
+
+int hosts_status(char* out, int cap) {
+    int n = 0;
+    for (int i = 0; i < HOSTS_N; i++) {
+        if (hosts_tab[i].ip == 0) continue;
+        uint32_t v = hosts_tab[i].ip;
+        int m = strlen(hosts_tab[i].host);
+        if (n + m + 20 >= cap) break;
+        for (int k = 0; k < m; k++) out[n++] = hosts_tab[i].host[k];
+        out[n++] = ' '; out[n++] = '='; out[n++] = ' ';
+        for (int oct = 0; oct < 4; oct++) {
+            uint8_t b = (uint8_t)(v >> (24 - oct * 8));
+            if (b >= 100) out[n++] = (char)('0' + b / 100);
+            if (b >= 10) out[n++] = (char)('0' + (b / 10) % 10);
+            out[n++] = (char)('0' + b % 10);
+            if (oct < 3) out[n++] = '.';
+        }
+        out[n++] = '\n';
+    }
+    if (n == 0 && cap > 8) { for (const char* s = "(no entries)\n"; *s; s++) out[n++] = *s; }
+    out[n] = 0;
+    return n;
+}
+
 // ---- DNS cache + concurrent resolver ----
 // One entry per host: PENDING (query on the wire or waiting for ARP),
 // OK (address until expiry) or FAILED (negative-cached briefly). Queries
@@ -524,6 +617,9 @@ struct dns_ent {
     uint8_t doh_state;           // 0 none, 1 request to be started, 2 request in flight
     int16_t doh_h;               // fetch handle while doh_state == 2
     uint32_t doh_tick;
+    uint8_t qtype;               // 1 = A (default), 28 = AAAA fallback for hosts with no A record
+    uint8_t tried_aaaa;
+    uint8_t doh_retry;           // set when handle_dns_response flipped this ent to an AAAA query
 };
 static struct dns_ent dns_tab[DNS_SLOTS];
 static uint16_t dns_txid = 0x1234;
@@ -559,7 +655,7 @@ static void dns_notify(struct dns_ent* e) {
 // a row switch DoH off for a minute (a network without Internet access must not pay 6 s for every lookup).
 #define DOH_N 3
 static const struct { const char* host; uint32_t ip; } doh_srv[DOH_N] = {
-    {"cloudflare-dns.com", 0x01010101u}, {"dns.google", 0x08080808u}, {"dns.quad9.net", 0x09090909u},
+    {"cloudflare-dns.com", 0x01010101u}, {"dns.adguard-dns.com", 0x5E8C0E0Eu}, {"dns.google", 0x08080808u},
 };
 #define DNS_M_UDP DOH_N
 #define DOH_TIMEOUT_TICKS 350
@@ -583,28 +679,33 @@ static int dns_build_query(const struct dns_ent* e, uint8_t* q) {
     q[n++] = 0x00; q[n++] = 0x01;      // 1 question
     for (int i = 0; i < 6; i++) q[n++] = 0;
     n += dns_encode_name(e->host, q + n);
-    q[n++] = 0x00; q[n++] = 0x01;      // QTYPE A
+    uint16_t qt = e->qtype == 28 ? 28 : 1;
+    q[n++] = (uint8_t)(qt >> 8); q[n++] = (uint8_t)qt;   // QTYPE (A, or AAAA fallback)
     q[n++] = 0x00; q[n++] = 0x01;      // QCLASS IN
     return n;
 }
 
 static void dns_send_query(struct dns_ent* e);
 static void handle_dns_response(uint8_t* data, uint16_t len);
+static void dns_fail(struct dns_ent* e);
 
 // This server did not give an answer: the next one, or plain UDP.
-static void doh_fail(struct dns_ent* e, const char* why) {
+static void doh_fail2(struct dns_ent* e, const char* why, int bump) {
     serial_printf("[dns] DoH %s for '%s': %s\n", doh_srv[e->method < DOH_N ? e->method : 0].host, e->host, why);
     e->doh_state = 0;
     doh_n_fail++;
-    if (++doh_streak >= 2) {
+    if (bump && ++doh_streak >= 2) {
         if (doh_usable()) serial_puts("[dns] DoH unreachable, using plain DNS for a minute\n");
         doh_off_until = tick_count + 6000;
     }
     e->method++;
     e->tries = 0;
+    e->tried_aaaa = 0;                 // each resolver gets its own A-then-AAAA attempt
+    e->qtype = 0;
     if (e->method >= DNS_M_UDP || !doh_usable()) e->method = DNS_M_UDP;
     dns_send_query(e);
 }
+static void doh_fail(struct dns_ent* e, const char* why) { doh_fail2(e, why, 1); }
 
 static void doh_step(struct dns_ent* e) {
     if (e->doh_state == 1) {
@@ -650,7 +751,11 @@ static void doh_step(struct dns_ent* e) {
         e->doh_state = 0;
         handle_dns_response((uint8_t*)raw, (uint16_t)(len > 65535 ? 65535 : len));
         fetch_end(e->doh_h);
-        if (e->st == DNS_ST_PENDING) doh_fail(e, "unusable answer");
+        if (e->st == DNS_ST_PENDING) {
+            if (e->doh_retry) { e->doh_retry = 0; return; }   // AAAA fallback re-issued by dns_poll
+            if (e->doh_state == 1) return;                    // handle_dns_response already moved to the next resolver
+            doh_fail(e, "unusable answer");
+        }
         else {
             if (!doh_n_ok) serial_printf("[dns] DoH works (%s)\n", doh_srv[e->method].host);
             doh_n_ok++;
@@ -694,6 +799,14 @@ static void dns_send_query(struct dns_ent* e) {
     e->sent_tick = tick_count ? tick_count : 1;
 
     uint8_t q[300];
+#ifdef BW_ENABLED
+    if (!bw_plain_dns_ok()) {              // unknown/public/hostile: DNS leaves only inside DoH
+        serial_printf("[bw] plain DNS refused (tier %s)\n", bw_tier_name(bw_tier()));
+        bw_dns_refused();
+        dns_fail(e);
+        return;
+    }
+#endif
     int n = dns_build_query(e, q);
     serial_printf("[dns] querying '%s'...\n", e->host);
     udp_send(dns_server_ip, 12345, 53, q, (uint16_t)n);
@@ -702,6 +815,7 @@ static void dns_send_query(struct dns_ent* e) {
 int dns_lookup(const char* host, uint32_t* ip) {
     if (!host || !host[0]) return -1;
     if (net_parse_ip(host, ip)) return 1;
+    if (hosts_lookup(host, ip)) return 1;
     if (doh_bootstrap(host, ip)) return 1;
     int free_i = -1, lru_i = -1;
     for (int i = 0; i < DNS_SLOTS; i++) {
@@ -722,6 +836,8 @@ int dns_lookup(const char* host, uint32_t* ip) {
         e->st = DNS_ST_PENDING;
         e->tries = 0;
         e->method = 0;
+        e->qtype = 0;
+        e->tried_aaaa = 0;
         if (e->doh_state == 2) fetch_end(e->doh_h);
         e->doh_state = 0;
         dns_send_query(e);
@@ -806,6 +922,8 @@ static void handle_dns_response(uint8_t* data, uint16_t len) {
         if (offset < 0 || offset + 4 > pkt_len) return; // malformed question
         offset += 4;
     }
+    uint32_t v4inv6 = 0;               // IPv4 embedded in an AAAA (zero middle bits), used when no A record exists
+    int have_v4inv6 = 0;
     for (int i = 0; i < an_count && offset < pkt_len; i++) {
         char name[256];
         offset = dns_decode_name(data, pkt_len, offset, name, 256);
@@ -818,8 +936,14 @@ static void handle_dns_response(uint8_t* data, uint16_t len) {
         offset += 10;
         if (atype == 1 && aclass == 1 && rdlength == 4) {   // A record, IN class
             if (offset + 4 > pkt_len) return;
-            e->ip = ((uint32_t)data[offset] << 24) | ((uint32_t)data[offset + 1] << 16) |
-                    ((uint32_t)data[offset + 2] << 8) | data[offset + 3];
+            uint32_t ans_ip = ((uint32_t)data[offset] << 24) | ((uint32_t)data[offset + 1] << 16) |
+                              ((uint32_t)data[offset + 2] << 8) | data[offset + 3];
+#ifdef BW_ENABLED
+            // DoH and plain UDP converge here; the wall records the DoH view and
+            // drops plain answers that are outright poison against it.
+            if (!bw_dns_answer(e->method == DNS_M_UDP, e->host, ans_ip)) return;
+#endif
+            e->ip = ans_ip;
             e->st = DNS_ST_OK;
             if (ttl < 30) ttl = 30;
             if (ttl > 600) ttl = 600;
@@ -829,7 +953,45 @@ static void handle_dns_response(uint8_t* data, uint16_t len) {
             dns_notify(e);
             return;
         }
+        if (atype == 28 && aclass == 1 && rdlength == 16 && !have_v4inv6) {   // AAAA, IN class
+            if (offset + 16 > pkt_len) return;
+            // RFC 6052-style IPv4-embedded address: bits 32..95 zero, low word is the IPv4.
+            // Cloudflare publishes its v6-only challenge hosts exactly this way, so an
+            // IPv4-only stack can still reach them via the embedded address.
+            int mid_zero = 1;
+            for (int k = 4; k < 12; k++) if (data[offset + k]) { mid_zero = 0; break; }
+            if (mid_zero && (data[offset] || data[offset + 1] || data[offset + 2] || data[offset + 3] ||
+                             data[offset + 12] || data[offset + 13] || data[offset + 14] || data[offset + 15])) {
+                v4inv6 = ((uint32_t)data[offset + 12] << 24) | ((uint32_t)data[offset + 13] << 16) |
+                         ((uint32_t)data[offset + 14] << 8) | data[offset + 15];
+                have_v4inv6 = 1;
+            }
+        }
         offset += rdlength;
+    }
+    if (have_v4inv6) {
+        e->ip = v4inv6;
+        e->st = DNS_ST_OK;
+        e->expire_tick = tick_count + 30000;
+        serial_printf("[dns] resolved: %s -> %u.%u.%u.%u (from AAAA)\n", e->host,
+                      e->ip >> 24, (e->ip >> 16) & 0xFF, (e->ip >> 8) & 0xFF, e->ip & 0xFF);
+        dns_notify(e);
+        return;
+    }
+    // no usable A record: one AAAA retry — Cloudflare publishes its v6-only hosts
+    // (e.g. brunhild.challenges.cloudflare.com) as AAAA records with the IPv4 embedded
+    if (e->qtype != 28 && !e->tried_aaaa && e->method < DNS_M_UDP) {
+        e->tried_aaaa = 1;
+        e->qtype = 28;
+        e->tries = 0;
+        e->st = DNS_ST_PENDING;
+        e->doh_state = 1;
+        e->doh_retry = 1;
+        return;
+    }
+    if (e->qtype == 28) {              // this resolver's AAAA has no embedded IPv4: next resolver
+        doh_fail2(e, "no embedded IPv4", 0);
+        return;
     }
     dns_fail(e);                       // answered, but no usable A record
 }
@@ -1554,6 +1716,34 @@ void net_set_event_callback(void (*cb)(const char* msg)) {
     net_event_callback = cb;
 }
 
+// ---- the blackwall's kernel services: clock, gateway, DB, portal probe ----
+#ifdef BW_ENABLED
+extern long long time(long long* t);               // kclock.c: RTC at boot + tick advance
+static void bw_sink(const char* line) { serial_printf("%s\n", line); }
+static uint32_t bw_ticks(void) { return tick_count; }
+static uint32_t bw_day_now(void) {
+    long long e = time(0);
+    if (e < 1577836800LL) return 0;                // RTC garbage (rtc.c rejects pre-2020): tell the wall
+    return (uint32_t)(e / 86400);
+}
+static const uint8_t* bw_gw_ip(void) { return gateway_ip; }
+static int bw_gw_mac(uint8_t out[6]) { return arp_resolve(gateway_ip, out); }
+static int bw_db_read(uint8_t* buf, int cap) { return fs_read("bw.db", buf, cap); }
+static int bw_db_write(const uint8_t* d, int len) { return fs_write("bw.db", d, len); }
+static int bw_probe_begin(const char* host, const char* path) {
+    struct fetch_opts o;
+    memset(&o, 0, sizeof o);
+    o.own_accept = 1;
+    o.extra = "Accept: */*\r\n";
+    return fetch_begin(host, path, 0, 0, &o);
+}
+static int bw_probe_status(int h) { return fetch_status(h); }
+static const char* bw_probe_body(int h, int* len) { return fetch_response(h, len); }
+static void bw_probe_end(int h) { fetch_end(h); }
+static int bw_doh_down(void) { return doh_enabled && !doh_usable(); }   // enabled but unreachable
+static int bw_rand(uint8_t* out, int n) { return rand_bytes(out, (uint32_t)n); }
+#endif
+
 // ---- DHCP client (RFC 2131) ----------------------------------------------------------------------------------------------------------
 // Used on the Wi-Fi link: discover, request, bind; the address, mask, gateway and DNS server come from the router.
 enum { DH_OFF, DH_DISCOVER, DH_REQUEST, DH_BOUND };
@@ -1650,6 +1840,9 @@ static void dhcp_input(const uint8_t* d, int len) {
         devlog('w', "dhcp: address %d.%d.%d.%d mask %d.%d.%d.%d gateway %d.%d.%d.%d dns %d.%d.%d.%d lease %u s",
                our_ip[0], our_ip[1], our_ip[2], our_ip[3], netmask[0], netmask[1], netmask[2], netmask[3], gateway_ip[0], gateway_ip[1], gateway_ip[2], gateway_ip[3],
                dns_server_ip[0], dns_server_ip[1], dns_server_ip[2], dns_server_ip[3], dh.lease_s);
+#ifdef BW_ENABLED
+        bw_note_dhcp(gateway_ip, nic_wifi);                    // the wall re-learns the gateway and recomputes the posture
+#endif
         arp_send_request(gateway_ip);
     } else if (type == 6) {                                                       // refused: start over
         dh.state = DH_OFF;
@@ -1706,6 +1899,9 @@ static void wifi_watch(void) {
     } else if (!up && nic_wifi) {
         nic_wifi = 0;
         dh.state = DH_OFF;
+#ifdef BW_ENABLED
+        bw_link_down();
+#endif
         devlog('w', "network: the Wi-Fi link is down");
     }
 }
@@ -1742,6 +1938,9 @@ void net_poll(void) {
     dhcp_poll();
     tcp_poll();
     dns_poll();
+#ifdef BW_ENABLED
+    bw_poll();                  // the wall's heartbeat: DB flush, portal checks
+#endif
 
     // Dispatch pending network events to terminal
     if (net_event_pending && net_event_callback) {
@@ -1818,6 +2017,10 @@ static void handle_ip(uint8_t* data, uint32_t len) {
             net_event_msg[idx++] = '\n';
             net_event_msg[idx] = 0;
             net_event_pending = 1;
+        } else if (icmp->type == 5) { // redirect: we never honor them — a redirect is a MITM's tool
+#ifdef BW_ENABLED
+            bw_icmp_redirect(ip->src_ip);
+#endif
         }
     } else if (protocol == 17) { // UDP
         struct udp_header* udp = (struct udp_header*)(data + sizeof(struct eth_header) + sizeof(struct ip_header));
@@ -1863,6 +2066,9 @@ static void handle_ip(uint8_t* data, uint32_t len) {
 
 static void handle_packet(uint8_t* data, uint32_t len) {
     // data IS the full Ethernet frame (RTL8139 strips 4-byte header)
+#ifdef BW_ENABLED
+    if (!bw_rx_frame(data, len)) return;   // the wall's RX gate: nothing reaches a parser unvetted
+#endif
     if (len < sizeof(struct eth_header)) return;
 
     uint16_t eth_type = ((data[12] << 8) | data[13]);
@@ -1880,6 +2086,13 @@ void net_init(void) {
     serial_puts("[net] net_init done\n");
     e1000_set_rx_callback(handle_packet);
     rtw_net_set_rx(wifi_rx);
+
+#ifdef BW_ENABLED
+    bw_set_log_sink(bw_sink);
+    bw_set_services(bw_ticks, bw_day_now, bw_gw_ip, bw_gw_mac, bw_db_read, bw_db_write,
+                    bw_probe_begin, bw_probe_status, bw_probe_body, bw_probe_end, bw_doh_down, bw_rand);
+    bw_init();
+#endif
 
     serial_puts("[net] IP: ");
     for (int i = 0; i < 4; i++) {

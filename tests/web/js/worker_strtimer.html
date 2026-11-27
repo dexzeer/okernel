@@ -1,0 +1,22 @@
+<!doctype html><html><body><script>
+// A worker whose retry callback arrives as a STRING body (the Turnstile worker shim does this:
+// the owner evals "setTimeout(\"setTimeout(...)\")" payloads). The string must eval in the
+// WORKER scope — self.postMessage reaches the owner, not window.postMessage.
+const out = [];
+const wait = ms => new Promise(r => setTimeout(r, ms));
+(async () => {
+  const src = [
+    'onmessage = function (e) {',
+    '  if (e.data.cmd === "str") setTimeout("setTimeout(\\"postMessage({got:\'late\'})\\", 15)", 5);',
+    '  else if (e.data.cmd === "strfn") setTimeout("postMessage({got:\'direct\'})", 5);',
+    '};',
+  ].join('\n');
+  const w = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })), { name: 'st' });
+  const ask = msg => new Promise((res, rej) => { const t = setTimeout(() => rej(new Error('worker timeout')), 3000); w.onmessage = e => { clearTimeout(t); res(e.data); }; w.postMessage(msg); });
+  const a = await ask({ cmd: 'strfn' });
+  out.push(a && a.got === 'direct' ? 'ok direct string timer' : 'FAIL direct ' + JSON.stringify(a));
+  const b = await ask({ cmd: 'str' });
+  out.push(b && b.got === 'late' ? 'ok nested string timer' : 'FAIL nested ' + JSON.stringify(b));
+  console.log('WORKERSTRTIMER ' + out.join(' | '));
+})().catch(e => console.log('WORKERSTRTIMER FAIL ' + e));
+</script></body></html>

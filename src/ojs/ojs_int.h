@@ -186,6 +186,14 @@ static inline void gc_wb_p(ojs* J, void* holder, void* p) {
 struct valarr { struct gch h; uint32_t cap; uint32_t pad; jv v[]; };
 jv*   valarr_new(ojs* J, uint32_t cap);                  // returns ->v, zero-filled with UNDEFINED
 jv*   valarr_grow(ojs* J, jv* old, uint32_t oldcap, uint32_t newcap, jv fill);
+
+// TEMP wild-write probes: canary-guarded allocations. Every buffer gets a 64-byte 0xC5
+// tail; verified at free (ojs_dbg_free / ojs_vstack_chunk_free) so a write past the
+// buffer's end is caught with the buffer's name + the overflow's byte shape.
+void* ojs_dbg_malloc(size_t n, const char* what);
+void* ojs_dbg_realloc(void* old, size_t n, const char* what);
+void  ojs_dbg_free(void* p);
+void  ojs_vstack_chunk_free(void* p);
 static inline struct valarr* valarr_of(jv* v) { return (struct valarr*)((char*)v - offsetof(struct valarr, v)); }
 
 // ---------------------------------------------------------------- strings

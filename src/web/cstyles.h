@@ -7,6 +7,7 @@
 
 int cstyle_find(const char* s, int len);
 int cstyle_format(int idx, int value, char* out);
+const char* cstyle_name(int idx);   // the predefined style's name (NUL-terminated)
 
 // ---- dynamic (@counter-style) ----------------------------------------------
 

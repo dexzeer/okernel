@@ -18,6 +18,13 @@ static uint8_t g_extra_trusted[32];
 static int g_extra_trusted_set = 0;
 static int g_extra_distrust_set = 0;
 static x509_time g_extra_distrust;
+#ifndef KERNEL
+// Host tests may also install the mock root's full certificate so its own
+// nameConstraints are enforced on the path (views point into the caller's
+// DER buffer, which must outlive the test).
+static x509_cert g_extra_anchor;
+static int g_extra_anchor_set = 0;
+#endif
 #endif
 
 static int nc_pair_ok(const x509_cert* issuer, const x509_cert* subject);
@@ -183,6 +190,7 @@ static int root_distrusts(int idx, const x509_cert* leaf) {
 #ifndef KERNEL
 void cert_verify_trust_extra(const uint8_t* spki, uint32_t spki_len) {
     g_extra_distrust_set = 0;
+    g_extra_anchor_set = 0;
     if (!spki) { g_extra_trusted_set = 0; return; }
     sha256(spki, spki_len, g_extra_trusted);
     g_extra_trusted_set = 1;
@@ -191,6 +199,16 @@ void cert_verify_trust_extra(const uint8_t* spki, uint32_t spki_len) {
 void cert_verify_trust_extra_distrust(const x509_time* after) {
     g_extra_distrust_set = after != 0;
     if (after) g_extra_distrust = *after;
+}
+
+// Bind the extra trust slot's own certificate (its nameConstraints become
+// part of the path). The DER must stay alive for as long as it is set.
+void cert_verify_trust_extra_anchor(const uint8_t* der, uint32_t len) {
+    if (!der || len == 0 || x509_parse(der, len, &g_extra_anchor) != 0) {
+        g_extra_anchor_set = 0;
+        return;
+    }
+    g_extra_anchor_set = 1;
 }
 #endif
 
@@ -211,7 +229,13 @@ static int sig_memo_used, sig_memo_next;
 static void sig_memo_digest(uint8_t out[32], int sig_alg, const x509_cert* issuer,
                             const uint8_t* tbs, uint32_t tbs_len, const uint8_t* sig, uint32_t sig_len) {
     sha256_ctx c;
-    uint8_t head[9] = { (uint8_t)sig_alg, (uint8_t)(issuer->spki.len >> 8), (uint8_t)issuer->spki.len,
+    // The 16-bit algorithm goes in WHOLE: a one-byte key made 0x0403/0x0503
+    // (and 0x0401/0x0501) collide, so a cache hit could stand in for a
+    // certificate whose outer signatureAlgorithm differed from the one that
+    // was actually verified — and skip the raw verifier's per-algorithm
+    // checks on the way.
+    uint8_t head[10] = { (uint8_t)(sig_alg >> 8), (uint8_t)sig_alg,
+                        (uint8_t)(issuer->spki.len >> 8), (uint8_t)issuer->spki.len,
                         (uint8_t)(tbs_len >> 16), (uint8_t)(tbs_len >> 8), (uint8_t)tbs_len,
                         (uint8_t)(sig_len >> 16), (uint8_t)(sig_len >> 8), (uint8_t)sig_len };
     sha256_init(&c);
@@ -293,6 +317,35 @@ static int root_issued(const x509_cert* cert) {
         if (verify_sig(cert, &root) == 0) return i;
     }
     return -1;
+}
+
+static int nc_pair_ok(const x509_cert* issuer, const x509_cert* subject);
+
+// Trust-anchor name constraints (review: RFC 5280 6.1.1 — the anchor's own
+// nameConstraints are part of the path). The store keeps each root's full
+// DER, so parse it once per ACCEPTED chain and apply its subtrees to every
+// certificate below it. A root whose DER does not parse is treated as
+// unconstrained, which is the behaviour this check replaced.
+static int anchor_nc_ok(const x509_cert* anchor, const x509_cert* certs, int n) {
+    if (!anchor || !anchor->has_nc) return 0;
+    for (int j = 0; j < n && j < CERTVERIFY_MAX_CERTS; j++)
+        if (nc_pair_ok(anchor, &certs[j]) != 0) return -1;
+    return 0;
+}
+
+// The store keeps each root's full DER, so re-parse the anchor for its
+// constraints once per ACCEPTED chain (never per candidate).
+static int anchor_nc_store(int idx, const x509_cert* certs, int n) {
+    static x509_cert anchor;   // static: x509_cert is large (kernel stacks)
+#ifndef KERNEL
+    if (idx == ROOT_EXTRA)
+        return g_extra_anchor_set ? anchor_nc_ok(&g_extra_anchor, certs, n) : 0;
+#endif
+    if (idx < 0 || idx >= x509_root_count) return 0;
+    const x509_root* r = &x509_roots[idx];
+    if (!r->cert || r->cert_len == 0) return 0;
+    if (x509_parse(r->cert, r->cert_len, &anchor) != 0) return 0;
+    return anchor_nc_ok(&anchor, certs, n);
 }
 
 int cert_verify(const uint8_t* msg_body, uint32_t msg_len, const char* hostname) {
@@ -402,6 +455,8 @@ int cert_verify(const uint8_t* msg_body, uint32_t msg_len, const char* hostname)
             for (int a = 1; a <= i; a++)
                 for (int b = 0; b < a; b++)
                     if (nc_pair_ok(&certs[a], &certs[b]) != 0) return CV_ERR_CAFLAGS;
+            // ... and the anchor's own constraints (it is not in the flight).
+            if (anchor_nc_store(ri, certs, i + 1) != 0) return CV_ERR_CAFLAGS;
             if (cert_revoked(certs, ncerts)) return CV_ERR_REVOKED;
             return CV_OK;
         }
@@ -463,6 +518,10 @@ int cert_verify(const uint8_t* msg_body, uint32_t msg_len, const char* hostname)
                         return CV_ERR_CAFLAGS;
                 }
             }
+            // The store root carrying this key may itself be constrained;
+            // its certificate is not the in-flight cross-signed copy, so
+            // apply its subtrees to the whole path below it too.
+            if (anchor_nc_store(ai, certs, i + 1) != 0) return CV_ERR_CAFLAGS;
             // Local revocations are the last gate before accepting.
             if (cert_revoked(certs, ncerts)) return CV_ERR_REVOKED;
             return CV_OK;

@@ -101,6 +101,10 @@ int dns_resolve(const char* hostname);
 // DNS over HTTPS (on by default; plain UDP DNS is the fallback). Shell `doh [on|off]`.
 void dns_doh_set(int on);
 int  dns_doh_status(char* out, int max);   // text; returns the number of answers received over DoH so far
+// Static host table (hosts file): entries resolve before DoH/UDP DNS. ip = 0 removes.
+int hosts_set(const char* host, const char* ip);
+void hosts_clear(void);
+int hosts_status(char* out, int max);
 int net_parse_ip(const char* s, uint32_t* out); // "a.b.c.d" -> host-order IP (0 = fail)
 
 // ---- TCP sockets ----

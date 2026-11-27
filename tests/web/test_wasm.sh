@@ -12,7 +12,7 @@ for t in $D/t_*.js; do
     n=$(basename "$t" .js)
     [ -f $D/$n.expected ] || { echo "SKIP $n (no expected output)"; continue; }
     printf '<!doctype html><html><body><script src="lib.js"></script><script src="%s.js"></script></body></html>' "$n" > $D/$n.gen.html
-    timeout 600 ./build-host/wbrowse http://127.0.0.1:$PORT/web/js/wasm/$n.gen.html 640 400 /tmp/test_wasm_$n.ppm 20 2>&1 | grep '^\[js\] ' | sed 's/^\[js\] //' | grep -v '^load event:' > /tmp/test_wasm_$n.out
+    timeout 600 ./build-host/wbrowse http://127.0.0.1:$PORT/web/js/wasm/$n.gen.html 640 400 /tmp/test_wasm_$n.ppm 20 2>&1 | grep '^\[js\] ' | sed 's/^\[js\] //' | grep -vE '^load event:|^script ' > /tmp/test_wasm_$n.out
     if cmp -s /tmp/test_wasm_$n.out $D/$n.expected; then echo "PASS $n"; else
         echo "FAIL $n"; python3 tests/web/wasm_diff.py /tmp/test_wasm_$n.out $D/$n.expected; fail=1
     fi

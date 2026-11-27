@@ -56,16 +56,16 @@ enum { D_NONE, D_INLINE, D_BLOCK, D_INLINE_BLOCK, D_LIST_ITEM, D_FLEX, D_INLINE_
        D_GRID, D_INLINE_GRID, D_TABLE, D_INLINE_TABLE, D_TABLE_ROW_GROUP,
        D_TABLE_HEADER_GROUP, D_TABLE_FOOTER_GROUP, D_TABLE_ROW, D_TABLE_CELL,
        D_TABLE_COLUMN, D_TABLE_COLUMN_GROUP, D_TABLE_CAPTION, D_CONTENTS, D_FLOW_ROOT,
-       D_RUBY, D_RUBY_TEXT };
+       D_RUBY, D_RUBY_TEXT, D_LANES, D_INLINE_LANES };
 enum { POS_STATIC, POS_RELATIVE, POS_ABSOLUTE, POS_FIXED, POS_STICKY };
-enum { FL_NONE, FL_LEFT, FL_RIGHT };
-enum { CLR_NONE, CLR_LEFT, CLR_RIGHT, CLR_BOTH };
+enum { FL_NONE, FL_LEFT, FL_RIGHT, FL_LSTART, FL_LEND };
+enum { CLR_NONE, CLR_LEFT, CLR_RIGHT, CLR_BOTH, CLR_LSTART, CLR_LEND };
 enum { OV_VISIBLE, OV_HIDDEN, OV_SCROLL, OV_AUTO, OV_CLIP };
 enum { BS_NONE, BS_HIDDEN, BS_SOLID, BS_DASHED, BS_DOTTED, BS_DOUBLE, BS_GROOVE, BS_RIDGE,
        BS_INSET, BS_OUTSET };
 enum { TA_START, TA_LEFT, TA_RIGHT, TA_CENTER, TA_JUSTIFY, TA_END,
        TA_WEBKIT_CENTER, TA_JUSTIFY_ALL };   // -webkit-center: also centers block-level children
-enum { TT_NONE, TT_UPPER, TT_LOWER, TT_CAPITALIZE };
+enum { TT_NONE, TT_UPPER, TT_LOWER, TT_CAPITALIZE, TT_FULLWIDTH, TT_FSKANA };
 enum { CT_SIZE = 1, CT_INLINE_SIZE = 2, CT_LAYOUT = 4, CT_PAINT = 8, CT_STYLE = 16 };
 enum { HY_MANUAL, HY_NONE, HY_AUTO };
 enum { BIR_STRETCH, BIR_REPEAT, BIR_ROUND, BIR_SPACE };
@@ -84,7 +84,8 @@ enum { FW_NOWRAP, FW_WRAP, FW_WRAP_REV };
 // alignment (justify-content / align-*): shared value set
 enum { AL_NORMAL, AL_START, AL_END, AL_CENTER, AL_STRETCH, AL_BASELINE, AL_SPACE_BETWEEN,
        AL_SPACE_AROUND, AL_SPACE_EVENLY, AL_AUTO, AL_LEFT, AL_RIGHT,
-       AL_WM_START, AL_WM_END };   // start / end of the writing mode, unlike flex-start / flex-end (AL_START / AL_END)
+       AL_WM_START, AL_WM_END,   // start / end of the writing mode, unlike flex-start / flex-end (AL_START / AL_END)
+       AL_FLOW_START, AL_FLOW_END };  // grid-lanes: follow the placement direction (flipped by fill-reverse)
 // background-repeat: x | y << 2, each axis BGR_*
 enum { BGR_REPEAT, BGR_NO_REPEAT, BGR_SPACE, BGR_ROUND };
 enum { BG_REPEAT = 0, BG_REPEAT_X = 4, BG_REPEAT_Y = 1, BG_NO_REPEAT = 5 };
@@ -149,8 +150,9 @@ struct wstyle {
     uint8_t font_style;        // 0 normal 1 italic
     uint16_t font_weight;      // 100..900
     int32_t font_size;         // LU
-    int32_t line_height;       // LU (resolved; 0 = normal)
+    int32_t line_height;       // LU (resolved; 0 = normal OR explicit 0 — see lh_normal)
     int32_t lh_factor;         // number * 1000 when line-height is a number (inherits as a number)
+    uint8_t lh_normal;         // 1 = line-height: normal (unset); 0 = an explicit value (0 stays 0)
     uint8_t text_align, text_transform, white_space, word_break, text_overflow_ellipsis;
     uint8_t deco_line, deco_style, list_style_type, list_style_inside, vertical_align;
     int16_t cstyle_idx;        // predefined counter style (list-style-type), -1 none
@@ -167,11 +169,14 @@ struct wstyle {
     struct wlen flex_basis;
     int32_t order;
     struct wlen row_gap, column_gap;
+    int32_t fit_tol;   // fit-tolerance (px); valid when fit_tol_set
+    uint8_t fit_tol_set;
     int32_t grid_cols, grid_cols_len;  // template strings (pool offset+1, length)
     int32_t grid_rows, grid_rows_len;
     int32_t grid_areas, grid_areas_len;
     int32_t grid_auto_cols, grid_auto_cols_len;
     int32_t grid_auto_rows, grid_auto_rows_len;
+    int32_t lanes_dir, lanes_dir_len;   // grid-lanes-direction raw value
     int16_t gc_start, gc_end, gr_start, gr_end; // line numbers (0 auto); span: +1000+n
     int32_t grid_area_name, grid_area_name_len; // named area (pool offset+1)
     // table
@@ -188,6 +193,9 @@ struct wstyle {
     int32_t tf_a, tf_b, tf_c, tf_d, tf_e, tf_f;  // general 2d transform (rotate/skew/matrix), 16.16
     uint8_t tf_gen, tf_decl, tfo_decl, tbox;  // tf used, transform declared, origin declared, transform-box
     struct wlen tfo_x, tfo_y;  // transform-origin from the border box top-left
+    // css animation (clock-driven; the driver interpolates rotate/translateY/opacity keyframes
+    // into a per-node overlay the layout/DL read — never into the interned style blocks)
+    int16_t anim_pad_;         // (the real fields live below: anim_name/anim_dur/anim_delay/anim_iter)
     int32_t aspect_ratio;      // w/h * 1000, 0 none
     uint8_t object_fit, pointer_events_none, cursor_pointer, outline_style;
     int32_t outline_width; uint32_t outline_color;
@@ -214,6 +222,8 @@ struct wstyle {
     int32_t tab_size;          // tab-size (inherited): > 0 a number of space widths * 1000, < 0 a length (LU) negated; 0 = initial (8)
     uint8_t contain;           // CT_*: contain
     int32_t cis_w, cis_h;      // contain-intrinsic-width / -height (LU): the size of an element under size containment, default 0
+    int32_t clip[4];           // css2.1 clip: rect(t r b l) — offsets from the border-box top-left (LU); applies to abspos
+    uint8_t clip_auto[4];      // per-side auto: the box's own edge (top/bottom from the top edge, right/left from the left edge)
     int32_t text_overflow_str, text_overflow_len;   // text-overflow: "string" (end side): pool offset + 1 / length
     uint8_t text_align_last;   // TA_* + 1, 0 = auto (inherited)
     struct wlen object_pos[2]; // object-position x y (initial 50% 50%)
@@ -302,6 +312,11 @@ void css_resolve_url(const char* base, const char* rel, int rlen, char* out, int
 // Inline style attribute + presentational hints are handled internally.
 // Stats for diagnostics.
 void css_stats(const struct wstyleset* ss, int* rules, int* styles, int* sheets);
+
+// css animation (css_style.c): the interpolation overlay + driver. Indexed by node; the values
+// are read per layout/emit, never written into the shared interned style blocks.
+int  css_anim_get(const struct wstyleset* ss, int node, int32_t* angle, int32_t* dy, int* alpha);
+int  css_anim_active(struct wstyleset* ss, uint32_t now);   // advances the clock; 1 = still animating
 
 // Anonymous-box style: initial values + parent's inherited properties.
 void css_anon_style(const struct wstyle* parent, int display, struct wstyle* out);

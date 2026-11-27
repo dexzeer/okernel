@@ -2,6 +2,9 @@
 #include "wsta.h"
 #include "wcrypto.h"
 #include "../string.h"
+#ifdef BW_ENABLED
+#include "../bw.h"                 // the blackwall: session counting + security fingerprints
+#endif
 
 #define MAXBSS 48
 #define LOG(...) do { if (O && O->log) O->log(__VA_ARGS__); } while (0)
@@ -53,6 +56,10 @@ void wsta_init(const uint8_t mac[6], const struct wsta_ops* ops) {
     O = ops;
 }
 
+void wsta_set_mac(const uint8_t mac[6]) {
+    memcpy(MAC, mac, 6);
+}
+
 // ---- scan list ----------------------------------------------------------------------------------------------------------------------
 void wsta_reset_scan(void) { memset(L, 0, sizeof L); }
 int wsta_bss_count(void) { int n = 0; for (int i = 0; i < MAXBSS; i++) n += L[i].used; return n; }
@@ -78,6 +85,7 @@ static struct wsta_bss* bss_find(const uint8_t* bssid) {
 static void parse_ies(struct wsta_bss* b, const uint8_t* ie, int len, uint16_t cap) {
     int sec = (cap & 0x10) ? 1 : 0;
     int rsn_found = 0, usable = 1, akm_psk = 0, akm_other = 0, pairwise_ccmp = 0, group_ccmp = 1;
+    int pmf_cap = 0, wpa1 = 0;
     for (int p = 0; p + 2 <= len;) {
         int id = ie[p], l = ie[p + 1];
         if (p + 2 + l > len) break;
@@ -98,14 +106,22 @@ static void parse_ies(struct wsta_bss* b, const uint8_t* ie, int len, uint16_t c
                 for (int i = 0; i < na && q + 4 <= l; i++, q += 4) {
                     if (d[q] == 0 && d[q + 1] == 0x0f && d[q + 2] == 0xac) { if (d[q + 3] == 2) akm_psk = 1; else akm_other = 1; }
                 }
+                int pmf = (rd16(d + q) & 0x0040) ? 1 : 0;                       // management frame protection required: not supported
+                if (pmf) { usable = 0; pmf_cap = 0; } else pmf_cap = (rd16(d + q) & 0x0080) ? 1 : 0;
             }
-            if (q + 2 <= l && (rd16(d + q) & 0x0040)) usable = 0;               // management frame protection required: not supported
-        } else if (id == 221 && l >= 4 && d[0] == 0 && d[1] == 0x50 && d[2] == 0xf2 && d[3] == 1 && sec < 2) sec = 2;
+        } else if (id == 221 && l >= 4 && d[0] == 0 && d[1] == 0x50 && d[2] == 0xf2 && d[3] == 1 && sec < 2) { sec = 2; wpa1 = 1; }
         p += 2 + l;
     }
     if (rsn_found) sec = (usable && akm_psk && pairwise_ccmp && group_ccmp) ? 3 : 4;
-    (void)akm_other;
     b->sec = (uint8_t)sec;
+#ifdef BW_ENABLED
+    // The blackwall's security-fingerprint byte: the AP's security identity as a
+    // whole (class, AKM shape, PMF posture). Built from the parsed essentials
+    // rather than raw IE bytes, so WPA2/WPA3 transition APs that alternate IEs
+    // between beacons and probe responses stay one identity.
+    b->rsn_fp = (uint8_t)((sec & 7) | (wpa1 ? 8 : 0) | (pmf_cap ? 0x10 : 0) |
+                          (akm_other ? 0x40 : 0) | (rsn_found ? 0x80 : 0));
+#endif
 }
 
 // ---- frame building ---------------------------------------------------------------------------------------------------------------
@@ -299,6 +315,9 @@ static void install_keys_done(void) {
     S.state = WSTA_UP;
     S.t_start = now();
     LOG("wifi: connected to %s, aid %d", S.ssid, S.aid);
+#ifdef BW_ENABLED
+    bw_wifi_session(S.ssid, S.bssid, S.target.rsn_fp, S.open);  // a qualifying session: keys installed
+#endif
 }
 
 // ---- state machine ------------------------------------------------------------------------------------------------------------------
@@ -327,6 +346,9 @@ int wsta_connect(const char* ssid, const char* pass) {
     if (!open && b->sec != 3) { LOG("wifi: %s is not WPA2-Personal with AES (security class %d)", ssid, b->sec); return -3; }
     if (S.state != WSTA_IDLE && S.state != WSTA_FAILED) wsta_disconnect();
     last_err = 0;
+#ifdef BW_ENABLED
+    bw_wifi_attempt(ssid, b->bssid, b->rsn_fp, open);           // the wall tracks the target from here on
+#endif
     memset(&S, 0, sizeof S);
     memcpy(S.ssid, ssid, sl); S.ssid_len = (uint8_t)sl;
     S.open = open;
@@ -460,9 +482,18 @@ void wsta_rx(const uint8_t* f, int len, int rssi, int channel) {
             if (rd16(f + 26) != 0) { LOG("wifi: association refused (status %d)", rd16(f + 26)); fail("The access point refused the connection"); return; }
             S.aid = rd16(f + 28) & 0x3fff;
             O->link(1, S.bssid, S.aid);
-            if (S.open) { S.state = WSTA_UP; LOG("wifi: connected to %s (open), aid %d", S.ssid, S.aid); return; }
+            if (S.open) {
+                S.state = WSTA_UP; LOG("wifi: connected to %s (open), aid %d", S.ssid, S.aid);
+#ifdef BW_ENABLED
+                bw_wifi_session(S.ssid, S.bssid, S.target.rsn_fp, 1);   // open join: marks the record public
+#endif
+                return;
+            }
             S.state = WSTA_HANDSHAKE; S.t_start = now();
         } else if (sub == 12 || sub == 10) {                                   // deauthentication / disassociation
+#ifdef BW_ENABLED
+            bw_wifi_deauth();                                                  // storms are a wall event
+#endif
             last_err = "The access point ended the connection";
             LOG("wifi: the access point ended the connection (reason %d)", len >= 26 ? rd16(f + 24) : 0);
             O->link(0, S.bssid, 0);

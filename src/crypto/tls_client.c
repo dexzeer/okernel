@@ -437,6 +437,10 @@ struct tls_pin_slot {
     char host[64];
     uint8_t spki_hash[32];
     uint32_t seq; // insertion order: true oldest-first eviction (review #35)
+    // Verified OCSP staples seen for this host (anti-stripping memory, see
+    // tls_pin_staple_required). RAM-only: export/import deliberately skip
+    // it, so a reboot only relaxes back to the documented soft-fail.
+    uint16_t staple_ok;
 };
 static struct tls_pin_slot pin_slots[TLS_PIN_SLOTS];
 static uint32_t pin_seq;
@@ -569,6 +573,36 @@ static int pin_eq(const uint8_t* a, const uint8_t* b) {
     return diff == 0;
 }
 
+// ---- OCSP anti-stripping memory ----
+// Policy is "an ABSENT staple soft-fails" (attacker-strippable by design),
+// with Must-Staple as the only hard signal. That leaves every other host
+// open to staple stripping, so a host that has PROVEN it staples is
+// remembered next to its pin: once STAPLE_TRUST_CONNS staples have
+// verified, a later staple-less handshake to that host fails closed.
+// TOFU caveat, identical to the key pin: an attacker present from the very
+// first visit is never detected. Three consecutive connections before
+// enforcement keeps a flaky edge/CDN mix from bricking a host.
+#define STAPLE_TRUST_CONNS 3
+static struct tls_pin_slot* pin_find(const char* host) {
+    if (!host || !host[0]) return 0;
+    char chost[64];
+    if (tls_canon_host(chost, host) != 0) return 0;
+    for (int i = 0; i < TLS_PIN_SLOTS; i++)
+        if (pin_slots[i].used && ticket_host_eq(pin_slots[i].host, chost))
+            return &pin_slots[i];
+    return 0;
+}
+
+int tls_pin_staple_required(const char* host) {
+    struct tls_pin_slot* s = pin_find(host);
+    return s && s->staple_ok >= STAPLE_TRUST_CONNS;
+}
+
+void tls_pin_note_staple_ok(const char* host) {
+    struct tls_pin_slot* s = pin_find(host);
+    if (s && s->staple_ok < 0xFFFF) s->staple_ok++;
+}
+
 int tls_pin_check_chain(const char* host, const uint8_t leaf_hash[32], const uint8_t* issuer_hash) {
     if (!host || !host[0] || !leaf_hash) return -1;
     // Canonicalize at the boundary: "GITHUB.COM" must hit the same slot
@@ -583,6 +617,7 @@ int tls_pin_check_chain(const char* host, const uint8_t leaf_hash[32], const uin
         if (m_leaf || m_issuer) {
             if (issuer_hash && !m_issuer) {   // pinned without a chain, now we have one
                 memcpy(pin_slots[i].spki_hash, issuer_hash, 32);
+                pin_slots[i].staple_ok = 0;   // new issuer must re-earn staples
                 pin_dirty_flag = 1;
             }
             return 0;
@@ -618,6 +653,8 @@ int tls_pin_check_chain(const char* host, const uint8_t leaf_hash[32], const uin
     ticket_host_copy(pin_slots[slot].host, chost);
     memcpy(pin_slots[slot].spki_hash, issuer_hash ? issuer_hash : leaf_hash, 32);
     pin_slots[slot].seq = ++pin_seq;
+    pin_slots[slot].staple_ok = 0;   // an evicted host's staple history must not
+                                     // transfer to the host taking its slot
     pin_slots[slot].used = 1;
     pin_dirty_flag = 1; // desktop persists on change
     return 0;
@@ -962,15 +999,22 @@ void tls_state_set_now_ms(struct tls_state* st, uint64_t now_ms) {
 #define TLS_REQ_CHUNK 4096
 #define TLS_REQ_MAX (1u << 20)
 
+void tls_state_mark_complete(struct tls_state* st) {
+    if (st) st->resp_complete = 1;
+}
+
 int tls_state_reuse(struct tls_state* st, const struct tls_client_io* io,
                     const uint8_t* request, uint32_t request_len,
                     uint8_t* out, uint32_t out_cap) {
-    // Only a healthy, authenticated session whose last response completed:
-    // still in the application phase, no failure, no close_notify seen,
-    // and no half-read record pending.
+    // Only a healthy, authenticated session whose last response PROVABLY
+    // completed: still in the application phase, no failure, no
+    // close_notify seen, no half-read record pending, and the HTTP layer
+    // marked the framing complete. Reusing on a partially-read body would
+    // splice the next response onto the old one (response desync).
     if (!st || st->phase != TLS_PH_RECV_BODY || st->fail_reason != TLS_FAIL_NONE ||
-        st->saw_close || st->rec_have != 0)
+        st->saw_close || st->rec_have != 0 || !st->resp_complete)
         return -1;
+    st->resp_complete = 0;
     if (request_len == 0 || request_len > TLS_REQ_MAX) return -1;
     st->request = request;
     st->request_len = request_len;
@@ -1078,12 +1122,14 @@ static int auth_pin_staple(struct tls_state* st, const x509_cert* leaf) {
     // identity (host-only verify_host override in tests).
     x509_cert issuer;
     int have_issuer = proven_issuer(st, leaf, &issuer) == 0;
-    {
+    // Identity the pin and the staple memory are keyed on (host-only
+    // verify_host override in tests); needed after the pin block as well.
 #ifdef KERNEL
-        const char* phost = st->host;
+    const char* phost = st->host;
 #else
-        const char* phost = st->verify_host ? st->verify_host : st->host;
+    const char* phost = st->verify_host ? st->verify_host : st->host;
 #endif
+    {
         uint8_t ph[32], ih[32];
         sha256(leaf->spki.p, leaf->spki.len, ph);
         if (have_issuer) sha256(issuer.spki.p, issuer.spki.len, ih);
@@ -1097,9 +1143,10 @@ static int auth_pin_staple(struct tls_state* st, const x509_cert* leaf) {
     }
     // OCSP staple validation (P2): the chain verified above, so
     // `leaf` is authentic and the flight's second cert is the
-    // direct issuer the responder must be. A present-but-invalid
-    // staple fails closed (revoked/stale/forged — indistinguishable
-    // from attack, and the warning page discloses enforcement).
+    // direct issuer the responder must be. A staple that VERIFIES and says
+    // revoked/unknown fails closed; one we cannot verify is soft-fail
+    // (policy note below), and the anti-stripping memory is what closes
+    // the "just strip it" gap for hosts that staple consistently.
     // Must-Staple (RFC 7633, cryptoholes follow-up): a leaf
     // asserting TLSFeature status_request(5) WITHOUT a staple
     // fails closed too — that combination means revocation went
@@ -1111,7 +1158,15 @@ static int auth_pin_staple(struct tls_state* st, const x509_cert* leaf) {
         st->cert_detail = CV_ERR_OCSP;
         return -1;
     }
-    // Absent staple: soft-fail proceed (documented model).
+    // Absent staple: soft-fail proceed (documented model) — UNLESS the host
+    // is remembered as a consistent stapler (anti-stripping memory above),
+    // where a missing staple is itself the downgrade signal.
+    if (!st->got_staple && tls_pin_staple_required(phost)) {
+        tls_dbg("[tls] staple stripped from a host that staples: refusing\n");
+        st->fail_reason = TLS_FAIL_CERT;
+        st->cert_detail = CV_ERR_OCSP;
+        return -1;
+    }
     if (st->got_staple) {
         int ocsp_rc;
         // The staple is checked against the proven issuer: without one an attacker
@@ -1141,7 +1196,9 @@ static int auth_pin_staple(struct tls_state* st, const x509_cert* leaf) {
             st->cert_detail = CV_ERR_OCSP;
             return -1;
         }
-        if (ocsp_rc != OCSP_OK)
+        if (ocsp_rc == OCSP_OK)
+            tls_pin_note_staple_ok(phost);   // arms the anti-stripping gate
+        else
             tls_dbg("[tls] unverifiable OCSP staple ignored (soft-fail)\n");
     }
     return 0;
@@ -2260,6 +2317,28 @@ int tls_state_step(struct tls_state* st, const struct tls_client_io* io) {
             // and cached for a future PSK offer. Malformed tickets are
             // fatal too (RFC §6): silently keeping a corrupt ticket would
             // resume into garbage.
+            if (st->is12) {
+                // RFC 5077: a TLS 1.2 server may send NewSessionTicket(s)
+                // after its Finished. We never resume 1.2, so drop them —
+                // but only after exact framing: every message in the record
+                // must be a well-formed NewSessionTicket. (Anything else,
+                // e.g. a HelloRequest, still aborts: no renegotiation.)
+                uint32_t hp = 0;
+                while (hp < (uint32_t)pl) {
+                    uint8_t t = 0; uint32_t bl2 = 0;
+                    uint32_t c = parse_hs(pt + hp, (uint32_t)pl - hp, &t, &bl2);
+                    if (c == 0 || t != TLS_HS_NEW_SESSION_TICKET) {
+                        tls_dbg("[tls] 1.2 post-handshake msg type %u rejected\n", t);
+                        st->fail_reason = TLS_FAIL_PROTO;
+                        secure_zero(dec_pt, sizeof(dec_pt));
+                        return TLS_STEP_ERR;
+                    }
+                    hp += c;
+                }
+                st->rec_have = 0;
+                secure_zero(dec_pt, sizeof(dec_pt));
+                return TLS_STEP_AGAIN;
+            }
             uint32_t hp = 0;
             int saw_nst = 0;
             while (hp < (uint32_t)pl) {

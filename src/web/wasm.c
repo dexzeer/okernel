@@ -7,6 +7,7 @@
 double sqrt(double);
 #else
 #include <math.h>
+#include <stdio.h>
 #endif
 
 // ---------------------------------------------------------------------------
@@ -22,10 +23,12 @@ struct dec {
     uint8_t* vt; int nvt, capvt;                 // operand type stack
     struct ctl* ct; int nct, capct;              // control stack
     uint32_t* out; uint32_t nout, capout;        // code under construction
-    uint8_t* lt; uint32_t nlocals_total;         // local types (params first)
+    uint8_t* lt; uint32_t nlocals_total;         // local SLOT types (params first; v128 = two entries)
+    uint32_t* lbase;                             // local INDEX -> first slot of that local
     uint32_t cur_np, cur_nr;
     const struct wasm_type* cur_type;
     uint32_t max_stack;
+    const uint8_t* body_start;                   // debug: body origin for FAIL offsets
     uint8_t* is_ref;                             // function indices usable by ref.func
     uint32_t total_funcs, total_tables, total_mems, total_globals;
     uint8_t* gtypes; uint8_t* gmuts;             // every global (imports first)
@@ -37,8 +40,28 @@ struct dec {
 
 static int rebuild_spaces(struct dec* d);
 static int store_add(struct wasm_store* s, void* p, uint8_t kind);
-#define FAIL(msg) do { d->err = (msg); return -1; } while (0)
+#ifdef KERNEL
+#define FAIL(msg) do { d->err = (msg); if (d->body_start) serial_printf("[wasm] fail off=%u: %s\\n", (unsigned)(d->p - d->body_start), msg); return -1; } while (0)
+#else
+#define FAIL(msg) do { d->err = (msg); if (d->body_start) fprintf(stderr, "[wasm] fail off=%u: %s\\n", (unsigned)(d->p - d->body_start), msg); return -1; } while (0)
+#endif
 #define NEED(cond, msg) do { if (!(cond)) FAIL(msg); } while (0)
+
+// interpreter throughput probe (temp instrumentation)
+static uint64_t wasm_ops;
+uint64_t wasm_ops_total(void) { return wasm_ops; }
+static void wasm_perf_tick(void) { (void)wasm_ops; }
+
+// wasm baseline JIT poll: reset the fuel counter and run the embedder's budget callback
+// (mirrors the interpreter's POLL macro; the JIT-generated code calls this through ctx->poll)
+static int wjit_poll_impl(void* p) {
+    struct wjit_ctx* ctx = (struct wjit_ctx*)p;
+    ctx->fuel = 30000;
+    struct wasm_store* st = (struct wasm_store*)ctx->st;
+    wasm_perf_tick();
+    if (st->host.poll) return st->host.poll(st->host.ud);
+    return 0;
+}
 
 static int rd_byte(struct dec* d, uint8_t* v) { NEED(d->p < d->end, "unexpected end"); *v = *d->p++; return 0; }
 
@@ -148,9 +171,15 @@ static int rd_name(struct dec* d, char** out) {
 }
 
 static int valtype_ok(struct dec* d, uint8_t t) {
-    if (t == WT_I32 || t == WT_I64 || t == WT_F32 || t == WT_F64 || t == WT_FUNCREF || t == WT_EXTERNREF) return 0;
-    if (t == 0x7B) FAIL("SIMD is not supported");
+    if (t == WT_I32 || t == WT_I64 || t == WT_F32 || t == WT_F64 || t == WT_V128 || t == WT_FUNCREF || t == WT_EXTERNREF) return 0;
     FAIL("invalid value type");
+}
+
+// how many interpreter slots a sequence of value types occupies (a v128 value is two 8-byte slots)
+static uint32_t slots_of(const uint8_t* ts, int n) {
+    uint32_t s = 0;
+    for (int i = 0; i < n; i++) s += ts[i] == WT_V128 ? 2 : 1;
+    return s;
 }
 static int rd_valtype(struct dec* d, uint8_t* t) { if (rd_byte(d, t) < 0) return -1; return valtype_ok(d, *t); }
 static int rd_reftype(struct dec* d, uint8_t* t) {
@@ -202,6 +231,10 @@ struct ctl {
 static int vt_push(struct dec* d, uint8_t t) {
     GROW(d->vt, d->nvt, d->capvt, uint8_t);
     d->vt[d->nvt++] = t;
+    if (t == WT_V128) {              // a v128 value occupies two stack slots (two wval halves)
+        GROW(d->vt, d->nvt, d->capvt, uint8_t);
+        d->vt[d->nvt++] = t;
+    }
     if ((uint32_t)d->nvt > d->max_stack) d->max_stack = (uint32_t)d->nvt;
     return 0;
 }
@@ -218,6 +251,15 @@ static int vt_pop(struct dec* d, uint8_t* t) {         // *t = 0 when unknown
 
 static int vt_pop_expect(struct dec* d, uint8_t want) {
     uint8_t got;
+    if (want == WT_V128) {
+        // a v128 pops its two halves; both must be v128 (or bot in unreachable code)
+        if (vt_pop(d, &got) < 0) return -1;
+        NEED(got == 0 || got == WT_V128, "type mismatch");
+        if (got == 0) return 0;                       // unreachable: the lower half is bot too
+        if (vt_pop(d, &got) < 0) return -1;
+        NEED(got == 0 || got == WT_V128, "type mismatch");
+        return 0;
+    }
     if (vt_pop(d, &got) < 0) return -1;
     NEED(got == 0 || want == 0 || got == want, "type mismatch");
     return 0;
@@ -261,9 +303,9 @@ static const uint8_t* label_types(struct ctl* c, int* n) { if (c->kind == 2) { *
 // emit a branch target triple (target, height, arity) for label `c`; forward targets are patched at `end`
 static int emit_branch_triple(struct dec* d, struct ctl* c) {
     int n;
-    label_types(c, &n);
+    const uint8_t* ts = label_types(c, &n);
     uint32_t pos = d->nout;
-    if (out_word(d, 0) < 0 || out_word(d, (uint32_t)c->height) < 0 || out_word(d, (uint32_t)n) < 0) return -1;
+    if (out_word(d, 0) < 0 || out_word(d, (uint32_t)c->height) < 0 || out_word(d, slots_of(ts, n)) < 0) return -1;
     if (c->kind == 2) d->out[pos] = c->start_pc;
     else {
         GROW(c->fix, c->nfix, c->capfix, uint32_t);
@@ -293,6 +335,18 @@ static int rd_const_expr(struct dec* d, uint8_t want, struct wasm_const* c) {
         break;
     }
     case 0xD0: { uint8_t t; if (rd_reftype(d, &t) < 0) return -1; c->kind = 5; c->v = t; got = t; break; }
+    case 0xFD: {
+        uint32_t sub;
+        if (rd_u32(d, &sub) < 0) return -1;
+        NEED(sub == 12, "constant expression required");
+        uint8_t b[16];
+        NEED(d->p + 16 <= d->end, "unexpected end");
+        memcpy(b, d->p, 16); d->p += 16;
+        memcpy(&c->v, b, 8);
+        memcpy(&c->v2, b + 8, 8);
+        c->kind = 7; got = WT_V128;
+        break;
+    }
     case 0xD2: {
         uint32_t f;
         if (rd_u32(d, &f) < 0) return -1;
@@ -314,7 +368,7 @@ static int rd_const_expr(struct dec* d, uint8_t want, struct wasm_const* c) {
 // function body validation + compilation
 
 enum { OP_UNREACHABLE = 0x00, OP_NOP = 0x01, OP_IF = 0x04, OP_BR = 0x0C, OP_BR_IF = 0x0D, OP_BR_TABLE = 0x0E, OP_RETURN = 0x0F,
-       OP_CALL = 0x10, OP_CALL_INDIRECT = 0x11, OP_DROP = 0x1A, OP_SELECT = 0x1B };
+       OP_CALL = 0x10, OP_CALL_INDIRECT = 0x11, OP_DROP = 0x1A, OP_SELECT = 0x1B, OP_SELECT_V128 = 0x125 };
 
 // numeric opcode signature: returns 1 and fills in/out for plain stack operators
 static int numeric_sig(uint8_t op, uint8_t* a, uint8_t* b, int* nin, uint8_t* out) {
@@ -388,14 +442,13 @@ static int rd_blocktype(struct dec* d, const uint8_t** params, int* np, const ui
     *owned = 0; *params = 0; *np = 0; *results = 0; *nr = 0;
     NEED(d->p < d->end, "unexpected end");
     if (*d->p == 0x40) { d->p++; return 0; }
-    if (*d->p == WT_I32 || *d->p == WT_I64 || *d->p == WT_F32 || *d->p == WT_F64 || *d->p == WT_FUNCREF || *d->p == WT_EXTERNREF) {
+    if (*d->p == WT_I32 || *d->p == WT_I64 || *d->p == WT_F32 || *d->p == WT_F64 || *d->p == WT_V128 || *d->p == WT_FUNCREF || *d->p == WT_EXTERNREF) {
         uint8_t* t = (uint8_t*)w_malloc(1);
         NEED(t, "out of memory");
         *t = *d->p++;
         *owned = t; *results = t; *nr = 1;
         return 0;
     }
-    if (*d->p == 0x7B) FAIL("SIMD is not supported");
     int64_t idx;
     if (rd_s33(d, &idx) < 0) return -1;
     NEED(idx >= 0 && (uint64_t)idx < d->m->ntypes, "unknown type");
@@ -426,23 +479,187 @@ static int end_block(struct dec* d, int at_else) {
     return 0;
 }
 
+// ---------------- SIMD (the 0xFD prefix) ----------------
+// The opcode numbering below was verified against V8 (node) by probing every subop with generated
+// modules (build-host/wasm_oracle.js); the table matches the WebAssembly SIMD proposal.
+// v128 values occupy two consecutive interpreter slots: low half first, high half second.
+
+static int simd_mem_info(uint32_t sub, int* log2, int* store, int* lane, int* nat) {
+    *store = 0; *lane = 0; *nat = 16;
+    switch (sub) {
+    case 0: *log2 = 4; *nat = 16; return 1;              // v128.load
+    case 1: case 2: case 3: case 4: case 5: case 6: *log2 = 3; *nat = 8; return 1;
+    case 7: *log2 = 0; *nat = 1; return 1;
+    case 8: *log2 = 1; *nat = 2; return 1;
+    case 9: *log2 = 2; *nat = 4; return 1;
+    case 10: *log2 = 3; *nat = 8; return 1;
+    case 11: *log2 = 4; *store = 1; *nat = 16; return 1;  // v128.store
+    case 84: *log2 = 0; *nat = 1; *lane = 16; return 1;   // load8_lane
+    case 85: *log2 = 1; *nat = 2; *lane = 8; return 1;
+    case 86: *log2 = 2; *nat = 4; *lane = 4; return 1;
+    case 87: *log2 = 3; *nat = 8; *lane = 2; return 1;
+    case 88: *log2 = 0; *nat = 1; *lane = 16; *store = 1; return 1;  // store8_lane
+    case 89: *log2 = 1; *nat = 2; *lane = 8; *store = 1; return 1;
+    case 90: *log2 = 2; *nat = 4; *lane = 4; *store = 1; return 1;
+    case 91: *log2 = 3; *nat = 8; *lane = 2; *store = 1; return 1;
+    case 92: *log2 = 2; *nat = 4; return 1;              // load32_zero
+    case 93: *log2 = 3; *nat = 8; return 1;              // load64_zero
+    }
+    return 0;
+}
+
+static int simd_compile(struct dec* d, uint32_t sub) {
+    int log2, store, lane, nat;
+    if (simd_mem_info(sub, &log2, &store, &lane, &nat)) {
+        uint32_t off;
+        if (check_mem0(d) < 0 || rd_memarg(d, log2, &off) < 0) return -1;
+        if (lane) {
+            uint32_t l;
+            if (rd_u32(d, &l) < 0) return -1;
+            NEED(l < (uint32_t)lane, "invalid lane index");
+            // load/store lane take [i32 addr, v128]
+            if (vt_pop_expect(d, WT_V128) < 0 || vt_pop_expect(d, WT_I32) < 0) return -1;
+            if (!store && vt_push(d, WT_V128) < 0) return -1;
+            if (out_word(d, 0x140 + sub) < 0 || out_word(d, off) < 0 || out_word(d, l) < 0) return -1;
+            return 0;
+        }
+        if (store) { if (vt_pop_expect(d, WT_V128) < 0 || vt_pop_expect(d, WT_I32) < 0) return -1; }
+        else { if (vt_pop_expect(d, WT_I32) < 0 || vt_push(d, WT_V128) < 0) return -1; }
+        if (out_word(d, 0x140 + sub) < 0 || out_word(d, off) < 0) return -1;
+        return 0;
+    }
+    switch (sub) {
+    case 12: {   // v128.const
+        uint8_t b[16];
+        NEED(d->p + 16 <= d->end, "unexpected end");
+        memcpy(b, d->p, 16); d->p += 16;
+        if (vt_push(d, WT_V128) < 0) return -1;
+        if (out_word(d, 0x140 + 12) < 0) return -1;
+        for (int i = 0; i < 16; i += 4) {
+            uint32_t w = (uint32_t)b[i] | ((uint32_t)b[i + 1] << 8) | ((uint32_t)b[i + 2] << 16) | ((uint32_t)b[i + 3] << 24);
+            if (out_word(d, w) < 0) return -1;
+        }
+        return 0;
+    }
+    case 13: {   // i8x16.shuffle
+        uint8_t lanes[16];
+        NEED(d->p + 16 <= d->end, "unexpected end");
+        memcpy(lanes, d->p, 16); d->p += 16;
+        for (int i = 0; i < 16; i++) NEED(lanes[i] < 32, "invalid lane index");
+        if (vt_pop_expect(d, WT_V128) < 0 || vt_pop_expect(d, WT_V128) < 0 || vt_push(d, WT_V128) < 0) return -1;
+        if (out_word(d, 0x140 + 13) < 0) return -1;
+        for (int i = 0; i < 16; i += 4) {
+            uint32_t w = (uint32_t)lanes[i] | ((uint32_t)lanes[i + 1] << 8) | ((uint32_t)lanes[i + 2] << 16) | ((uint32_t)lanes[i + 3] << 24);
+            if (out_word(d, w) < 0) return -1;
+        }
+        return 0;
+    }
+    case 14:   // i8x16.swizzle (v128,v128 -> v128)
+        if (vt_pop_expect(d, WT_V128) < 0 || vt_pop_expect(d, WT_V128) < 0 || vt_push(d, WT_V128) < 0) return -1;
+        return out_word(d, 0x140 + 14);
+    case 15: case 16: case 17: case 18: case 19: case 20: {   // splats
+        uint8_t st = sub <= 17 ? WT_I32 : WT_F32;
+        if (sub == 18) st = WT_I64;
+        if (sub == 19) st = WT_F32;
+        if (sub == 20) st = WT_F64;
+        if (vt_pop_expect(d, st) < 0 || vt_push(d, WT_V128) < 0) return -1;
+        return out_word(d, 0x140 + sub);
+    }
+    case 21: case 22: case 24: case 25: case 27: case 29: case 31: case 33: {   // extract_lane
+        uint8_t rt = WT_I32;
+        if (sub == 29) rt = WT_I64;
+        if (sub == 31) rt = WT_F32;
+        if (sub == 33) rt = WT_F64;
+        uint32_t nlanes = sub <= 23 ? 16 : sub <= 26 ? 8 : sub <= 28 ? 4 : sub <= 30 ? 2 : sub <= 32 ? 4 : 2;
+        uint32_t l;
+        if (rd_u32(d, &l) < 0) return -1;
+        NEED(l < nlanes, "invalid lane index");
+        if (vt_pop_expect(d, WT_V128) < 0 || vt_push(d, rt) < 0) return -1;
+        if (out_word(d, 0x140 + sub) < 0 || out_word(d, l) < 0) return -1;
+        return 0;
+    }
+    case 23: case 26: case 28: case 30: case 32: case 34: {   // replace_lane
+        uint8_t st = WT_I32;
+        if (sub == 30) st = WT_I64;
+        if (sub == 32) st = WT_F32;
+        if (sub == 34) st = WT_F64;
+        uint32_t nlanes = sub == 23 ? 16 : sub == 26 ? 8 : sub == 28 ? 4 : sub == 30 ? 2 : sub == 32 ? 4 : 2;
+        uint32_t l;
+        if (rd_u32(d, &l) < 0) return -1;
+        NEED(l < nlanes, "invalid lane index");
+        if (vt_pop_expect(d, st) < 0 || vt_pop_expect(d, WT_V128) < 0 || vt_push(d, WT_V128) < 0) return -1;
+        if (out_word(d, 0x140 + sub) < 0 || out_word(d, l) < 0) return -1;
+        return 0;
+    }
+    case 83: case 99: case 100: case 131: case 132: case 163: case 164: case 195: case 196:   // any_true/all_true/bitmask
+        if (vt_pop_expect(d, WT_V128) < 0 || vt_push(d, WT_I32) < 0) return -1;
+        return out_word(d, 0x140 + sub);
+    case 107: case 108: case 109: case 139: case 140: case 141: case 171: case 172: case 173: case 203: case 204: case 205: {   // shifts
+        if (vt_pop_expect(d, WT_I32) < 0 || vt_pop_expect(d, WT_V128) < 0 || vt_push(d, WT_V128) < 0) return -1;
+        return out_word(d, 0x140 + sub);
+    }
+    case 82:   // bitselect
+        if (vt_pop_expect(d, WT_V128) < 0 || vt_pop_expect(d, WT_V128) < 0 || vt_pop_expect(d, WT_V128) < 0 || vt_push(d, WT_V128) < 0) return -1;
+        return out_word(d, 0x140 + 82);
+    default: {
+        static const struct { uint32_t lo, hi; } vv_ranges[] = {
+            // (v128,v128)->v128 families: comparisons, bit arith, arith, narrow, dot, extmul, q15mulr, avgr
+            {35, 76}, {78, 81}, {101, 102}, {110, 115}, {118, 121}, {123, 123}, {130, 130}, {133, 134}, {142, 147}, {149, 153}, {155, 159}, {174, 174}, {177, 177}, {181, 185}, {186, 186}, {188, 191}, {206, 206}, {209, 209}, {213, 219}, {220, 223}, {228, 235}, {240, 247},
+        };
+        static const struct { uint32_t lo, hi; } v_ranges[] = {
+            // (v128)->v128 families: not, neg/abs/popcnt, extends, extadd, float math, converts, trunc_sat, promote/demote
+            {77, 77}, {94, 98}, {103, 106}, {116, 117}, {122, 122}, {124, 127}, {128, 129}, {135, 138}, {148, 148}, {160, 161}, {167, 170}, {192, 193}, {199, 202}, {224, 225}, {227, 227}, {236, 237}, {239, 239}, {248, 251}, {252, 255},
+        };
+        for (size_t i = 0; i < sizeof vv_ranges / sizeof vv_ranges[0]; i++) {
+            if (sub >= vv_ranges[i].lo && sub <= vv_ranges[i].hi) {
+                if (vt_pop_expect(d, WT_V128) < 0 || vt_pop_expect(d, WT_V128) < 0 || vt_push(d, WT_V128) < 0) return -1;
+                return out_word(d, 0x140 + sub);
+            }
+        }
+        for (size_t i = 0; i < sizeof v_ranges / sizeof v_ranges[0]; i++) {
+            if (sub >= v_ranges[i].lo && sub <= v_ranges[i].hi) {
+                if (vt_pop_expect(d, WT_V128) < 0 || vt_push(d, WT_V128) < 0) return -1;
+                return out_word(d, 0x140 + sub);
+            }
+        }
+        FAIL("invalid simd opcode");
+    }
+    }
+}
+
 static int compile_function(struct dec* d, uint32_t fidx, const uint8_t* body, uint32_t blen, struct wasm_code* code) {
     const struct wasm_type* ft = &d->m->types[d->all_func_types[d->m->imp_funcs + fidx]];
     const uint8_t* save_p = d->p; const uint8_t* save_end = d->end;
     d->p = body; d->end = body + blen;
+    d->body_start = body;
     d->nvt = 0; d->nct = 0; d->nout = 0; d->max_stack = 0;
     d->cur_type = ft; d->cur_np = ft->np; d->cur_nr = ft->nr;
-    // locals
+    // locals (slot indices: a v128 local occupies two consecutive slots, both typed WT_V128)
     uint32_t nloc_groups;
     if (rd_u32(d, &nloc_groups) < 0) return -1;
-    uint64_t total = ft->np;
-    for (uint32_t i = 0; i < ft->np; i++) d->lt[i] = ft->p[i];
+    uint64_t total = slots_of(ft->p, (int)ft->np);
+    uint32_t lidx = 0;                       // running local INDEX (params first)
+    {
+        uint32_t li = 0;
+        for (uint32_t i = 0; i < ft->np; i++) {
+            d->lbase[lidx++] = li;
+            d->lt[li++] = ft->p[i];
+            if (ft->p[i] == WT_V128) d->lt[li++] = WT_V128;
+        }
+    }
     for (uint32_t g = 0; g < nloc_groups; g++) {
         uint32_t cnt; uint8_t t;
         if (rd_u32(d, &cnt) < 0 || rd_valtype(d, &t) < 0) return -1;
-        total += cnt;
+        uint64_t gsz = cnt * (uint64_t)(t == WT_V128 ? 2 : 1);
+        total += gsz;
         NEED(total <= 50000, "too many locals");
-        for (uint32_t k = 0; k < cnt; k++) d->lt[total - cnt + k] = t;
+        for (uint64_t k = 0; k < gsz; k++) d->lt[total - gsz + k] = t;
+        // each declared local gets one local index, pointing at its slot group
+        for (uint32_t k = 0; k < cnt; k++) {
+            uint64_t base = total - gsz + (uint64_t)k * (t == WT_V128 ? 2 : 1);
+            NEED(total < 50000, "too many locals");
+            d->lbase[lidx++] = (uint32_t)base;
+        }
     }
     d->nlocals_total = (uint32_t)total;
     if (ctl_push(d, 0, 0, 0, ft->r, (int)ft->nr, 0) < 0) return -1;
@@ -487,7 +704,7 @@ static int compile_function(struct dec* d, uint32_t fidx, const uint8_t* body, u
             // fall-through of the then-branch jumps to the end
             if (out_word(d, OP_BR) < 0) return -1;
             uint32_t pos = d->nout;
-            if (out_word(d, 0) < 0 || out_word(d, (uint32_t)c->height) < 0 || out_word(d, (uint32_t)c->nr) < 0) return -1;
+            if (out_word(d, 0) < 0 || out_word(d, (uint32_t)c->height) < 0 || out_word(d, slots_of(c->results, c->nr)) < 0) return -1;
             GROW(c->fix, c->nfix, c->capfix, uint32_t);
             c->fix[c->nfix++] = pos;
             d->out[c->if_patch] = d->nout;      // false branch lands here
@@ -597,34 +814,34 @@ static int compile_function(struct dec* d, uint32_t fidx, const uint8_t* body, u
         }
         case 0x1A: { uint8_t t; if (vt_pop(d, &t) < 0 || out_word(d, OP_DROP) < 0) return -1; break; }
         case 0x1B: case 0x1C: {
-            uint8_t t1, t2, c;
+            uint8_t t1, t2, sel_t = 0;
             if (op == 0x1C) {
                 uint32_t n;
                 if (rd_u32(d, &n) < 0) return -1;
                 NEED(n == 1, "invalid result arity for select");
-                uint8_t t;
-                if (rd_valtype(d, &t) < 0) return -1;
-                if (vt_pop_expect(d, WT_I32) < 0 || vt_pop_expect(d, t) < 0 || vt_pop_expect(d, t) < 0 || vt_push(d, t) < 0) return -1;
+                if (rd_valtype(d, &sel_t) < 0) return -1;
+                if (vt_pop_expect(d, WT_I32) < 0 || vt_pop_expect(d, sel_t) < 0 || vt_pop_expect(d, sel_t) < 0 || vt_push(d, sel_t) < 0) return -1;
             } else {
                 if (vt_pop_expect(d, WT_I32) < 0 || vt_pop(d, &t1) < 0 || vt_pop(d, &t2) < 0) return -1;
-                (void)c;
+
                 NEED(t1 == 0 || t2 == 0 || t1 == t2, "type mismatch in select");
                 uint8_t r = t1 ? t1 : t2;
-                NEED(r == 0 || r == WT_I32 || r == WT_I64 || r == WT_F32 || r == WT_F64, "select needs a type annotation for references");
+                NEED(r == 0 || r == WT_I32 || r == WT_I64 || r == WT_F32 || r == WT_F64 || r == WT_V128, "select needs a type annotation for references");
                 if (vt_push(d, r) < 0) return -1;
             }
-            if (out_word(d, OP_SELECT) < 0) return -1;
+            if (out_word(d, sel_t == WT_V128 ? OP_SELECT_V128 : OP_SELECT) < 0) return -1;
             break;
         }
         case 0x20: case 0x21: case 0x22: {
             uint32_t i;
             if (rd_u32(d, &i) < 0) return -1;
             NEED(i < d->nlocals_total, "unknown local");
-            uint8_t t = d->lt[i];
+            uint32_t base = d->lbase[i];
+            uint8_t t = d->lt[base];
             if (op == 0x20) { if (vt_push(d, t) < 0) return -1; }
             else if (op == 0x21) { if (vt_pop_expect(d, t) < 0) return -1; }
             else { if (vt_pop_expect(d, t) < 0 || vt_push(d, t) < 0) return -1; }
-            if (out_word(d, op) < 0 || out_word(d, i) < 0) return -1;
+            if (out_word(d, t == WT_V128 ? 0x120 + (op - 0x20) : op) < 0 || out_word(d, base) < 0) return -1;
             break;
         }
         case 0x23: case 0x24: {
@@ -633,7 +850,7 @@ static int compile_function(struct dec* d, uint32_t fidx, const uint8_t* body, u
             NEED(g < d->total_globals, "unknown global");
             if (op == 0x23) { if (vt_push(d, d->gtypes[g]) < 0) return -1; }
             else { NEED(d->gmuts[g], "global is immutable"); if (vt_pop_expect(d, d->gtypes[g]) < 0) return -1; }
-            if (out_word(d, op) < 0 || out_word(d, g) < 0) return -1;
+            if (out_word(d, d->gtypes[g] == WT_V128 ? 0x123 + (op - 0x23) : op) < 0 || out_word(d, g) < 0) return -1;
             break;
         }
         case 0x25: case 0x26: {
@@ -787,7 +1004,15 @@ static int compile_function(struct dec* d, uint32_t fidx, const uint8_t* body, u
                 if (vt_pop_expect(d, ta) < 0 || vt_push(d, to) < 0 || out_word(d, op) < 0) return -1;
                 break;
             }
-            if (op >= 0xFD && op != 0xFC) FAIL(op == 0xFD ? "SIMD is not supported" : "invalid opcode");
+            if (op >= 0xFD && op != 0xFC) {
+                if (op == 0xFD) {
+                    uint32_t sub;
+                    if (rd_u32(d, &sub) < 0) return -1;
+                    if (simd_compile(d, sub) < 0) return -1;
+                    break;
+                }
+                FAIL("invalid opcode");
+            }
             FAIL("invalid opcode");
         }
         }
@@ -798,9 +1023,9 @@ done:
     code->code = (uint32_t*)w_malloc((size_t)d->nout * 4 + 4);
     NEED(code->code, "out of memory");
     memcpy(code->code, d->out, (size_t)d->nout * 4);
-    code->nparams = ft->np;
-    code->nresults = ft->nr;
-    code->nlocals = d->nlocals_total - ft->np;
+    code->nparams = slots_of(ft->p, (int)ft->np);
+    code->nresults = slots_of(ft->r, (int)ft->nr);
+    code->nlocals = d->nlocals_total - code->nparams;
     code->max_stack = d->max_stack + 8;
     return 0;
 }
@@ -817,7 +1042,7 @@ void wasm_module_free_internal(struct wasm_module* m) {
     for (uint32_t i = 0; i < m->nimports; i++) { w_free(m->imports[i].module); w_free(m->imports[i].name); }
     w_free(m->imports);
     w_free(m->func_types);
-    if (m->codes) for (uint32_t i = 0; i < m->nfuncs; i++) w_free(m->codes[i].code);
+    if (m->codes) for (uint32_t i = 0; i < m->nfuncs; i++) { w_free(m->codes[i].code); wasm_jit_free(&m->codes[i]); }
     w_free(m->codes);
     w_free(m->tables); w_free(m->mems); w_free(m->globals);
     for (uint32_t i = 0; i < m->nexports; i++) w_free(m->exports[i].name);
@@ -1143,6 +1368,7 @@ static int dec_code(struct dec* d, const uint8_t* end) {
             d->err = fmsg;
             return -1;
         }
+        wasm_jit_compile(&d->m->codes[i]);        // best-effort native compile; interpreter otherwise
     }
     NEED(d->p == end, "section size mismatch");
     return 0;
@@ -1155,6 +1381,9 @@ static void dec_free_state(struct dec* d) {
 }
 
 int wasm_module_new(struct wasm_store* st, const uint8_t* bytes, size_t len, struct wasm_module** out, char* err, int errcap) {
+#ifdef KERNEL
+    serial_printf("[wasmmod] new len=%u\n", (unsigned)len);
+#endif
     struct dec dd;
     memset(&dd, 0, sizeof dd);
     struct dec* d = &dd;
@@ -1171,7 +1400,8 @@ int wasm_module_new(struct wasm_store* st, const uint8_t* bytes, size_t len, str
     d->p += 8;
     int last_rank = 0;
     d->lt = (uint8_t*)w_malloc(50001);
-    if (!d->lt) { d->err = "out of memory"; goto fail; }
+    d->lbase = (uint32_t*)w_malloc(50001 * sizeof(uint32_t));
+    if (!d->lt || !d->lbase) { d->err = "out of memory"; goto fail; }
     if (rebuild_spaces(d) < 0) goto fail;
     while (d->p < d->end) {
         uint8_t id;
@@ -1231,8 +1461,22 @@ int wasm_module_new(struct wasm_store* st, const uint8_t* bytes, size_t len, str
     if (store_add(st, m, 1) < 0) { d->err = "out of memory"; goto fail; }
     *out = m;
     dec_free_state(d);
+#ifdef KERNEL
+    serial_printf("[wasmmod] compiled funcs=%u\n", m->nfuncs);
+    // TEMP probe: dump each function's internal opcode stream (hex words) so the
+    // wasm baseline JIT can be built against exactly the opcodes the challenge uses
+    for (uint32_t fi = 0; fi < m->nfuncs && fi < 8; fi++) {
+        struct wasm_code* c = &m->codes[fi];
+        serial_printf("[wdis] f%u np=%u nr=%u nl=%u n=%u:", fi, c->nparams, c->nresults, c->nlocals, c->ncode);
+        for (uint32_t k = 0; k < c->ncode && k < 400; k++) serial_printf(" %x", c->code[k]);
+        serial_printf("\n");
+    }
+#endif
     return 0;
 fail:
+#ifdef KERNEL
+    serial_printf("[wasmmod] FAIL: %s\n", d->err ? d->err : "invalid module");
+#endif
     if (errcap > 0) {
         strncpy(err, d->err ? d->err : "invalid module", (size_t)errcap - 1);
         err[errcap - 1] = 0;
@@ -1426,6 +1670,7 @@ static wval const_eval(struct wasm_inst* in, const struct wasm_const* c) {
     case 4: v = in->globs[c->v]->v; break;
     case 5: v.ref = 0; break;
     case 6: v.ref = in->funcs[c->v]; break;
+    case 7: v.u64 = c->v; break;
     }
     return v;
 }
@@ -1479,6 +1724,7 @@ struct wasm_inst* wasm_instantiate(struct wasm_store* s, struct wasm_module* m, 
         wval v = const_eval(in, &m->globals[i].init);
         struct wasm_glob* g = wasm_glob_new(s, m->globals[i].type, m->globals[i].mut, v);
         if (!g) { strncpy(err, "out of memory", (size_t)errcap - 1); *trap = -1; return 0; }
+        if (m->globals[i].type == WT_V128) g->v2.u64 = m->globals[i].init.kind == 4 ? in->globs[m->globals[i].init.v]->v2.u64 : m->globals[i].init.v2;
         in->globs[gi++] = g;
     }
     // element and data segments (active ones are applied in order; an out-of-bounds one traps)
@@ -1573,6 +1819,19 @@ static float fnearest32(float x) { return (float)fnearest64((double)x); }
 static float fceil32(float x) { return (float)fceil64((double)x); }
 static float ffloor32(float x) { return (float)WFLOOR((double)x); }
 static float ftrunc32(float x) { return (float)WTRUNC((double)x); }
+static float f32sqrt(float x) { return (float)sqrt((double)x); }
+static float fa32_add(float a, float b) { return a + b; }
+static float fa32_sub(float a, float b) { return a - b; }
+static float fa32_mul(float a, float b) { return a * b; }
+static float fa32_div(float a, float b) { return a / b; }
+static float fpmin32(float a, float b) { return b < a ? b : a; }
+static float fpmax32(float a, float b) { return a < b ? b : a; }
+static double fa64_add(double a, double b) { return a + b; }
+static double fa64_sub(double a, double b) { return a - b; }
+static double fa64_mul(double a, double b) { return a * b; }
+static double fa64_div(double a, double b) { return a / b; }
+static double fpmin64(double a, double b) { return b < a ? b : a; }
+static double fpmax64(double a, double b) { return a < b ? b : a; }
 
 static double u64_to_f64(uint64_t x) {
     if (!(x >> 63)) return (double)(int64_t)x;
@@ -1590,6 +1849,309 @@ static uint64_t f64_to_u64(double d) {            // d is in [0, 2^64)
 }
 
 static void tab_fill_range(void** el, uint32_t off, uint32_t n, void* v) { for (uint32_t i = 0; i < n; i++) el[off + i] = v; }
+
+// ---------------- SIMD interpreter (op = 0x140 + subop) ----------------
+// A v128 value is two consecutive stack slots, low half first. Consecutive slots are contiguous
+// memory, so the lane helpers read/write 16 bytes spanning sp[-2]/sp[-1] (unary) or
+// sp[-4]..sp[-1] (binary) directly.
+static int simd_exec(const uint32_t** ppc, wval** psp, uint8_t* mb, uint32_t ml, uint32_t op) {
+    const uint32_t* pc = *ppc;
+    wval* sp = *psp;
+    int trap = 0;
+    uint32_t sub = op - 0x140;
+    #define SIMT(code) do { trap = (code); goto sim_done; } while (0)
+    switch (sub) {
+    case 0: {   // v128.load
+        uint32_t off = *pc++;
+        uint64_t ea = (uint64_t)sp[-1].u32 + off;
+        if (ea + 16 > ml) SIMT(WTRAP_MEM_OOB);
+        memcpy(&sp[-1], mb + ea, 16);
+        sp++;
+        break;
+    }
+    case 1: case 2: case 3: case 4: case 5: case 6: {   // widen loads (8x8/16x4/32x2, _s/_u)
+        uint32_t off = *pc++;
+        uint64_t ea = (uint64_t)sp[-1].u32 + off;
+        if (ea + 8 > ml) SIMT(WTRAP_MEM_OOB);
+        uint8_t in[8];
+        memcpy(in, mb + ea, 8);
+        uint8_t out[16];
+        memset(out, 0, 16);
+        int sgn = (sub == 1 || sub == 3 || sub == 5);
+        if (sub <= 2) { int16_t r[8]; for (int i = 0; i < 8; i++) r[i] = sgn ? (int16_t)(int8_t)in[i] : (int16_t)in[i]; memcpy(out, r, 16); }
+        else if (sub <= 4) { int32_t r[4]; const uint16_t* p = (const uint16_t*)in; for (int i = 0; i < 4; i++) r[i] = sgn ? (int32_t)(int16_t)p[i] : (int32_t)p[i]; memcpy(out, r, 16); }
+        else { int64_t r[2]; const uint32_t* p = (const uint32_t*)in; for (int i = 0; i < 2; i++) r[i] = sgn ? (int64_t)(int32_t)p[i] : (int64_t)p[i]; memcpy(out, r, 16); }
+        memcpy(&sp[-1], out, 16);
+        sp++;
+        break;
+    }
+    case 7: case 8: case 9: case 10: {   // splat loads
+        uint32_t off = *pc++;
+        uint64_t ea = (uint64_t)sp[-1].u32 + off;
+        uint8_t out[16];
+        memset(out, 0, 16);
+        if (sub == 7) {
+            if (ea + 1 > ml) SIMT(WTRAP_MEM_OOB);
+            memset(out, mb[ea], 16);
+        } else if (sub == 8) {
+            if (ea + 2 > ml) SIMT(WTRAP_MEM_OOB);
+            uint16_t x; memcpy(&x, mb + ea, 2); uint16_t* r = (uint16_t*)out; for (int i = 0; i < 8; i++) r[i] = x;
+        } else if (sub == 9) {
+            if (ea + 4 > ml) SIMT(WTRAP_MEM_OOB);
+            uint32_t x; memcpy(&x, mb + ea, 4); uint32_t* r = (uint32_t*)out; for (int i = 0; i < 4; i++) r[i] = x;
+        } else {
+            if (ea + 8 > ml) SIMT(WTRAP_MEM_OOB);
+            uint64_t x; memcpy(&x, mb + ea, 8); uint64_t* r = (uint64_t*)out; r[0] = r[1] = x;
+        }
+        memcpy(&sp[-1], out, 16);
+        sp++;
+        break;
+    }
+    case 11: {   // v128.store: [i32 addr, v128]
+        uint32_t off = *pc++;
+        uint64_t ea = (uint64_t)sp[-3].u32 + off;
+        if (ea + 16 > ml) SIMT(WTRAP_MEM_OOB);
+        memcpy(mb + ea, &sp[-2], 16);
+        sp -= 3;
+        break;
+    }
+    case 84: case 85: case 86: case 87: {   // load lanes: [i32 addr, v128]
+        uint32_t off = *pc++; uint32_t l = *pc++;
+        uint64_t ea = (uint64_t)sp[-3].u32 + off;
+        int nat = sub == 84 ? 1 : sub == 85 ? 2 : sub == 86 ? 4 : 8;
+        if (ea + (uint64_t)nat > ml) SIMT(WTRAP_MEM_OOB);
+        memcpy((uint8_t*)&sp[-2] + l * nat, mb + ea, nat);
+        memcpy(&sp[-3], &sp[-2], 16);
+        sp -= 1;
+        break;
+    }
+    case 88: case 89: case 90: case 91: {   // store lanes: [i32 addr, v128]
+        uint32_t off = *pc++; uint32_t l = *pc++;
+        uint64_t ea = (uint64_t)sp[-3].u32 + off;
+        int nat = sub == 88 ? 1 : sub == 89 ? 2 : sub == 90 ? 4 : 8;
+        if (ea + (uint64_t)nat > ml) SIMT(WTRAP_MEM_OOB);
+        memcpy(mb + ea, (const uint8_t*)&sp[-2] + l * nat, nat);
+        sp -= 3;
+        break;
+    }
+    case 92: {   // load32_zero
+        uint32_t off = *pc++;
+        uint64_t ea = (uint64_t)sp[-1].u32 + off;
+        if (ea + 4 > ml) SIMT(WTRAP_MEM_OOB);
+        sp[-1].u64 = 0; memcpy(&sp[-1].u32, mb + ea, 4); sp[0].u64 = 0; sp++;
+        break;
+    }
+    case 93: {   // load64_zero
+        uint32_t off = *pc++;
+        uint64_t ea = (uint64_t)sp[-1].u32 + off;
+        if (ea + 8 > ml) SIMT(WTRAP_MEM_OOB);
+        memcpy(&sp[-1].u64, mb + ea, 8); sp[0].u64 = 0; sp++;
+        break;
+    }
+    case 12: {   // v128.const (no operands: push both halves)
+        uint32_t w0 = pc[0], w1 = pc[1], w2 = pc[2], w3 = pc[3]; pc += 4;
+        sp[0].u64 = (uint64_t)w0 | ((uint64_t)w1 << 32);
+        sp[1].u64 = (uint64_t)w2 | ((uint64_t)w3 << 32);
+        sp += 2;
+        break;
+    }
+    case 13: {   // i8x16.shuffle
+        uint32_t w0 = pc[0], w1 = pc[1], w2 = pc[2], w3 = pc[3]; pc += 4;
+        uint8_t lanes[16];
+        lanes[0] = (uint8_t)w0; lanes[1] = (uint8_t)(w0 >> 8); lanes[2] = (uint8_t)(w0 >> 16); lanes[3] = (uint8_t)(w0 >> 24);
+        lanes[4] = (uint8_t)w1; lanes[5] = (uint8_t)(w1 >> 8); lanes[6] = (uint8_t)(w1 >> 16); lanes[7] = (uint8_t)(w1 >> 24);
+        lanes[8] = (uint8_t)w2; lanes[9] = (uint8_t)(w2 >> 8); lanes[10] = (uint8_t)(w2 >> 16); lanes[11] = (uint8_t)(w2 >> 24);
+        lanes[12] = (uint8_t)w3; lanes[13] = (uint8_t)(w3 >> 8); lanes[14] = (uint8_t)(w3 >> 16); lanes[15] = (uint8_t)(w3 >> 24);
+        const uint8_t* ap = (const uint8_t*)&sp[-4];
+        const uint8_t* bp = (const uint8_t*)&sp[-2];
+        uint8_t r[16];
+        for (int i = 0; i < 16; i++) r[i] = lanes[i] < 16 ? ap[lanes[i]] : bp[lanes[i] - 16];
+        memcpy(&sp[-4], r, 16);
+        sp -= 2;
+        break;
+    }
+    case 14: {   // i8x16.swizzle
+        const uint8_t* ap = (const uint8_t*)&sp[-4];
+        const uint8_t* bp = (const uint8_t*)&sp[-2];
+        uint8_t r[16];
+        for (int i = 0; i < 16; i++) r[i] = bp[i] < 16 ? ap[bp[i]] : 0;
+        memcpy(&sp[-4], r, 16);
+        sp -= 2;
+        break;
+    }
+    case 15: { uint8_t x = (uint8_t)sp[-1].u32; uint8_t r[16]; memset(r, x, 16); memcpy(&sp[-1], r, 16); sp++; break; }
+    case 16: { uint16_t x = (uint16_t)sp[-1].u32; uint16_t r[8]; for (int i = 0; i < 8; i++) r[i] = x; memcpy(&sp[-1], r, 16); sp++; break; }
+    case 17: { uint32_t x = sp[-1].u32; uint32_t r[4]; for (int i = 0; i < 4; i++) r[i] = x; memcpy(&sp[-1], r, 16); sp++; break; }
+    case 18: { uint64_t x = sp[-1].u64; uint64_t r[2]; r[0] = r[1] = x; memcpy(&sp[-1], r, 16); sp++; break; }
+    case 19: { uint32_t x = f32_bits(sp[-1].f32); uint32_t r[4]; for (int i = 0; i < 4; i++) r[i] = x; memcpy(&sp[-1], r, 16); sp++; break; }
+    case 20: { uint64_t x = f64_bits(sp[-1].f64); uint64_t r[2]; r[0] = r[1] = x; memcpy(&sp[-1], r, 16); sp++; break; }
+    case 21: { uint32_t l = *pc++; const uint8_t* p = (const uint8_t*)&sp[-2]; int32_t x = (int8_t)p[l]; sp[-2].u64 = 0; sp[-2].s32 = x; sp -= 1; break; }
+    case 22: { uint32_t l = *pc++; const uint8_t* p = (const uint8_t*)&sp[-2]; uint32_t x = p[l]; sp[-2].u64 = 0; sp[-2].u32 = x; sp -= 1; break; }
+    case 23: { uint32_t l = *pc++; uint8_t* p = (uint8_t*)&sp[-3]; p[l] = (uint8_t)sp[-1].u32; sp -= 1; break; }
+    case 24: { uint32_t l = *pc++; const uint16_t* p = (const uint16_t*)&sp[-2]; int32_t x = (int16_t)p[l]; sp[-2].u64 = 0; sp[-2].s32 = x; sp -= 1; break; }
+    case 25: { uint32_t l = *pc++; const uint16_t* p = (const uint16_t*)&sp[-2]; uint32_t x = p[l]; sp[-2].u64 = 0; sp[-2].u32 = x; sp -= 1; break; }
+    case 26: { uint32_t l = *pc++; uint16_t* p = (uint16_t*)&sp[-3]; p[l] = (uint16_t)sp[-1].u32; sp -= 1; break; }
+    case 27: { uint32_t l = *pc++; const uint32_t* p = (const uint32_t*)&sp[-2]; int32_t x = (int32_t)p[l]; sp[-2].u64 = 0; sp[-2].s32 = x; sp -= 1; break; }
+    case 28: { uint32_t l = *pc++; uint32_t* p = (uint32_t*)&sp[-3]; p[l] = sp[-1].u32; sp -= 1; break; }
+    case 29: { uint32_t l = *pc++; const uint64_t* p = (const uint64_t*)&sp[-2]; sp[-2].u64 = p[l]; sp -= 1; break; }
+    case 30: { uint32_t l = *pc++; uint64_t* p = (uint64_t*)&sp[-3]; p[l] = sp[-1].u64; sp -= 1; break; }
+    case 31: { uint32_t l = *pc++; const uint32_t* p = (const uint32_t*)&sp[-2]; uint32_t x = p[l]; sp[-2].u64 = 0; sp[-2].u32 = x; sp -= 1; break; }
+    case 32: { uint32_t l = *pc++; uint32_t* p = (uint32_t*)&sp[-3]; p[l] = f32_bits(sp[-1].f32); sp -= 1; break; }
+    case 33: { uint32_t l = *pc++; const uint64_t* p = (const uint64_t*)&sp[-2]; sp[-2].u64 = p[l]; sp -= 1; break; }
+    case 34: { uint32_t l = *pc++; uint64_t* p = (uint64_t*)&sp[-3]; p[l] = f64_bits(sp[-1].f64); sp -= 1; break; }
+    // integer comparisons -> all-ones/all-zeros masks
+    #define SIMCMP8(sub_, op_, sgn) case (sub_): { const uint8_t* ap = (const uint8_t*)&sp[-4]; const uint8_t* bp = (const uint8_t*)&sp[-2]; uint8_t r[16]; for (int i = 0; i < 16; i++) { int c = sgn ? ((int8_t)ap[i] op_ (int8_t)bp[i]) : (ap[i] op_ bp[i]); r[i] = c ? 0xFF : 0; } memcpy(&sp[-4], r, 16); sp -= 2; break; }
+    #define SIMCMP16(sub_, op_, sgn) case (sub_): { const uint16_t* ap = (const uint16_t*)&sp[-4]; const uint16_t* bp = (const uint16_t*)&sp[-2]; uint16_t r[8]; for (int i = 0; i < 8; i++) { int c = sgn ? ((int16_t)ap[i] op_ (int16_t)bp[i]) : (ap[i] op_ bp[i]); r[i] = c ? 0xFFFF : 0; } memcpy(&sp[-4], r, 16); sp -= 2; break; }
+    #define SIMCMP32(sub_, op_, sgn) case (sub_): { const uint32_t* ap = (const uint32_t*)&sp[-4]; const uint32_t* bp = (const uint32_t*)&sp[-2]; uint32_t r[4]; for (int i = 0; i < 4; i++) { int c = sgn ? ((int32_t)ap[i] op_ (int32_t)bp[i]) : (ap[i] op_ bp[i]); r[i] = c ? 0xFFFFFFFFu : 0; } memcpy(&sp[-4], r, 16); sp -= 2; break; }
+    #define SIMCMP64(sub_, op_) case (sub_): { const uint64_t* ap = (const uint64_t*)&sp[-4]; const uint64_t* bp = (const uint64_t*)&sp[-2]; uint64_t r[2]; for (int i = 0; i < 2; i++) { int c = ((int64_t)ap[i] op_ (int64_t)bp[i]); r[i] = c ? ~(uint64_t)0 : 0; } memcpy(&sp[-4], r, 16); sp -= 2; break; }
+    SIMCMP8(35, ==, 1) SIMCMP8(36, !=, 1) SIMCMP8(37, <, 1) SIMCMP8(38, <, 0) SIMCMP8(39, >, 1) SIMCMP8(40, >, 0)
+    SIMCMP8(41, <=, 1) SIMCMP8(42, <=, 0) SIMCMP8(43, >=, 1) SIMCMP8(44, >=, 0)
+    SIMCMP16(45, ==, 1) SIMCMP16(46, !=, 1) SIMCMP16(47, <, 1) SIMCMP16(48, <, 0) SIMCMP16(49, >, 1) SIMCMP16(50, >, 0)
+    SIMCMP16(51, <=, 1) SIMCMP16(52, <=, 0) SIMCMP16(53, >=, 1) SIMCMP16(54, >=, 0)
+    SIMCMP32(55, ==, 1) SIMCMP32(56, !=, 1) SIMCMP32(57, <, 1) SIMCMP32(58, <, 0) SIMCMP32(59, >, 1) SIMCMP32(60, >, 0)
+    SIMCMP32(61, <=, 1) SIMCMP32(62, <=, 0) SIMCMP32(63, >=, 1) SIMCMP32(64, >=, 0)
+    SIMCMP64(214, ==) SIMCMP64(215, !=) SIMCMP64(216, <) SIMCMP64(217, >) SIMCMP64(218, <=) SIMCMP64(219, >=)
+    // float comparisons
+    #define SIMFCMP32(sub_, op_) case (sub_): { const uint32_t* ap = (const uint32_t*)&sp[-4]; const uint32_t* bp = (const uint32_t*)&sp[-2]; uint32_t r[4]; for (int i = 0; i < 4; i++) { float a = f32_from(ap[i]), b = f32_from(bp[i]); r[i] = a op_ b ? 0xFFFFFFFFu : 0; } memcpy(&sp[-4], r, 16); sp -= 2; break; }
+    #define SIMFCMP64(sub_, op_) case (sub_): { const double* ap = (const double*)&sp[-4]; const double* bp = (const double*)&sp[-2]; uint64_t r[2]; for (int i = 0; i < 2; i++) r[i] = ap[i] op_ bp[i] ? ~(uint64_t)0 : 0; memcpy(&sp[-4], r, 16); sp -= 2; break; }
+    SIMFCMP32(65, ==) SIMFCMP32(66, !=) SIMFCMP32(67, <) SIMFCMP32(68, >) SIMFCMP32(69, <=) SIMFCMP32(70, >=)
+    SIMFCMP64(71, ==) SIMFCMP64(72, !=) SIMFCMP64(73, <) SIMFCMP64(74, >) SIMFCMP64(75, <=) SIMFCMP64(76, >=)
+    case 77: sp[-2].u64 = ~sp[-2].u64; sp[-1].u64 = ~sp[-1].u64; break;   // v128.not
+    #define SIMBIT(sub_, expr) case (sub_): { const uint64_t* ap = (const uint64_t*)&sp[-4]; const uint64_t* bp = (const uint64_t*)&sp[-2]; uint64_t r[2]; for (int i = 0; i < 2; i++) r[i] = expr; memcpy(&sp[-4], r, 16); sp -= 2; break; }
+    SIMBIT(78, ap[i] & bp[i])
+    SIMBIT(79, ap[i] & ~bp[i])
+    SIMBIT(80, ap[i] | bp[i])
+    SIMBIT(81, ap[i] ^ bp[i])
+    case 82: {   // bitselect: r = (v1 & c) | (v2 & ~c)
+        const uint64_t* v1 = (const uint64_t*)&sp[-6];
+        const uint64_t* v2 = (const uint64_t*)&sp[-4];
+        const uint64_t* c = (const uint64_t*)&sp[-2];
+        uint64_t r[2];
+        for (int i = 0; i < 2; i++) r[i] = (v1[i] & c[i]) | (v2[i] & ~c[i]);
+        memcpy(&sp[-6], r, 16);
+        sp -= 4;
+        break;
+    }
+    case 83: { const uint64_t* ap = (const uint64_t*)&sp[-2]; sp[-2].u64 = 0; sp[-2].u32 = (ap[0] | ap[1]) ? 1 : 0; sp -= 1; break; }   // any_true
+    // shifts: [v(2), count i32]; count mod lane width
+    #define SIMSHL(sub_, n, ut, bits) case (sub_): { uint32_t c = sp[-1].u32 & (bits - 1); const ut* ap = (const ut*)&sp[-3]; ut r[n]; for (int i = 0; i < (n); i++) r[i] = (ut)(ap[i] << c); memcpy(&sp[-3], r, 16); sp -= 1; break; }
+    #define SIMSHR_U(sub_, n, ut, bits) case (sub_): { uint32_t c = sp[-1].u32 & (bits - 1); const ut* ap = (const ut*)&sp[-3]; ut r[n]; for (int i = 0; i < (n); i++) r[i] = (ut)(ap[i] >> c); memcpy(&sp[-3], r, 16); sp -= 1; break; }
+    #define SIMSHR_S(sub_, n, st, ut, bits) case (sub_): { uint32_t c = sp[-1].u32 & (bits - 1); const st* ap = (const st*)&sp[-3]; st r[n]; for (int i = 0; i < (n); i++) r[i] = c ? (st)(((int64_t)ap[i]) >> c) : ap[i]; memcpy(&sp[-3], r, 16); sp -= 1; break; }
+    SIMSHL(107, 16, uint8_t, 8) SIMSHR_S(108, 16, int8_t, uint8_t, 8) SIMSHR_U(109, 16, uint8_t, 8)
+    SIMSHL(139, 8, uint16_t, 16) SIMSHR_S(140, 8, int16_t, uint16_t, 16) SIMSHR_U(141, 8, uint16_t, 16)
+    SIMSHL(171, 4, uint32_t, 32) SIMSHR_S(172, 4, int32_t, uint32_t, 32) SIMSHR_U(173, 4, uint32_t, 32)
+    SIMSHL(203, 2, uint64_t, 64) SIMSHR_S(204, 2, int64_t, uint64_t, 64) SIMSHR_U(205, 2, uint64_t, 64)
+    // integer arith
+    #define SIMADD(sub_, n, ut) case (sub_): { const ut* ap = (const ut*)&sp[-4]; const ut* bp = (const ut*)&sp[-2]; ut r[n]; for (int i = 0; i < (n); i++) r[i] = (ut)(ap[i] + bp[i]); memcpy(&sp[-4], r, 16); sp -= 2; break; }
+    #define SIMSUB(sub_, n, ut) case (sub_): { const ut* ap = (const ut*)&sp[-4]; const ut* bp = (const ut*)&sp[-2]; ut r[n]; for (int i = 0; i < (n); i++) r[i] = (ut)(ap[i] - bp[i]); memcpy(&sp[-4], r, 16); sp -= 2; break; }
+    #define SIMMUL(sub_, n, ut) case (sub_): { const ut* ap = (const ut*)&sp[-4]; const ut* bp = (const ut*)&sp[-2]; ut r[n]; for (int i = 0; i < (n); i++) r[i] = (ut)(ap[i] * bp[i]); memcpy(&sp[-4], r, 16); sp -= 2; break; }
+    SIMSUB(110 + 3, 16, uint8_t) SIMADD(110, 16, uint8_t)
+    SIMADD(142, 8, uint16_t) SIMSUB(145, 8, uint16_t) SIMMUL(149, 8, uint16_t)
+    SIMADD(174, 4, uint32_t) SIMSUB(177, 4, uint32_t) SIMMUL(181, 4, uint32_t)
+    SIMADD(206, 2, uint64_t) SIMSUB(209, 2, uint64_t) SIMMUL(213, 2, uint64_t)
+    // saturating add/sub (written out per width)
+    case 111: { const uint8_t* ap = (const uint8_t*)&sp[-4]; const uint8_t* bp = (const uint8_t*)&sp[-2]; uint8_t r[16]; for (int i = 0; i < 16; i++) { int t = (int8_t)ap[i] + (int8_t)bp[i]; r[i] = (uint8_t)(t < -128 ? -128 : t > 127 ? 127 : t); } memcpy(&sp[-4], r, 16); sp -= 2; break; }
+    case 112: { const uint8_t* ap = (const uint8_t*)&sp[-4]; const uint8_t* bp = (const uint8_t*)&sp[-2]; uint8_t r[16]; for (int i = 0; i < 16; i++) { uint32_t t = (uint32_t)ap[i] + bp[i]; r[i] = t > 255 ? 255 : (uint8_t)t; } memcpy(&sp[-4], r, 16); sp -= 2; break; }
+    case 114: { const uint8_t* ap = (const uint8_t*)&sp[-4]; const uint8_t* bp = (const uint8_t*)&sp[-2]; uint8_t r[16]; for (int i = 0; i < 16; i++) { int t = (int8_t)ap[i] - (int8_t)bp[i]; r[i] = (uint8_t)(t < -128 ? -128 : t > 127 ? 127 : t); } memcpy(&sp[-4], r, 16); sp -= 2; break; }
+    case 115: { const uint8_t* ap = (const uint8_t*)&sp[-4]; const uint8_t* bp = (const uint8_t*)&sp[-2]; uint8_t r[16]; for (int i = 0; i < 16; i++) { int32_t t = (int32_t)ap[i] - (int32_t)bp[i]; r[i] = t < 0 ? 0 : (uint8_t)t; } memcpy(&sp[-4], r, 16); sp -= 2; break; }
+    case 143: { const uint16_t* ap = (const uint16_t*)&sp[-4]; const uint16_t* bp = (const uint16_t*)&sp[-2]; uint16_t r[8]; for (int i = 0; i < 8; i++) { int t = (int16_t)ap[i] + (int16_t)bp[i]; r[i] = (uint16_t)(t < -32768 ? -32768 : t > 32767 ? 32767 : t); } memcpy(&sp[-4], r, 16); sp -= 2; break; }
+    case 144: { const uint16_t* ap = (const uint16_t*)&sp[-4]; const uint16_t* bp = (const uint16_t*)&sp[-2]; uint16_t r[8]; for (int i = 0; i < 8; i++) { uint32_t t = (uint32_t)ap[i] + bp[i]; r[i] = t > 65535 ? 65535 : (uint16_t)t; } memcpy(&sp[-4], r, 16); sp -= 2; break; }
+    case 146: { const uint16_t* ap = (const uint16_t*)&sp[-4]; const uint16_t* bp = (const uint16_t*)&sp[-2]; uint16_t r[8]; for (int i = 0; i < 8; i++) { int t = (int16_t)ap[i] - (int16_t)bp[i]; r[i] = (uint16_t)(t < -32768 ? -32768 : t > 32767 ? 32767 : t); } memcpy(&sp[-4], r, 16); sp -= 2; break; }
+    case 147: { const uint16_t* ap = (const uint16_t*)&sp[-4]; const uint16_t* bp = (const uint16_t*)&sp[-2]; uint16_t r[8]; for (int i = 0; i < 8; i++) { int32_t t = (int32_t)ap[i] - (int32_t)bp[i]; r[i] = t < 0 ? 0 : (uint16_t)t; } memcpy(&sp[-4], r, 16); sp -= 2; break; }
+    #define SIMMINMAX(sub_, n, ut, st, ismin, sgn) case (sub_): { const ut* ap = (const ut*)&sp[-4]; const ut* bp = (const ut*)&sp[-2]; ut r[n]; for (int i = 0; i < (n); i++) { ut a = ap[i], b = bp[i]; if (sgn) { st sa = (st)a, sb = (st)b; r[i] = ismin ? (sa < sb ? a : b) : (sa > sb ? a : b); } else r[i] = ismin ? (a < b ? a : b) : (a > b ? a : b); } memcpy(&sp[-4], r, 16); sp -= 2; break; }
+    SIMMINMAX(118, 16, uint8_t, int8_t, 1, 1) SIMMINMAX(119, 16, uint8_t, int8_t, 1, 0) SIMMINMAX(120, 16, uint8_t, int8_t, 0, 1) SIMMINMAX(121, 16, uint8_t, int8_t, 0, 0)
+    SIMMINMAX(150, 8, uint16_t, int16_t, 1, 1) SIMMINMAX(151, 8, uint16_t, int16_t, 1, 0) SIMMINMAX(152, 8, uint16_t, int16_t, 0, 1) SIMMINMAX(153, 8, uint16_t, int16_t, 0, 0)
+    SIMMINMAX(182, 4, uint32_t, int32_t, 1, 1) SIMMINMAX(183, 4, uint32_t, int32_t, 1, 0) SIMMINMAX(184, 4, uint32_t, int32_t, 0, 1) SIMMINMAX(185, 4, uint32_t, int32_t, 0, 0)
+    #define SIMAVGR(sub_, n, ut) case (sub_): { const ut* ap = (const ut*)&sp[-4]; const ut* bp = (const ut*)&sp[-2]; ut r[n]; for (int i = 0; i < (n); i++) r[i] = (ut)(((uint32_t)ap[i] + bp[i] + 1) >> 1); memcpy(&sp[-4], r, 16); sp -= 2; break; }
+    SIMAVGR(123, 16, uint8_t) SIMAVGR(155, 8, uint16_t)
+    case 98: { const uint8_t* ap = (const uint8_t*)&sp[-2]; uint8_t r[16]; for (int i = 0; i < 16; i++) r[i] = (uint8_t)pop32(ap[i]); memcpy(&sp[-2], r, 16); break; }   // popcnt
+    case 96: { const uint8_t* ap = (const uint8_t*)&sp[-2]; uint8_t r[16]; for (int i = 0; i < 16; i++) r[i] = ap[i] & 0x80 ? (uint8_t)(0x100 - ap[i]) : ap[i]; memcpy(&sp[-2], r, 16); break; }   // i8x16.abs
+    case 97: { const uint8_t* ap = (const uint8_t*)&sp[-2]; uint8_t r[16]; for (int i = 0; i < 16; i++) r[i] = (uint8_t)(0 - ap[i]); memcpy(&sp[-2], r, 16); break; }   // i8x16.neg
+    #define SIMABSNEG(sub_, n, ut, st, isneg) case (sub_): { const st* ap = (const st*)&sp[-2]; ut r[n]; for (int i = 0; i < (n); i++) { st x = ap[i]; r[i] = (ut)(isneg ? (uint32_t)(0 - (int32_t)x) : (x < 0 ? -x : x)); } memcpy(&sp[-2], r, 16); break; }
+    SIMABSNEG(128, 8, uint16_t, int16_t, 0)
+    SIMABSNEG(129, 8, uint16_t, int16_t, 1)
+    case 160: { const int32_t* ap = (const int32_t*)&sp[-2]; uint32_t r[4]; for (int i = 0; i < 4; i++) { int32_t x = ap[i]; r[i] = x < 0 ? (uint32_t)(-(int64_t)x) : (uint32_t)x; } memcpy(&sp[-2], r, 16); break; }   // i32x4.abs
+    case 161: { const int32_t* ap = (const int32_t*)&sp[-2]; uint32_t r[4]; for (int i = 0; i < 4; i++) r[i] = (uint32_t)(0 - (int64_t)ap[i]); memcpy(&sp[-2], r, 16); break; }   // i32x4.neg
+    case 192: { const int64_t* ap = (const int64_t*)&sp[-2]; uint64_t r[2]; for (int i = 0; i < 2; i++) { int64_t x = ap[i]; r[i] = x < 0 ? (uint64_t)(-x) : (uint64_t)x; } memcpy(&sp[-2], r, 16); break; }   // i64x2.abs
+    case 193: { const int64_t* ap = (const int64_t*)&sp[-2]; uint64_t r[2]; for (int i = 0; i < 2; i++) r[i] = (uint64_t)(0 - ap[i]); memcpy(&sp[-2], r, 16); break; }   // i64x2.neg
+    #define SIMALLTRUE(sub_, n, ut) case (sub_): { const ut* ap = (const ut*)&sp[-2]; int all = 1; for (int i = 0; i < (n); i++) if (ap[i] == 0) all = 0; sp[-2].u64 = 0; sp[-2].u32 = all; sp -= 1; break; }
+    SIMALLTRUE(99, 16, uint8_t) SIMALLTRUE(131, 8, uint16_t) SIMALLTRUE(163, 4, uint32_t) SIMALLTRUE(195, 2, uint64_t)
+    #define SIMBITMASK(sub_, n, st) case (sub_): { const st* ap = (const st*)&sp[-2]; uint32_t m = 0; for (int i = 0; i < (n); i++) if (ap[i] < 0) m |= 1u << i; sp[-2].u64 = 0; sp[-2].u32 = m; sp -= 1; break; }
+    SIMBITMASK(100, 16, int8_t) SIMBITMASK(132, 8, int16_t) SIMBITMASK(164, 4, int32_t) SIMBITMASK(196, 2, int64_t)
+    #define SIMNARROW(sub_, n, ut, lo, hi, sgn) case (sub_): { const ut* ap = (const ut*)&sp[-4]; const ut* bp = (const ut*)&sp[-2]; lo r[n * 2]; for (int i = 0; i < (n); i++) { int32_t x = sgn ? (int32_t)(st)ap[i] : 0; r[i] = (lo)(sgn ? (x < smin ? smin : x > smax ? smax : x) : (uint32_t)(int32_t)(st)ap[i] > umax ? umax : (st)ap[i] < 0 ? 0 : (uint32_t)(st)ap[i]); } for (int i = 0; i < (n); i++) { int32_t x = sgn ? (int32_t)(st)bp[i] : 0; r[(n) + i] = (lo)(sgn ? (x < smin ? smin : x > smax ? smax : x) : (uint32_t)(int32_t)(st)bp[i] > umax ? umax : (st)bp[i] < 0 ? 0 : (uint32_t)(st)bp[i]); } memcpy(&sp[-4], r, 16); sp -= 2; break; }
+    case 101: { const uint16_t* ap = (const uint16_t*)&sp[-4]; const uint16_t* bp = (const uint16_t*)&sp[-2]; uint8_t r[16]; for (int i = 0; i < 8; i++) { int t = (int16_t)ap[i]; r[i] = (uint8_t)(t < -128 ? -128 : t > 127 ? 127 : t); } for (int i = 0; i < 8; i++) { int t = (int16_t)bp[i]; r[8 + i] = (uint8_t)(t < -128 ? -128 : t > 127 ? 127 : t); } memcpy(&sp[-4], r, 16); sp -= 2; break; }   // narrow_i16x8_s
+    case 102: { const uint16_t* ap = (const uint16_t*)&sp[-4]; const uint16_t* bp = (const uint16_t*)&sp[-2]; uint8_t r[16]; for (int i = 0; i < 8; i++) { int t = (int16_t)ap[i]; r[i] = (uint8_t)(t < 0 ? 0 : t > 255 ? 255 : t); } for (int i = 0; i < 8; i++) { int t = (int16_t)bp[i]; r[8 + i] = (uint8_t)(t < 0 ? 0 : t > 255 ? 255 : t); } memcpy(&sp[-4], r, 16); sp -= 2; break; }   // narrow_i16x8_u
+    case 133: { const uint32_t* ap = (const uint32_t*)&sp[-4]; const uint32_t* bp = (const uint32_t*)&sp[-2]; uint16_t r[8]; for (int i = 0; i < 4; i++) { int t = (int32_t)ap[i]; r[i] = (uint16_t)(t < -32768 ? -32768 : t > 32767 ? 32767 : t); } for (int i = 0; i < 4; i++) { int t = (int32_t)bp[i]; r[4 + i] = (uint16_t)(t < -32768 ? -32768 : t > 32767 ? 32767 : t); } memcpy(&sp[-4], r, 16); sp -= 2; break; }   // narrow_i32x4_s
+    case 134: { const uint32_t* ap = (const uint32_t*)&sp[-4]; const uint32_t* bp = (const uint32_t*)&sp[-2]; uint16_t r[8]; for (int i = 0; i < 4; i++) { int t = (int32_t)ap[i]; r[i] = (uint16_t)(t < 0 ? 0 : t > 65535 ? 65535 : t); } for (int i = 0; i < 4; i++) { int t = (int32_t)bp[i]; r[4 + i] = (uint16_t)(t < 0 ? 0 : t > 65535 ? 65535 : t); } memcpy(&sp[-4], r, 16); sp -= 2; break; }   // narrow_i32x4_u
+    #define SIMEXTEND(sub_, n, ut, st) case (sub_): { const st* ap = (const st*)&sp[-2]; ut r[n]; for (int i = 0; i < (n); i++) r[i] = (ut)(st)ap[i]; memcpy(&sp[-2], r, 16); break; }
+    #define SIMEXTEND_HI(sub_, n, ut, st) case (sub_): { const st* ap = (const st*)&sp[-2]; ut r[n]; for (int i = 0; i < (n); i++) r[i] = (ut)(st)ap[(n) + i]; memcpy(&sp[-2], r, 16); break; }
+    #define SIMEXTEND_U(sub_, n, ut, ut2) case (sub_): { const ut2* ap = (const ut2*)&sp[-2]; ut r[n]; for (int i = 0; i < (n); i++) r[i] = (ut)ap[i]; memcpy(&sp[-2], r, 16); break; }
+    #define SIMEXTEND_U_HI(sub_, n, ut, ut2) case (sub_): { const ut2* ap = (const ut2*)&sp[-2]; ut r[n]; for (int i = 0; i < (n); i++) r[i] = (ut)ap[(n) + i]; memcpy(&sp[-2], r, 16); break; }
+    SIMEXTEND(135, 8, uint16_t, int8_t)   // i16x8.extend_low_i8x16_s (reads low 8 i8 lanes)
+    SIMEXTEND_HI(136, 8, uint16_t, int8_t)
+    SIMEXTEND_U(137, 8, uint16_t, uint8_t)
+    SIMEXTEND_U_HI(138, 8, uint16_t, uint8_t)
+    SIMEXTEND(167, 4, uint32_t, int16_t)
+    SIMEXTEND_HI(168, 4, uint32_t, int16_t)
+    SIMEXTEND_U(169, 4, uint32_t, uint16_t)
+    SIMEXTEND_U_HI(170, 4, uint32_t, uint16_t)
+    SIMEXTEND(199, 2, uint64_t, int32_t)
+    SIMEXTEND_HI(200, 2, uint64_t, int32_t)
+    SIMEXTEND_U(201, 2, uint64_t, uint32_t)
+    SIMEXTEND_U_HI(202, 2, uint64_t, uint32_t)
+    // extadd_pairwise
+    case 124: { const int8_t* ap = (const int8_t*)&sp[-2]; int16_t r[8]; for (int i = 0; i < 8; i++) r[i] = (int16_t)(ap[2 * i] + ap[2 * i + 1]); memcpy(&sp[-2], r, 16); break; }
+    case 125: { const uint8_t* ap = (const uint8_t*)&sp[-2]; uint16_t r[8]; for (int i = 0; i < 8; i++) r[i] = (uint16_t)(ap[2 * i] + ap[2 * i + 1]); memcpy(&sp[-2], r, 16); break; }
+    case 126: { const int16_t* ap = (const int16_t*)&sp[-2]; int32_t r[4]; for (int i = 0; i < 4; i++) r[i] = (int32_t)ap[2 * i] + ap[2 * i + 1]; memcpy(&sp[-2], r, 16); break; }
+    case 127: { const uint16_t* ap = (const uint16_t*)&sp[-2]; uint32_t r[4]; for (int i = 0; i < 4; i++) r[i] = (uint32_t)ap[2 * i] + ap[2 * i + 1]; memcpy(&sp[-2], r, 16); break; }
+    // extmul (the _low variants take the low half of the source lanes, _high the high half;
+    // the products are computed in the wide type so nothing overflows)
+    #define SIMEXTMUL(sub_, n, st, rt, hi) case (sub_): { const st* ap = (const st*)&sp[-4]; const st* bp = (const st*)&sp[-2]; rt r[n]; for (int i = 0; i < (n); i++) r[i] = (rt)((int64_t)ap[(hi) ? (n) + i : i] * (int64_t)bp[(hi) ? (n) + i : i]); memcpy(&sp[-4], r, 16); sp -= 2; break; }
+    #define SIMEXTMUL_U(sub_, n, ut2, rt, hi) case (sub_): { const ut2* ap = (const ut2*)&sp[-4]; const ut2* bp = (const ut2*)&sp[-2]; rt r[n]; for (int i = 0; i < (n); i++) r[i] = (rt)((uint64_t)ap[(hi) ? (n) + i : i] * (uint64_t)bp[(hi) ? (n) + i : i]); memcpy(&sp[-4], r, 16); sp -= 2; break; }
+    SIMEXTMUL(156, 8, int8_t, int16_t, 0) SIMEXTMUL(157, 8, int8_t, int16_t, 1)
+    SIMEXTMUL_U(158, 8, uint8_t, uint16_t, 0) SIMEXTMUL_U(159, 8, uint8_t, uint16_t, 1)
+    SIMEXTMUL(188, 4, int16_t, int32_t, 0) SIMEXTMUL(189, 4, int16_t, int32_t, 1)
+    SIMEXTMUL_U(190, 4, uint16_t, uint32_t, 0) SIMEXTMUL_U(191, 4, uint16_t, uint32_t, 1)
+    SIMEXTMUL(220, 2, int32_t, int64_t, 0) SIMEXTMUL(221, 2, int32_t, int64_t, 1)
+    SIMEXTMUL_U(222, 2, uint32_t, uint64_t, 0) SIMEXTMUL_U(223, 2, uint32_t, uint64_t, 1)
+    case 130: { const uint16_t* ap = (const uint16_t*)&sp[-4]; const uint16_t* bp = (const uint16_t*)&sp[-2]; uint16_t r[8]; for (int i = 0; i < 8; i++) { int32_t t = ((int32_t)(int16_t)ap[i] * (int16_t)bp[i] + 0x4000) >> 15; r[i] = (uint16_t)(t < -32768 ? -32768 : t > 32767 ? 32767 : t); } memcpy(&sp[-4], r, 16); sp -= 2; break; }   // q15mulr_sat_s
+    case 186: { const uint16_t* ap = (const uint16_t*)&sp[-4]; const uint16_t* bp = (const uint16_t*)&sp[-2]; uint32_t r[4]; for (int i = 0; i < 4; i++) r[i] = (uint32_t)((int32_t)(int16_t)ap[2 * i] * (int16_t)bp[2 * i] + (int32_t)(int16_t)ap[2 * i + 1] * (int16_t)bp[2 * i + 1]); memcpy(&sp[-4], r, 16); sp -= 2; break; }   // dot
+    // float math
+    #define SIMFUN(sub_, n, ft, fn) case (sub_): { ft* ap = (ft*)&sp[-2]; ft r[n]; for (int i = 0; i < (n); i++) r[i] = fn(ap[i]); memcpy(&sp[-2], r, 16); break; }
+    #define SIMFBIN(sub_, n, ft, fn) case (sub_): { ft* ap = (ft*)&sp[-4]; ft* bp = (ft*)&sp[-2]; ft r[n]; for (int i = 0; i < (n); i++) r[i] = fn(ap[i], bp[i]); memcpy(&sp[-4], r, 16); sp -= 2; break; }
+    #define SIMFABS32(sub_) case (sub_): { uint32_t* ap = (uint32_t*)&sp[-2]; for (int i = 0; i < 4; i++) ap[i] &= 0x7FFFFFFFu; break; }
+    #define SIMFNEG32(sub_) case (sub_): { uint32_t* ap = (uint32_t*)&sp[-2]; for (int i = 0; i < 4; i++) ap[i] ^= 0x80000000u; break; }
+    #define SIMFABS64(sub_) case (sub_): { uint64_t* ap = (uint64_t*)&sp[-2]; for (int i = 0; i < 2; i++) ap[i] &= 0x7FFFFFFFFFFFFFFFull; break; }
+    #define SIMFNEG64(sub_) case (sub_): { uint64_t* ap = (uint64_t*)&sp[-2]; for (int i = 0; i < 2; i++) ap[i] ^= 0x8000000000000000ull; break; }
+    SIMFUN(103, 4, float, fceil32) SIMFUN(104, 4, float, ffloor32) SIMFUN(105, 4, float, ftrunc32) SIMFUN(106, 4, float, fnearest32)
+    SIMFUN(227, 4, float, f32sqrt)
+    SIMFUN(116, 2, double, fceil64) SIMFUN(117, 2, double, ffloor64) SIMFUN(122, 2, double, ftrunc64) SIMFUN(148, 2, double, fnearest64)
+    SIMFUN(239, 2, double, sqrt)
+    SIMFABS32(224) SIMFNEG32(225) SIMFABS64(236) SIMFNEG64(237)
+    SIMFBIN(228, 4, float, fa32_add) SIMFBIN(229, 4, float, fa32_sub) SIMFBIN(230, 4, float, fa32_mul) SIMFBIN(231, 4, float, fa32_div)
+    SIMFBIN(232, 4, float, fmin32) SIMFBIN(233, 4, float, fmax32)
+    SIMFBIN(234, 4, float, fpmin32) SIMFBIN(235, 4, float, fpmax32)
+    SIMFBIN(240, 2, double, fa64_add) SIMFBIN(241, 2, double, fa64_sub) SIMFBIN(242, 2, double, fa64_mul) SIMFBIN(243, 2, double, fa64_div)
+    SIMFBIN(244, 2, double, fmin64) SIMFBIN(245, 2, double, fmax64)
+    SIMFBIN(246, 2, double, fpmin64) SIMFBIN(247, 2, double, fpmax64)
+    // converts
+    case 94: { const double* ap = (const double*)&sp[-2]; float r[4]; r[0] = (float)ap[0]; r[1] = (float)ap[1]; r[2] = 0.0f; r[3] = 0.0f; memcpy(&sp[-2], r, 16); break; }   // demote_f64x2_zero
+    case 95: { const float* ap = (const float*)&sp[-2]; double r[2]; r[0] = (double)ap[0]; r[1] = (double)ap[1]; memcpy(&sp[-2], r, 16); break; }   // promote_low_f32x4
+    case 248: { const uint32_t* ap = (const uint32_t*)&sp[-2]; uint32_t r[4]; for (int i = 0; i < 4; i++) { float f = f32_from(ap[i]); r[i] = f != f ? 0 : (double)f <= -2147483648.0 ? 0x80000000u : (double)f >= 2147483648.0 ? 0x7FFFFFFFu : (uint32_t)(int32_t)(int64_t)(double)f; } memcpy(&sp[-2], r, 16); break; }
+    case 249: { const uint32_t* ap = (const uint32_t*)&sp[-2]; uint32_t r[4]; for (int i = 0; i < 4; i++) { float f = f32_from(ap[i]); r[i] = f != f || (double)f <= 0 ? 0 : (double)f >= 4294967296.0 ? 0xFFFFFFFFu : (uint32_t)(int64_t)(double)f; } memcpy(&sp[-2], r, 16); break; }
+    case 250: { const uint32_t* ap = (const uint32_t*)&sp[-2]; uint32_t r[4]; for (int i = 0; i < 4; i++) r[i] = f32_bits((float)(int32_t)ap[i]); memcpy(&sp[-2], r, 16); break; }   // convert_i32x4_s
+    case 251: { const uint32_t* ap = (const uint32_t*)&sp[-2]; uint32_t r[4]; for (int i = 0; i < 4; i++) r[i] = f32_bits((float)ap[i]); memcpy(&sp[-2], r, 16); break; }   // convert_i32x4_u
+    case 252: { const double* ap = (const double*)&sp[-2]; uint32_t r[4]; for (int i = 0; i < 2; i++) { double f = ap[i]; r[i] = f != f ? 0 : f <= -2147483648.0 ? 0x80000000u : f >= 2147483648.0 ? 0x7FFFFFFFu : (uint32_t)(int32_t)f; } r[2] = 0; r[3] = 0; memcpy(&sp[-2], r, 16); break; }
+    case 253: { const double* ap = (const double*)&sp[-2]; uint32_t r[4]; for (int i = 0; i < 2; i++) { double f = ap[i]; r[i] = f != f || f <= 0 ? 0 : f >= 4294967296.0 ? 0xFFFFFFFFu : (uint32_t)(int64_t)f; } r[2] = 0; r[3] = 0; memcpy(&sp[-2], r, 16); break; }
+    case 254: { const uint32_t* ap = (const uint32_t*)&sp[-2]; double r[2]; r[0] = (double)(int32_t)ap[0]; r[1] = (double)(int32_t)ap[1]; memcpy(&sp[-2], r, 16); break; }   // convert_low_i32x4_s
+    case 255: { const uint32_t* ap = (const uint32_t*)&sp[-2]; double r[2]; r[0] = (double)ap[0]; r[1] = (double)ap[1]; memcpy(&sp[-2], r, 16); break; }   // convert_low_i32x4_u
+    default: SIMT(WTRAP_UNREACHABLE);
+    }
+sim_done:
+    *ppc = pc;
+    *psp = sp;
+    return trap;
+}
 
 static int host_invoke(struct wasm_store* st, struct wasm_fn* f, wval* args, wval* results) {
     if (!st->host.call) return WTRAP_HOST;
@@ -1633,16 +2195,27 @@ static int exec(struct wasm_store* st, struct wasm_fn* entry, const wval* args, 
     for (uint32_t i = 0; i < code->nlocals; i++) fp[code->nparams + i].u64 = 0;
     wval* opbase = fp + code->nparams + code->nlocals;
     sp = opbase;
+    if (code->jit) {
+        struct wjit_ctx jcx;
+        jcx.fuel = 30000;
+        jcx.poll = wjit_poll_impl;
+        jcx.st = st;
+        int trap = wjit_run((uint8_t*)code->jit, opbase, &jcx);
+        if (!trap) for (uint32_t i = 0; i < (uint32_t)et->nr; i++) results[i] = fp[i];
+        st->depth--;
+        return trap;
+    }
     const uint32_t* pc = code->code;
     struct wasm_mem* m0 = inst->mod->imp_mems + inst->mod->nmems ? inst->mems[0] : 0;
     uint8_t* mb = m0 ? m0->data : 0;
     uint32_t ml = m0 ? m0->len : 0;
     int32_t fuel = 30000;
     #define RELOAD_MEM() do { m0 = inst->mod->imp_mems + inst->mod->nmems ? inst->mems[0] : 0; mb = m0 ? m0->data : 0; ml = m0 ? m0->len : 0; } while (0)
-    #define POLL() do { if (--fuel <= 0) { fuel = 30000; if (st->host.poll && st->host.poll(st->host.ud)) TRAP(WTRAP_INTERRUPTED); } } while (0)
+    #define POLL() do { if (--fuel <= 0) { fuel = 30000; wasm_perf_tick(); if (st->host.poll && st->host.poll(st->host.ud)) TRAP(WTRAP_INTERRUPTED); } } while (0)
 
     for (;;) {
         uint32_t op = *pc++;
+        wasm_ops++;
         switch (op) {
         case 0x00: TRAP(WTRAP_UNREACHABLE);
         case 0x04: { uint32_t target = *pc++; if (!(--sp)->u32) pc = code->code + target; break; }
@@ -1736,7 +2309,18 @@ static int exec(struct wasm_store* st, struct wasm_fn* entry, const wval* args, 
         }
         case 0x1A: sp--; break;
         case 0x1B: { uint32_t c = (--sp)->u32; sp--; if (!c) sp[-1] = sp[0]; break; }
+        case 0x125: {   // typed select over v128 values: [v1(2), v2(2), cond]
+            uint32_t cond = (--sp)->u32;
+            if (!cond) { sp[-4] = sp[-2]; sp[-3] = sp[-1]; }
+            sp -= 2;
+            break;
+        }
         case 0x20: *sp++ = fp[*pc++]; break;
+        case 0x120: { uint32_t i = *pc++; *sp++ = fp[i]; *sp++ = fp[i + 1]; break; }   // local.get of a v128 (slot index)
+        case 0x121: { uint32_t i = *pc++; fp[i + 1] = *--sp; fp[i] = *--sp; break; }   // local.set
+        case 0x122: { uint32_t i = *pc++; fp[i] = sp[-2]; fp[i + 1] = sp[-1]; break; }  // local.tee
+        case 0x123: { struct wasm_glob* g = inst->globs[*pc++]; *sp++ = g->v; *sp++ = g->v2; break; }
+        case 0x124: { struct wasm_glob* g = inst->globs[*pc++]; g->v2 = *--sp; g->v = *--sp; break; }
         case 0x21: fp[*pc++] = *--sp; break;
         case 0x22: fp[*pc++] = sp[-1]; break;
         case 0x23: *sp++ = inst->globs[*pc++]->v; break;
@@ -1950,6 +2534,11 @@ static int exec(struct wasm_store* st, struct wasm_fn* entry, const wval* args, 
             break;
         }
         default:
+            if (op >= 0x140 && op <= 0x23F) {   // SIMD ops
+                int t = simd_exec(&pc, &sp, mb, ml, op);
+                if (t) TRAP(t);
+                break;
+            }
             TRAP(WTRAP_UNREACHABLE);
         }
     }

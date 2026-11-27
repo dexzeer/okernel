@@ -217,8 +217,11 @@ static void isr_handler(struct trapframe* f) {
 extern volatile int prof_on __attribute__((weak));
 void stall_sample(uint64_t rip, uint32_t cs, uint64_t rsp) __attribute__((weak));
 
+uint32_t s_irq0;   // TEMP probe: timer IRQ count (stallstat prints it)
+
 static void irq_handler(struct trapframe* f) {
     int irq_num = (int)f->vec - 32;
+    if (irq_num == 0) s_irq0++;
     if (irq_num >= 8) outb(0xA0, 0x20);
     outb(0x20, 0x20);
     if (irq_num == 0 && &prof_on && prof_on && stall_sample) stall_sample(f->rip, (uint32_t)f->cs & 0xFFFF, f->rsp);

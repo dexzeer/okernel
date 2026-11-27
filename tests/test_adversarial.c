@@ -2424,6 +2424,28 @@ static void name_section(void) {
                   "non-ASCII hostname rejected");
         }
     }
+    // Anchor nameConstraints (RFC 5280 6.1.1): the anchor's OWN permitted
+    // subtrees must apply to the path below it. at_anchor_nc.der is the mock
+    // root with permitted DNS:other.example (same key/subject as at_root, so
+    // the trust slot still matches the in-flight anchor at_root.der).
+    {
+        static uint8_t ader[4096];
+        int an = load("tests/adversarial/at_anchor_nc.der", ader, sizeof(ader));
+        CHECK(an > 0, "constrained anchor loads");
+        const char* anc[3] = { "tests/adversarial/at_nc_ok.der",
+                               "tests/adversarial/at_nc_int.der",
+                               "tests/adversarial/at_root.der" };
+        uint32_t fl = build_cert_msg(flight, sizeof(flight), anc, 3);
+        CHECK(fl > 0, "anchor-nc flight builds");
+        if (fl > 0)
+            CHECK(cert_verify(flight, fl, "www.example.com") == CV_OK,
+                  "unconstrained anchor admits the chain");
+        if (an > 0) cert_verify_trust_extra_anchor(ader, (uint32_t)an);
+        if (fl > 0 && an > 0)
+            CHECK(cert_verify(flight, fl, "www.example.com") == CV_ERR_CAFLAGS,
+                  "anchor nameConstraints reject out-of-subtree chain");
+        cert_verify_trust_extra_anchor(NULL, 0);
+    }
     cert_verify_trust_extra(NULL, 0);
 }
 
@@ -2581,6 +2603,75 @@ static void audit_section(void) {
     cert_verify_trust_extra(NULL, 0);
 }
 
+// Keep-alive completeness gate and the OCSP anti-stripping memory.
+static void hardening_section(void) {
+    printf("== 7. keep-alive completeness / OCSP anti-stripping ==\n");
+    {
+        // tls_state_reuse refuses until the HTTP layer PROVED the previous
+        // response complete, and consumes the proof when it accepts.
+        static struct tls_state st;
+        static uint8_t out[256];
+        const char* req = "GET / HTTP/1.1\r\nHost: h\r\n\r\n";
+        uint32_t rl = (uint32_t)strlen(req);
+        memset(&st, 0, sizeof st);
+        st.phase = TLS_PH_RECV_BODY;   // fail_reason 0 = NONE
+        CHECK(tls_state_reuse(&st, 0, (const uint8_t*)req, rl, out,
+                              sizeof out) == -1,
+              "reuse refused without a completed response");
+        tls_state_mark_complete(&st);
+        CHECK(tls_state_reuse(&st, 0, (const uint8_t*)req, rl, out,
+                              sizeof out) == 0,
+              "reuse accepted once the response was framed complete");
+        CHECK(tls_state_reuse(&st, 0, (const uint8_t*)req, rl, out,
+                              sizeof out) == -1,
+              "reuse consumes the completion proof");
+    }
+    {
+        // Anti-stripping memory arms only after STAPLE_TRUST_CONNS (3)
+        // verified staples, per host.
+        uint8_t h1[32] = { 1 }, h2[32] = { 2 };
+        tls_pin_clear();
+        CHECK(!tls_pin_staple_required("ns.example"),
+              "no staple memory on the first visit");
+        CHECK(tls_pin_check("ns.example", h1) == 0, "pin stored for staple host");
+        tls_pin_note_staple_ok("ns.example");
+        tls_pin_note_staple_ok("ns.example");
+        CHECK(!tls_pin_staple_required("ns.example"),
+              "two staples: not armed yet");
+        tls_pin_note_staple_ok("ns.example");
+        CHECK(tls_pin_staple_required("ns.example"),
+              "three staples: host is a proven stapler");
+        CHECK(!tls_pin_staple_required("other.example"),
+              "memory is per host, not global");
+        CHECK(tls_pin_check("other.example", h2) == 0, "second pin stored");
+        CHECK(!tls_pin_staple_required("other.example"),
+              "second host stays unarmed");
+        tls_pin_clear();
+        CHECK(!tls_pin_staple_required("ns.example"),
+              "clear drops the memory");
+    }
+    {
+        // A host taking an EVICTED slot must not inherit that slot's staple
+        // history (the store holds 8; 9 inserts evict the oldest).
+        uint8_t hb[32] = { 3 };
+        char name[24];
+        tls_pin_clear();
+        for (int i = 0; i < 8; i++) {   // exactly TLS_PIN_SLOTS: no eviction yet
+            name[0] = 'e'; name[1] = 'v';
+            name[2] = (char)('0' + i); name[3] = 0;
+            CHECK(tls_pin_check(name, hb) == 0, "fill a pin slot");
+        }
+        for (int i = 0; i < 3; i++) tls_pin_note_staple_ok("ev0");
+        CHECK(tls_pin_staple_required("ev0"), "oldest slot armed");
+        CHECK(tls_pin_check("newexample.test", hb) == 0, "eviction insert");
+        CHECK(!tls_pin_staple_required("newexample.test"),
+              "evicted slot's staple history is not inherited");
+        CHECK(!tls_pin_staple_required("ev0"),
+              "evicted host loses its staple memory");
+        tls_pin_clear();
+    }
+}
+
 int main(void) {
     parser_fuzz_section();
     fuzz_section();
@@ -2591,6 +2682,7 @@ int main(void) {
     pin_section();
     name_section();
     audit_section();
+    hardening_section();
     printf("\n%s: %d passed, %d failed\n",
            failures == 0 ? "ADVERSARIAL TESTS PASS" : "ADVERSARIAL TESTS FAIL",
            passes, failures);

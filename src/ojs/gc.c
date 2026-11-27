@@ -26,7 +26,29 @@
 // the debug/opt-in knobs are env vars on the host; in the kernel they are off
 // (the embedder flips the engine-level switches instead)
 #if defined(KERNEL) && KERNEL
-static inline int gc_env_on(const char* name) { (void)name; return 0; }
+// TEMP probes (gcprobe boot flag): kernel-side gc_env_on answers 1 for every probe name once
+// the boot flag is armed, except the known-broken opt-in switches.
+static int kernel_gc_probe_on;
+static inline int gc_env_on(const char* name) {
+    // the kernel has no env: a one-time boot switch for a named probe (set by the
+    // shell/desktop via ojs_kernel_gc_probe(1)) or a compiled-in default.
+    // The generational nursery and the barrier/aging kill-switches stay EXCLUDED:
+    // "minors alone corrupt plain churn workloads" (gc_alloc) - the probe flag must
+    // not arm a path with a known unfixed interaction bug.
+    if (kernel_gc_probe_on) {
+        const char* n = name;
+        if (n[0] == 'O' && n[1] == 'J' && n[2] == 'S' && n[3] == '_' && n[4] == 'G' && n[5] == 'C' && n[6] == '_') {
+            const char* t = n + 7;
+            if (t[0] == 'G' && t[1] == 'E' && t[2] == 'N' && !t[3]) return 0;       // OJS_GC_GEN
+            if (t[0] == 'N' && t[1] == 'O') return 0;                              // NOBARRIER / NOAGE
+        }
+        return 1;
+    }
+    (void)name;
+    return 0;
+}
+void ojs_kernel_gc_probe(int on) { kernel_gc_probe_on = on; }   // TEMP: arm the [gc] ftempl-sweep probe
+int ojs_kernel_probe_on(void) { return kernel_gc_probe_on; }    // TEMP: jit.c logs and the SWEEPVERIFY gate on this
 #else
 static inline int gc_env_on(const char* name) { const char* g = getenv(name); return g && *g == '1'; }
 #endif
@@ -72,6 +94,11 @@ static int ojs_par_ncpu(void) { return par_ncpu_fn ? par_ncpu_fn() : 1; }
 static size_t par_min_heap = 24u << 20;   // below this a collection is too short to be worth waking the other CPUs
 void ojs_set_parallel_min(size_t bytes) { par_min_heap = bytes; }
 #define PAR_MIN_HEAP par_min_heap
+
+void* (*gc_alt_stack_sp)(void);   // embedder hook: SP of a suspended engine stack (0 = none)
+void* (*gc_alt_stack_top)(void);  // embedder hook: ceiling of that stack (0 = J->stack_top)
+void* (*gc_cur_stack_top)(void);  // embedder hook: ceiling of the collector's own stack (0 = J->stack_top)
+static uintptr_t g_scan_lo, g_scan_hi, g_scan_alt_lo, g_scan_alt_hi;   // TEMP kernel probe: the ranges mark_stack scanned
 
 // A mark stack. The collector has one for the calling thread; parallel marking gives every worker its own (see par_worker).
 struct marker {
@@ -208,7 +235,14 @@ static struct page* page_new(ojs* J, int cls) {
     p->nobj = (uint32_t)(((uintptr_t)p + PAGE_SIZE - data) / os);
     p->nfree = p->nobj;
     p->cls = (uint16_t)cls;
-    p->in_young = 0;
+    // a fresh page must join the young list NOW: the minor sweep only visits pages in
+    // H->young[cls], and a page that missed a sweep keeps its objects' mark bits - the next
+    // minor GC then early-returns in gc_mark_ptr (already marked) and never traces them,
+    // so their young children are swept while still referenced (seen as SWEEPVERIFY fires:
+    // a marked valarr whose str child was unmarked)
+    p->in_young = 1;
+    p->ynext = H->young[cls];
+    H->young[cls] = p;
     p->free = 0;
     // free list in address order (low addresses first: better locality)
     for (int i = (int)p->nobj - 1; i >= 0; i--) {
@@ -490,12 +524,128 @@ static void mpush(struct marker* mk, void* p) {
     mk->stack[mk->sp++] = p;
 }
 
+static struct gch* find_object(ojs* J, uintptr_t w);   // pages + large blocks (below)
+
+#if defined(KERNEL) && KERNEL
+struct vstack_chunk { struct vstack_chunk* prev; jv* base; jv* top; jv* end; };   // layout: api.c
+
+// TEMP probe (gcprobe boot flag): marking is complete here — every word of a live object, a value-
+// stack chunk or the captured stack windows that names an UNMARKED heap object is a reference the
+// sweep is about to free (a trace hole, or a word the conservative scan skipped). Dump and die
+// before the sweep destroys the evidence. Freed targets are skipped: a stale word naming a slot
+// that died in an earlier collection is harmless (find_object returns 0 for them).
+static int minor_verify_dying(struct gch* g);
+static void trace1(ojs* J, struct gch* g, int thru_old);
+static void mark_roots(ojs* J);
+static void drain(ojs* J);
+__attribute__((no_sanitize_address)) static void sweep_verify_range(ojs* J, const void* lo, const void* hi, struct gch* from, const char* kind, int minor) {
+    extern int serial_printf(const char* fmt, ...);
+    extern void kpanic(const char* fmt, ...);
+    const uintptr_t sz = sizeof(uintptr_t);
+    uintptr_t a = ((uintptr_t)lo + sz - 1) & ~(uintptr_t)(sz - 1);
+    for (; a + sz <= (uintptr_t)hi; a += sz) {
+        uintptr_t w = *(const uintptr_t*)a;
+        uintptr_t w2 = 0;
+        uint32_t tag = (uint32_t)(w >> 48);
+        if (tag >= 0xFFFBu) w2 = (uintptr_t)((int64_t)((uint64_t)w << 16) >> 16);       // jv pointer (OBJ/STR/SYM/BIG/PTR)
+        else if (((w >> 47) & 0x1ffff) == 0x1ffff) w2 = w;                             // raw kernel pointer
+        if (w2 < 4096) continue;
+        struct gch* g = find_object(J, w2);
+        if (!g) continue;
+        int dying = minor ? minor_verify_dying(g) : !(g->gcflags & (GCF_MARK | GCF_PINNED));
+        if (!dying) continue;
+        serial_printf("[gc] SWEEPVERIFY %s word@%p = %016llx names DYING obj %p type=%u\n",
+                      kind, (void*)a, (unsigned long long)w, (void*)g, g->type);
+        if (from) {
+            const uint64_t* fw = (const uint64_t*)from;
+            serial_printf("[gc] SWEEPVERIFY referrer %p type=%u words:", (void*)from, from->type);
+            for (int i = 0; i < 8; i++) serial_printf(" %016llx", (unsigned long long)fw[i]);
+            serial_printf("\n");
+            // retrace the referrer now: if the target becomes marked, the marker held the
+            // referrer's mark but never traced it (queue loss); if not, trace1 itself has a hole
+            trace1(J, from, 1);
+            serial_printf("[gc] SWEEPVERIFY retrace: target marked=%d referrer flags=%x\n",
+                          (g->gcflags & GCF_MARK) != 0, from->gcflags);
+            // full re-mark from the roots: is the referrer (and through it the target) reachable
+            // AT ALL? An unreachable referrer with a stale mark is a sweep leak, not a live edge.
+            struct marker* mk = J->mk;
+            mk->sp = 0;
+            for (int c2 = 0; c2 < NCLASSES; c2++)
+                for (struct page* p2 = J->heap->pages[c2]; p2; p2 = p2->next)
+                    for (uint32_t i2 = 0; i2 < p2->nobj; i2++)
+                        ((struct gch*)(p2->data + (size_t)i2 * p2->objsize))->gcflags &= (uint8_t)~GCF_MARK;
+            for (int i2 = 0; i2 < J->heap->nlarge; i2++) ((struct gch*)J->heap->large[i2].p)->gcflags &= (uint8_t)~GCF_MARK;
+            mark_roots(J);
+            drain(J);
+            serial_printf("[gc] SWEEPVERIFY remark: referrer marked=%d target marked=%d\n",
+                          (from->gcflags & GCF_MARK) != 0, (g->gcflags & GCF_MARK) != 0);
+        }
+        kpanic("[gc] sweep would free a referenced object");
+    }
+}
+static void sweep_verify_live(ojs* J) {
+    struct gc_heap* H = J->heap;
+    for (int c2 = 0; c2 < NCLASSES; c2++)
+        for (struct page* p2 = H->pages[c2]; p2; p2 = p2->next)
+            for (uint32_t i2 = 0; i2 < p2->nobj; i2++) {
+                struct gch* g2 = (struct gch*)(p2->data + (size_t)i2 * p2->objsize);
+                if (g2->type == GT_FREE || !(g2->gcflags & (GCF_MARK | GCF_PINNED))) continue;
+                sweep_verify_range(J, (struct gch*)g2 + 1, (const char*)g2 + p2->objsize, g2, "obj", 0);
+            }
+    for (int i2 = 0; i2 < H->nlarge; i2++) {
+        struct gch* g2 = (struct gch*)H->large[i2].p;
+        if (g2->type == GT_FREE || !(g2->gcflags & (GCF_MARK | GCF_PINNED))) continue;
+        sweep_verify_range(J, (struct gch*)g2 + 1, (const char*)g2 + H->large[i2].size, g2, "large", 0);
+    }
+    for (struct vstack_chunk* c3 = J->vchunks; c3; c3 = c3->prev)
+        sweep_verify_range(J, c3->base, c3->top, 0, "vstack", 0);
+    if (g_scan_lo < g_scan_hi) sweep_verify_range(J, (const void*)g_scan_lo, (const void*)g_scan_hi, 0, "stack", 0);
+    if (g_scan_alt_lo < g_scan_alt_hi) sweep_verify_range(J, (const void*)g_scan_alt_lo, (const void*)g_scan_alt_hi, 0, "altstack", 0);
+}
+
+// minor-collection variant: an unmarked, unpromoted young object named by ANY live word is about
+// to be freed while still referenced — a missing write barrier (an old holder not in the
+// remembered set) or a word the conservative scan missed. The stack/vstack windows are cheap
+// enough to check every minor GC; the old-object payload pass runs every 8th collection.
+static int minor_verify_dying(struct gch* g);
+static int minor_verify_dying(struct gch* g) {
+    if (g->type == GT_FREE) return 0;
+    if (g->gcflags & (GCF_MARK | GCF_PINNED | GCF_OLD)) return 0;
+    if (g->type == GT_STR && (((struct str*)g)->h.aux & SF_ATOM)) return 0;   // kept until the full sweep
+    return 1;
+}
+static void minor_verify_live(ojs* J) {
+    struct gc_heap* H = J->heap;
+    for (struct vstack_chunk* c3 = J->vchunks; c3; c3 = c3->prev)
+        sweep_verify_range(J, c3->base, c3->top, 0, "vstack", 1);
+    if (g_scan_lo < g_scan_hi) sweep_verify_range(J, (const void*)g_scan_lo, (const void*)g_scan_hi, 0, "stack", 1);
+    if (g_scan_alt_lo < g_scan_alt_hi) sweep_verify_range(J, (const void*)g_scan_alt_lo, (const void*)g_scan_alt_hi, 0, "altstack", 1);
+    if ((J->gc_count & 7) == 0)
+        for (int c2 = 0; c2 < NCLASSES; c2++)
+            for (struct page* p2 = H->pages[c2]; p2; p2 = p2->next)
+                for (uint32_t i2 = 0; i2 < p2->nobj; i2++) {
+                    struct gch* g2 = (struct gch*)(p2->data + (size_t)i2 * p2->objsize);
+                    // only SURVIVING holders count: a dying object's stale payload naming another
+                    // dying object is garbage-to-garbage (both are freed - no dangling reference)
+                    if (g2->type == GT_FREE || !(g2->gcflags & (GCF_MARK | GCF_PINNED | GCF_OLD))) continue;
+                    sweep_verify_range(J, (struct gch*)g2 + 1, (const char*)g2 + p2->objsize, g2, "obj", 1);
+                }
+}
+#endif
+
 void gc_mark_ptr(ojs* J, void* p) {
     if (!p) return;
     if ((uintptr_t)p < 4096) return;   // no heap object lives below 4096: a smaller value is corrupted data
 #if !defined(KERNEL) || !KERNEL
     if (gcv_on() && !gcv_valid(J, p)) gcv_fail(J, p);
 #endif
+    // The collector also traces freed memory (a stale conservative word may name it, and the mark
+    // bit on a freed object is harmless), whose fields hold freelist links or another object's
+    // data. Marking one of those fields must not fault on a garbage pointer, so only addresses the
+    // heap can name back (an owned page's slot or a registered large block) are marked: everything
+    // else is a stale or wild word. A REAL object always marks; freed slots resolve to GT_FREE and
+    // are skipped, which only shrinks the garbage the trace can reach.
+    if (!find_object(J, (uintptr_t)p)) return;
     struct gch* g = (struct gch*)p;
     if (g->gcflags & GCF_MARK) return;
     struct marker* mk = J->mk;
@@ -796,7 +946,39 @@ static void __attribute__((noinline)) mark_stack(ojs* J) {
                      :: "r"(regs) : "memory");
 #endif
     void* sp = (void*)regs;
-    if (J->stack_top && (uintptr_t)sp < (uintptr_t)J->stack_top) scan_conservative(J, sp, J->stack_top);
+    // The stack we are on: the embedder gives the ceiling when it knows the stack geometry (the
+    // kernel's pump runs page JS on the main stack while J->stack_top may still name the engine
+    // stack — check_stack's rebase moves it); otherwise J->stack_top (the engine's entry frame).
+    // A task may ALSO be suspended on another stack (the engine stack, while the pump runs page
+    // JS here): scan its live frames as a SECOND, separate range — never one range spanning both
+    // stacks (the gap between them is not stack memory: scanning it once corrupted the heap).
+    void* top = gc_cur_stack_top ? gc_cur_stack_top() : 0;
+    if (!top) {
+        // No embedder geometry: fall back to J->stack_top ONLY when it is plausibly above us
+        // on this stack. check_stack's cross-stack rebase sets stack_top to the probe frame
+        // +4096 — far below the task's live caller frames — so a GC that trusted it would
+        // miss them and sweep live objects (seen as GP faults in put_prop/shape_find after
+        // the frame-slot click delivery). A generous bound is safe: the conservative scan
+        // validates every word through find_object, garbage words are just skipped.
+        uintptr_t st = (uintptr_t)J->stack_top;
+        if (st > (uintptr_t)sp && st - (uintptr_t)sp <= 16u * 1024 * 1024) top = J->stack_top;
+        else top = (void*)((uintptr_t)sp + (1u << 20));
+    }
+    g_scan_lo = g_scan_hi = g_scan_alt_lo = g_scan_alt_hi = 0;
+    if (top && (uintptr_t)sp < (uintptr_t)top && (uintptr_t)top - (uintptr_t)sp < ((size_t)1 << 30)) {
+        g_scan_lo = (uintptr_t)sp; g_scan_hi = (uintptr_t)top;
+        scan_conservative(J, sp, top);                 // the stack the collector is on
+    }
+    if (gc_alt_stack_sp) {
+        void* alt = gc_alt_stack_sp();
+        void* alttop = gc_alt_stack_top ? gc_alt_stack_top() : 0;
+        if (!alttop) alttop = J->stack_top;
+        if (alt && alttop && (uintptr_t)alt < (uintptr_t)alttop &&
+            (uintptr_t)alttop - (uintptr_t)alt < ((size_t)1 << 30)) {
+            g_scan_alt_lo = (uintptr_t)alt; g_scan_alt_hi = (uintptr_t)alttop;
+            scan_conservative(J, alt, alttop);         // the suspended task's stack
+        }
+    }
 }
 
 static void mark_roots(ojs* J) {
@@ -824,6 +1006,8 @@ static void mark_roots(ojs* J) {
 static size_t sweep(ojs* J) {
     struct gc_heap* H = J->heap;
     size_t live = 0;
+    static int poison_on = -1;
+    if (poison_on < 0) poison_on = gc_env_on("OJS_GC_POISON");   // TEMP probe
     for (int i = 0; i < GT_COUNT; i++) H->live_by_type[i] = 0;
     for (int c = 0; c < NCLASSES; c++) {
         struct page** pp = &H->pages[c];
@@ -850,6 +1034,11 @@ static size_t sweep(ojs* J) {
                     if (g->gcflags & GCF_FINAL) gc_finalize(J, g);
                     g->type = GT_FREE;
                     g->gcflags = 0;
+                }
+                if (poison_on) {   // TEMP probe (OJS_GC_POISON): fill dead payload words so a use-after-free reads a distinctive pattern
+                    uint64_t* pw = (uint64_t*)((char*)g + sizeof(struct gch) + 8);   // (g+1) is the freelist link: skipped on purpose
+                    uint64_t* pe = (uint64_t*)((char*)g + p->objsize);
+                    for (; pw + 1 <= pe; pw++) *pw = 0xC0DEBA5EBAADC0DEull;
                 }
                 *(struct gch**)(g + 1) = p->free;
                 p->free = g;
@@ -895,6 +1084,13 @@ static size_t sweep(ojs* J) {
     }
     H->nlarge = w;
     H->nrem = 0;   // the survivors are all young again
+#if defined(KERNEL) && KERNEL
+    if (ojs_kernel_probe_on()) {   // TEMP probe: sweep-time jitcode checksum (log-only; a [jitcrc] CORRUPT line = something wrote into jitcode after compile)
+        extern int jit_verify_all(void);
+        int bad = jit_verify_all();
+        if (bad) { extern int serial_printf(const char* fmt, ...); serial_printf("[jitcrc] sweep found %d corrupt jitcode(s)\n", bad); }
+    }
+#endif
     return live;
 }
 
@@ -967,6 +1163,9 @@ void gc_collect(ojs* J) {
     finreg_process(J);      // may mark held values of dead targets (callbacks queued)
     drain(J);
     weak_clear_dead(J);     // WeakMap entries / WeakRef targets that died
+#if defined(KERNEL) && KERNEL
+    if (gc_env_on("OJS_GC_SWEEPVERIFY")) sweep_verify_live(J);   // TEMP probe
+#endif
     J->gc_mark_ms += ojs_sys_time_ms() - t0;
     double tm1 = ojs_sys_time_ms();
     atoms_sweep(J);
@@ -983,6 +1182,20 @@ void gc_collect(ojs* J) {
     J->gc_count++;
     J->gc_ms += ojs_sys_time_ms() - t0;
     if (ojs_gc_report) ojs_gc_report(was_par, ojs_sys_time_ms() - t0, tm1 - t0, live, J->heap_bytes);
+#if defined(KERNEL) && KERNEL || !defined(KERNEL)
+    {   // TEMP probe: where the conservative scans went, and how much chunk memory is scanned
+        static unsigned scan_gc_n;
+        if ((++scan_gc_n & 15) == 0 || g_scan_alt_hi || g_scan_lo) {
+        extern void vm_chunk_stats(ojs* J, unsigned* nch, size_t* slots);
+        extern int serial_printf(const char* fmt, ...);
+        unsigned nch; size_t slots;
+        vm_chunk_stats(J, &nch, &slots);
+        serial_printf("[gcscan] chunks=%u slots=%uk cur=[%08lx,%08lx) alt=[%08lx,%08lx)\n",
+                      nch, (unsigned)(slots >> 10), (unsigned long)(g_scan_lo & 0xFFFFFFFF), (unsigned long)(g_scan_hi & 0xFFFFFFFF),
+                      (unsigned long)(g_scan_alt_lo & 0xFFFFFFFF), (unsigned long)(g_scan_alt_hi & 0xFFFFFFFF));
+        }
+    }
+#endif
     J->in_gc = 0;
 }
 
@@ -1106,6 +1319,9 @@ void gc_collect_minor(ojs* J) {
     finreg_process(J);
     drain(J);
     weak_clear_dead(J);
+#if defined(KERNEL) && KERNEL
+    if (gc_env_on("OJS_GC_SWEEPVERIFY")) minor_verify_live(J);   // TEMP probe
+#endif
 #if !defined(KERNEL) || !KERNEL
     // OJS_GC_VERIFY: re-trace everything marked, ignoring generations; any young
     // object that becomes marked now would have been swept while still reachable
@@ -1174,6 +1390,18 @@ void gc_collect_minor(ojs* J) {
                     // young atom strings stay until the full sweep: the atom table
                     // (swept only by full collections) would hold dangling pointers
                     if (g->type == GT_STR && (((struct str*)g)->h.aux & SF_ATOM)) { has_young = 1; continue; }
+#if defined(KERNEL) && KERNEL
+                    // TEMP probe (OJS_GCPAR_VERIFY=1): log compiled ftempl deaths in a minor
+                    // sweep. A dead ftempl's jitcode is finalized properly by the sweep itself;
+                    // a LIVE one swept is a missed mark, caught by the SWEEPVERIFY checks.
+                    if (g->type == GT_FTEMPL && ((struct ftempl*)g)->jit && gc_env_on("OJS_GCPAR_VERIFY")) {
+                        static int nftdead;
+                        if (nftdead++ < 8) {
+                            extern int serial_printf(const char* fmt, ...);
+                            serial_printf("[gc] minor sweep frees a COMPILED FTEMPL t=%p jit=%p (n=%d)\n", (void*)g, (void*)((struct ftempl*)g)->jit, nftdead);
+                        }
+                    }
+#endif
 #if !defined(KERNEL) || !KERNEL
                     // verify: no marked object may still point at a young object we are about to free
                     if (gc_env_on("OJS_GC_VERIFY")) {
@@ -1291,6 +1519,72 @@ jv* valarr_grow(ojs* J, jv* old, uint32_t oldcap, uint32_t newcap, jv fill) {
     for (uint32_t i = keep; i < newcap; i++) a->v[i] = fill;
     return a->v;
 }
+
+// ---------------------------------------------------------------- TEMP wild-write canary net
+
+// A 64-byte 0xC5 tail after every guarded buffer; verified when the buffer is freed.
+// A smashed tail = something wrote past the buffer's end: the report names the buffer
+// and dumps the tail (the overflow's byte shape identifies the writer).
+#define DBG_CAN 64
+struct dbg_buf { void* p; size_t n; const char* what; };
+static struct dbg_buf dbg_bufs[96];
+static unsigned dbg_bufn;
+
+static void dbg_report(const char* what, const uint8_t* tail, size_t n) {
+#if defined(KERNEL) && KERNEL
+    extern int serial_printf(const char* fmt, ...);
+    serial_printf("[dbgcan] OVERFLOW buffer=%s size=%lu - the 64-byte canary tail:\n", what, (unsigned long)n);
+    for (int r = 0; r < 4; r++) {
+        serial_printf("[dbgcan]   +%02d:", r * 16);
+        for (int q = 0; q < 16; q++) serial_printf(" %02x", tail[r * 16 + q]);
+        serial_printf("\n");
+    }
+    extern void kpanic(const char* fmt, ...);
+    kpanic("[dbgcan] buffer overflowed (%s)", what);
+#else
+    fprintf(stderr, "[dbgcan] OVERFLOW buffer=%s size=%lu - canary tail:", what, (unsigned long)n);
+    for (int i = 0; i < DBG_CAN; i++) fprintf(stderr, " %02x", tail[i]);
+    fprintf(stderr, "\n");
+    abort();
+#endif
+}
+
+static void dbg_check(struct dbg_buf* b) {
+    const uint8_t* tail = (const uint8_t*)b->p + b->n;
+    for (int i = 0; i < DBG_CAN; i++)
+        if (tail[i] != 0xC5) { dbg_report(b->what, tail, b->n); return; }
+}
+
+void* ojs_dbg_malloc(size_t n, const char* what) {
+    uint8_t* p = (uint8_t*)ojs_sys_malloc(n + DBG_CAN);
+    if (!p) return 0;
+    memset(p + n, 0xC5, DBG_CAN);
+    if (dbg_bufn < sizeof dbg_bufs / sizeof dbg_bufs[0])
+        dbg_bufs[dbg_bufn++] = (struct dbg_buf){ p, n, what };
+    return p;
+}
+
+void* ojs_dbg_realloc(void* old, size_t n, const char* what) {
+    uint8_t* p = (uint8_t*)ojs_sys_realloc(old, n + DBG_CAN);
+    if (!p) return 0;
+    for (unsigned i = 0; i < dbg_bufn; i++)
+        if (dbg_bufs[i].p == old) { dbg_bufs[i].p = p; dbg_bufs[i].n = n; }
+    memset(p + n, 0xC5, DBG_CAN);
+    return p;
+}
+
+void ojs_dbg_free(void* p) {
+    for (unsigned i = 0; i < dbg_bufn; i++)
+        if (dbg_bufs[i].p == p) {
+            dbg_check(&dbg_bufs[i]);
+            dbg_bufs[i] = dbg_bufs[--dbg_bufn];
+            ojs_sys_free(p);
+            return;
+        }
+    ojs_sys_free(p);
+}
+
+void ojs_vstack_chunk_free(void* p) { ojs_dbg_free(p); }
 
 void* bytes_new(ojs* J, size_t n) {
     struct gbytes* b = (struct gbytes*)gc_alloc(J, GT_BYTES, sizeof(struct gbytes) + n);

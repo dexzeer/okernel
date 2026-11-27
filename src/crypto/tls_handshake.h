@@ -116,8 +116,10 @@ int tls_parse_ee_validate_alpn(const uint8_t* ee_body, uint32_t ee_len, int allo
 void tls_set_offer_h2(int on);
 
 // Confirm a Certificate handshake body parses (basic structural validation:
-// at least one cert entry, each entry's length matches its header). We do
-// NOT validate the certificate contents — the project skips verification.
+// at least one cert entry, each entry's length matches its header and the
+// extensions block stays in bounds). Contents are NOT validated here — this
+// is the wire-format gate only; cert_verify() in certverify.c runs the
+// chain, hostname, validity and revocation checks on the parsed chain.
 // Returns 0 if structurally OK.
 int tls_parse_certificate(const uint8_t* cert_body, uint32_t cert_len);
 

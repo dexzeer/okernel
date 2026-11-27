@@ -181,7 +181,7 @@ static void cmd_crash(const char* args) {
             struct crash_rec r;
             if (ata_read(slot_lba(p, s), (uint8_t*)&r) || memcmp(r.magic, CRASH_MAGIC, 16) || r.seq != s) { pf("#%u  unreadable\n", s); continue; }
             r.title[63] = 0;
-            pf("#%u  boot %u  +%us  %s\n", s, r.boot, r.uptime_ms / 1000, r.title);
+            pf("#%u  boot %u  +%us  %s\n", s, r.boot, r.uptime_s, r.title);
         }
         return;
     }
@@ -194,7 +194,7 @@ static void cmd_crash(const char* args) {
     if (r.ser_len > CRASH_SER_SECTORS * 512) r.ser_len = CRASH_SER_SECTORS * 512;
     char* t = (char*)big;
     r.title[63] = 0;
-    int n = sfmt(t, 512, "crash #%u  boot %u  +%us\n%s\n\n", r.seq, r.boot, r.uptime_ms / 1000, r.title);
+    int n = sfmt(t, 512, "crash #%u  boot %u  +%us\n%s\n\n", r.seq, r.boot, r.uptime_s, r.title);
     if (read_secs(lba + 1, t + n, CRASH_TEXT_SECTORS)) { bad("read error\n"); return; }
     n += (int)r.text_len;
     n += sfmt(t + n, 200, "\n---- serial before the crash ----\n");

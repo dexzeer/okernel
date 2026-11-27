@@ -82,7 +82,7 @@ static jv run_frame(ojs* J, struct gen* g, int mode, jv value) {
     f->resume_mode = mode;
     f->resume_value = value;
     f->gen = &g->base;
-    if (++J->call_depth > 4000) { J->call_depth--; return throw_stack_overflow(J); }
+    if (++J->call_depth > 14000) { J->call_depth--; return throw_stack_overflow(J); }
     jv r = vm_run(J, f);
     J->call_depth--;
     return r;
@@ -171,7 +171,7 @@ jv gen_create(ojs* J, struct func* fn, jv this_v, int argc, jv* argv, jv new_tar
     memset(&tmp, 0, sizeof tmp);
     tmp.hf = hf;
     hf->f.resume_mode = 0;
-    if (++J->call_depth > 4000) { J->call_depth--; return throw_stack_overflow(J); }
+    if (++J->call_depth > 14000) { J->call_depth--; return throw_stack_overflow(J); }
     jv r = vm_run(J, &hf->f);
     J->call_depth--;
     if (r == JV_EXC) return JV_EXC;

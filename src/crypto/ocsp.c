@@ -131,8 +131,11 @@ int ocsp_check_staple(const uint8_t* resp, uint32_t resp_len,
     if (qq != rbs.content_len) return OCSP_ERR_PARSE;
     // BasicOCSPResponse SEQ { tbsResponseData, signatureAlgorithm,
     // signature BIT STRING, certs [0] OPTIONAL }.
-    // NOTE: embedded certs are IGNORED (responder must be the issuer
-    // itself — delegated responders rejected below).
+    // NOTE: embedded certs (the delegated responder's cert) are parsed and
+    // ENFORCED below: the responder must be the issuer itself or a cert
+    // issued by it with id-kp-OCSPSigning, inside its validity window and
+    // above the RSA strength floor (see the responder block after the
+    // CertificateID check).
     uint32_t b = 0;
     if (der_expect(roct.content, roct.content_len, &b, DER_TAG_SEQUENCE, &basic) != 0)
         return OCSP_ERR_PARSE;
@@ -231,6 +234,10 @@ int ocsp_check_staple(const uint8_t* resp, uint32_t resp_len,
     // by length. It sits after the responses SEQ inside ResponseData.
     // (Parsed here — not inside the SingleResponse walk — because it
     // belongs to ResponseData, and the signature covers it either way.)
+    // The nonce is deliberately NOT checked: we never issue a request (we
+    // only validate a staple the server chose to send), so there is no
+    // nonce of ours to compare against. Replay of an old "good" response
+    // is bounded by the freshness rules (thisUpdate/nextUpdate windows).
     {
         uint32_t rr = r;
         der_node rext;

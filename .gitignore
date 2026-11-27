@@ -26,6 +26,7 @@ desktop.png
 terminal.png
 .zcode
 .commandcode
+.freebuff
 # Host test binaries / caches
 okai-preview-binary
 tests/okai_preview

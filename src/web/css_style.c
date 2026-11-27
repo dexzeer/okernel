@@ -1,5 +1,7 @@
 // Cascade + computed values.
 #include "css_int.h"
+#include "wdom.h"
+#include "wjs.h"
 #include "wurl.h"
 #include "font.h"
 #include "colortab.h"
@@ -21,7 +23,7 @@ static const char UA_CSS[] =
 "img,video,canvas,iframe,embed,object,svg,input,button,select,textarea,meter,progress{display:inline-block}"
 "html{color:canvastext;font-family:serif;font-size:medium;line-height:normal}"
 "body{margin:8px}"
-"p,blockquote,figure,dl,ol,ul,menu,dir,pre,listing,xmp,plaintext{margin-top:1em;margin-bottom:1em}"
+"p,blockquote,figure,dl,ol,ul,menu,dir,pre,listing,xmp,plaintext{margin-block-start:1em;margin-block-end:1em}"
 "blockquote,figure{margin-left:40px;margin-right:40px}"
 "dd{margin-left:40px}"
 "ol,ul,menu,dir{padding-left:40px}"
@@ -112,7 +114,7 @@ static void ua_init(void) {
 
 // ---- structures -----------------------------------------------------------------
 
-struct wcvar { uint32_t hash, name, nlen, val, vlen; };
+struct wcvar { uint32_t hash, name, nlen, val, vlen; uint8_t cyclic; };
 struct wcvars { struct wcvars* parent; int n; struct wcvar v[]; };
 
 struct ruleref {
@@ -185,7 +187,184 @@ struct wstyleset {
     // scratch
     struct ruleref** match;
     int nmatch, capmatch;
+    // css animation: the list of animating nodes + per-node start clock. The interpolated values
+    // are read per emit by css_anim_get (indexed by NODE: the computed styles are interned and
+    // shared, so a driver write would leak into every element sharing the block).
+    struct wanode { int32_t node; uint16_t atom; uint32_t start; }* anims;
+    int nanim, capanim;
+    uint32_t now_ms;         // the driver's clock, set by css_anim_tick
 };
+
+static int angle_of(const char* t, int tl, int32_t* out);   // fwd (transform parsing, below)
+
+// record an animated element after a compute pass (reset start when the animation changes)
+static void anim_record(struct wstyleset* ss, int node, const struct wstyle* s, uint32_t now) {
+    for (int i = 0; i < ss->nanim; i++) {
+        if (ss->anims[i].node == node) {
+            if (ss->anims[i].atom != s->anim_name) { ss->anims[i].atom = s->anim_name; ss->anims[i].start = now; }
+            return;
+        }
+    }
+    if (ss->nanim >= ss->capanim) {
+        int nc = ss->capanim ? ss->capanim * 2 : 8;
+        struct wanode* na = (struct wanode*)w_realloc(ss->anims, (size_t)nc * sizeof(struct wanode));
+        if (!na) return;
+        ss->anims = na; ss->capanim = nc;
+    }
+    ss->anims[ss->nanim].node = node;
+    ss->anims[ss->nanim].atom = s->anim_name;
+    ss->anims[ss->nanim].start = now;
+    ss->nanim++;
+}
+
+// the declaration of prop P in stop-range [decl, decl+ndecl) of sheet sh; 0 when absent
+static const struct cdecl* kf_decl(const struct wsheet* sh, int decl, int ndecl, int prop) {
+    for (int i = 0; i < ndecl; i++)
+        if (sh->decls[decl + i].prop == (uint16_t)prop) return &sh->decls[decl + i];
+    return 0;
+}
+
+// a stop's rotate angle in millidegrees (0 when the stop has no rotate; an implicit "from" is identity)
+static int32_t kf_angle(const struct wsheet* sh, int decl, int ndecl) {
+    const struct cdecl* d = kf_decl(sh, decl, ndecl, P_TRANSFORM);
+    if (!d) return 0;
+    const char* raw = sh->pool.p ? (const char*)sh->pool.p + d->raw : 0;   // raw text lives in the sheet pool
+    int len = (int)d->rawlen;
+    if (!raw || len <= 0) return 0;
+    // find rotate(...)
+    for (int i = 0; i + 7 <= len; i++) {
+        if ((raw[i] == 'r' || raw[i] == 'R') && w_lower((unsigned char)raw[i+1]) == 'o' &&
+            w_lower((unsigned char)raw[i+2]) == 't' && w_lower((unsigned char)raw[i+3]) == 'a' &&
+            w_lower((unsigned char)raw[i+4]) == 't' && w_lower((unsigned char)raw[i+5]) == 'e' && raw[i+6] == '(') {
+            const char* a = raw + i + 7;
+            int al = len - (i + 7);
+            int e = 0;
+            while (e < al && a[e] != ')') e++;
+            int32_t ang = 0;
+            angle_of(a, e, &ang);
+            return ang;
+        }
+    }
+    return 0;
+}
+
+// a stop's translateY in LU (0 when absent)
+static int32_t kf_ty(const struct wsheet* sh, int decl, int ndecl) {
+    const struct cdecl* d = kf_decl(sh, decl, ndecl, P_TRANSFORM);
+    if (!d) return 0;
+    const char* raw = sh->pool.p ? (const char*)sh->pool.p + d->raw : 0;
+    int len = (int)d->rawlen;
+    if (!raw || len <= 0) return 0;
+    for (int i = 0; i + 11 <= len; i++) {
+        if ((raw[i] == 't' || raw[i] == 'T') && w_lower((unsigned char)raw[i+1]) == 'r' &&
+            w_lower((unsigned char)raw[i+2]) == 'a' && w_lower((unsigned char)raw[i+3]) == 'n' &&
+            w_lower((unsigned char)raw[i+4]) == 's' && w_lower((unsigned char)raw[i+5]) == 'l' &&
+            w_lower((unsigned char)raw[i+6]) == 'a' && w_lower((unsigned char)raw[i+7]) == 't' &&
+            w_lower((unsigned char)raw[i+8]) == 'e' && w_lower((unsigned char)raw[i+9]) == 'y' && raw[i+10] == '(') {
+            const char* a = raw + i + 11;
+            int al = len - (i + 11);
+            int e = 0;
+            while (e < al && a[e] != ')') e++;
+            int32_t m; int u;
+            if (!cv_number(a, e, &m, &u)) return 0;
+            if (u < e && a[u] == 'p' && w_lower((unsigned char)a[u+1]) == 'x') return (int32_t)((int64_t)m * LU / 1000);   // cv_number is milli
+            if (u == e) return (int32_t)((int64_t)m * LU / 1000);   // bare number: px
+            return 0;                    // % / em etc.: not interpolated (rare)
+        }
+    }
+    return 0;
+}
+
+// a stop's opacity in 0..255 (base when absent); P_OPACITY a is per-mille
+static int kf_op(const struct wsheet* sh, int decl, int ndecl, int base) {
+    const struct cdecl* d = kf_decl(sh, decl, ndecl, P_OPACITY);
+    if (!d || d->kind != VK_NUM) return base;
+    return (d->a * 255 + 500) / 1000;
+}
+
+// the interpolated animation overlay for one node (1 = animating now; *angle millideg,
+// *dy LU, *alpha 0..255). Stateless on purpose: the DL emitter calls it per box.
+int css_anim_get(const struct wstyleset* ss, int node, int32_t* angle, int32_t* dy, int* alpha) {
+    *angle = 0; *dy = 0; *alpha = 255;
+    int idx = -1;
+    for (int i = 0; i < ss->nanim; i++) if (ss->anims[i].node == node) { idx = i; break; }
+    if (idx < 0) return 0;
+    const struct wstyle* s = 0;
+    if (node < ss->node_cap && ss->node_style[node] >= 0) s = &ss->styles[ss->node_style[node]];
+    if (!s || !s->anim_name || !s->anim_dur) {
+        return 0;
+    }
+    int32_t t = (int32_t)(ss->now_ms - ss->anims[idx].start) - s->anim_delay;
+    if (t < 0) return 0;
+    int total = s->anim_dur * (s->anim_iter ? s->anim_iter : 1);
+    int pos;
+    if (!s->anim_iter || t < total) pos = t % s->anim_dur;   // infinite or still running
+    else pos = s->anim_dur;                                  // finished: hold the last stop
+    int pct = (int)w_div64((int64_t)pos * 1000, s->anim_dur);
+    // collect this keyframes' stops across all sheets (later stops win at the same offset)
+    const struct wsheet* lo_sh = 0; int lo_d = 0, lo_n = 0, lo_off = -1, lo_ord = -1;
+    const struct wsheet* hi_sh = 0; int hi_d = 0, hi_n = 0, hi_off = 1001, hi_ord = -1;
+    const struct wsheet* end_sh = 0; int end_d = 0, end_n = 0, end_off = -1, end_ord = -1;
+    for (int i = 0; i < ss->nsheets; i++) {
+        const struct wsheet* sh = ss->sheets[i];
+        if (!sh) continue;
+        for (int k = 0; k < sh->nkf; k++) {
+            const struct ckf* f = &sh->kfs[k];
+            if (f->atom != s->anim_name) continue;
+            if (f->offset <= pct && (f->offset > lo_off || (f->offset == lo_off && f->order > lo_ord))) {
+                lo_off = f->offset; lo_ord = f->order; lo_sh = sh; lo_d = f->decl; lo_n = f->ndecl;
+            }
+            if (f->offset >= pct && (f->offset < hi_off || (f->offset == hi_off && f->order > hi_ord))) {
+                hi_off = f->offset; hi_ord = f->order; hi_sh = sh; hi_d = f->decl; hi_n = f->ndecl;
+            }
+            if (f->offset >= end_off && (f->offset > end_off || f->order > end_ord)) {
+                end_off = f->offset; end_ord = f->order; end_sh = sh; end_d = f->decl; end_n = f->ndecl;
+            }
+        }
+    }
+    if (!lo_sh && !hi_sh) return 0;
+    int32_t a0 = lo_sh ? kf_angle(lo_sh, lo_d, lo_n) : 0;
+    int32_t a1 = hi_sh ? kf_angle(hi_sh, hi_d, hi_n) : a0;
+    int32_t t0 = lo_sh ? kf_ty(lo_sh, lo_d, lo_n) : 0;
+    int32_t t1 = hi_sh ? kf_ty(hi_sh, hi_d, hi_n) : t0;
+    int o0 = lo_sh ? kf_op(lo_sh, lo_d, lo_n, s->opacity) : s->opacity;
+    int o1 = hi_sh ? kf_op(hi_sh, hi_d, hi_n, s->opacity) : o0;
+    int lo = lo_sh ? lo_off : 0, hi = hi_sh ? hi_off : 1000;
+    if (hi <= lo) { *angle = a1; *dy = t1; *alpha = o1; }
+    else {
+        *angle = a0 + (int32_t)w_div64((int64_t)(a1 - a0) * (pct - lo), hi - lo);
+        *dy = t0 + (int32_t)w_div64((int64_t)(t1 - t0) * (pct - lo), hi - lo);
+        *alpha = o0 + (o1 - o0) * (pct - lo) / (hi - lo);
+    }
+    if (t >= total && s->anim_iter) {   // finished: the last stop wins outright
+        if (end_sh) { *angle = kf_angle(end_sh, end_d, end_n); *dy = kf_ty(end_sh, end_d, end_n); *alpha = kf_op(end_sh, end_d, end_n, s->opacity); }
+    }
+    return 1;
+}
+
+// advance the clock; 1 = at least one node is still animating (the caller repaints)
+int css_anim_tick(struct wstyleset* ss, uint32_t now) {
+    ss->now_ms = now;
+    int live = 0;
+    int w = 0;
+    for (int i = 0; i < ss->nanim; i++) {
+        struct wanode* a = &ss->anims[i];
+        const struct wstyle* s = 0;
+        if (a->node < ss->node_cap && ss->node_style[a->node] >= 0) s = &ss->styles[ss->node_style[a->node]];
+        if (!s || !s->anim_name || !s->anim_dur) {
+            continue;   // style moved on: drop
+        }
+        int32_t t = (int32_t)(now - a->start) - s->anim_delay;
+        if (t < 0) { live = 1; ss->anims[w++] = *a; continue; }
+        if (s->anim_iter && t >= s->anim_dur * s->anim_iter) continue;   // finished: drop (the last paint holds the end value)
+        live = 1;
+        ss->anims[w++] = *a;
+    }
+    ss->nanim = w;
+    return live;
+}
+
+int css_anim_active(struct wstyleset* ss, uint32_t now) { return css_anim_tick(ss, now) != 0; }
 
 static const struct wsheet* sheet_at(const struct wstyleset* ss, int i, int* mqi) {
     // 0 = UA, 1 = UA quirks, 2.. = author sheets
@@ -889,6 +1068,8 @@ static void initial_init(void) {
         s->bs[i] = BS_NONE;
         s->bc[i] = CUR_COLOR;
         s->radius[i] = wl_px(0);
+        s->clip[i] = 0;
+        s->clip_auto[i] = 1;
     }
     s->color = 0xFF000000;
     s->bg_grad = -1;
@@ -1314,10 +1495,10 @@ static int parse_gradient(struct cctx* c, const char* s, int len, struct wgrad* 
                     else if (w_ieq(t, tl, "left")) left = 1;
                     else if (w_ieq(t, tl, "right")) right = 1;
                 }
-                if (top && right) g->angle = 45000;
-                else if (bottom && right) g->angle = 135000;
-                else if (bottom && left) g->angle = 225000;
-                else if (top && left) g->angle = 315000;
+                if (top && right) g->angle = -1000000;      // corner keywords: exact angle depends on the box, resolved at paint time
+                else if (bottom && right) g->angle = -1000001;
+                else if (bottom && left) g->angle = -1000003;
+                else if (top && left) g->angle = -1000002;
                 else if (top) g->angle = 0;
                 else if (right) g->angle = 90000;
                 else if (left) g->angle = 270000;
@@ -1536,6 +1717,50 @@ static int angle_of(const char* t, int tl, int32_t* out) {
     if (tl - u == 4 && t[u] == 'g' && t[u+1] == 'r' && t[u+2] == 'a' && t[u+3] == 'd') { *out = (int32_t)w_div64((int64_t)m * 9, 10); return 1; }
     if (tl - u == 4 && t[u] == 't' && t[u+1] == 'u' && t[u+2] == 'r' && t[u+3] == 'n') { *out = (int32_t)w_div64((int64_t)m * 36, 100); return 1; }
     return 0;
+}
+
+// css animation apply: shorthand "name dur ease infinite" or the longhands. Name = the first
+// identifier that is not a time/keyword; times = <n>s / <n>ms; "infinite"/N = iteration count.
+// Direction/fill/timing-function keywords are accepted and ignored (linear and ease both step
+// linearly here; the site's animations use linear and a 0.4 s ease).
+static void anim_apply(struct cctx* c, const char* s, int len, int shorthand, int prop) {
+    struct wstyle* st = c->s;
+    if (shorthand) { st->anim_name = 0; st->anim_dur = 0; st->anim_delay = 0; st->anim_iter = 1; }
+    int pos = 0;
+    const char* t; int tl;
+    while (cv_next(s, len, &pos, &t, &tl)) {
+        cv_trim(&t, &tl);
+        if (tl <= 0) continue;
+        // time?
+        int32_t m; int u;
+        if (cv_number(t, tl, &m, &u)) {
+            int ms = 0;
+            if (u < tl && t[u] == 'm' && w_lower((unsigned char)t[u+1]) == 's') ms = m;
+            else if (u < tl && w_lower((unsigned char)t[u]) == 's') ms = m;   // "1s" — cv_number keeps the integer part
+            else if (u == tl && shorthand) { st->anim_iter = (uint16_t)(m > 0 ? (m > 65000 ? 0 : m) : 0); continue; }   // bare number: iterations
+            else continue;
+            if (ms > 65000) ms = 65000;
+            if (st->anim_dur) st->anim_delay = (uint16_t)ms;
+            else st->anim_dur = (uint16_t)ms;
+            continue;
+        }
+        if (tl == 8 && w_ieq(t, tl, "infinite")) { st->anim_iter = 0; continue; }
+        // an identifier: the name unless it is a known non-name keyword
+        static const char* KW[] = { "linear", "ease", "ease-in", "ease-out", "ease-in-out",
+            "step-start", "step-end", "steps", "cubic-bezier", "normal", "alternate",
+            "reverse", "alternate-reverse", "none", "forwards", "backwards", "both",
+            "running", "paused", 0 };
+        int kw = 0;
+        for (int k = 0; KW[k]; k++) if (w_ieq(t, tl, KW[k])) { kw = 1; break; }
+        if (kw) continue;
+        if (shorthand || prop == P_ANIM_NAME) {
+            if (tl > 48) continue;
+            char low[49];
+            for (int k = 0; k < tl; k++) low[k] = (char)w_lower((unsigned char)t[k]);
+            int atom = watom_intern(&c->ss->d->atoms, low, tl);
+            if (atom > 0) st->anim_name = (uint16_t)atom;
+        }
+    }
 }
 
 static void transform(struct cctx* c, const char* s, int len) {
@@ -1834,6 +2059,34 @@ static int is_name_char_c(char c) {
 
 // Substitute var()/env() in s into out; returns 0 if a var is missing with
 // no fallback (declaration invalid at computed-value time).
+// a var() reference name may carry escapes (--\30 = "--0"); unescape into out
+// and return its length, or the raw length when there are no escapes. CSS Syntax
+// maps surrogate code points (and anything above U+10FFFF) to U+FFFD.
+static int var_name_unescape(const char* s, int len, char* out, int cap) {
+    int o = 0, esc = 0;
+    for (int i = 0; i < len && o < cap - 4; i++) {
+        if (s[i] == '\\' && i + 1 < len) {
+            esc = 1;
+            i++;
+            if (w_ishex((unsigned char)s[i])) {
+                uint32_t cp = 0;
+                int k = 0;
+                while (k < 6 && i < len && w_ishex((unsigned char)s[i])) { cp = cp * 16 + w_hexval((unsigned char)s[i]); i++; k++; }
+                if (i < len && w_isspace((unsigned char)s[i])) i++;
+                i--;
+                if (cp == 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) cp = 0xFFFD;
+                o += w_utf8_enc(cp, out + o);
+            } else {
+                out[o++] = s[i];
+            }
+        } else {
+            out[o++] = s[i];
+        }
+    }
+    out[o] = 0;
+    return esc ? o : -o;
+}
+
 static int var_subst(struct wstyleset* ss, const struct wcvars* vars, const char* s, int len,
                      struct wbuf* out, int depth) {
     if (depth > 12) return 0;
@@ -1859,18 +2112,34 @@ static int var_subst(struct wstyleset* ss, const struct wcvars* vars, const char
         }
         const char* nm = s + st; int nl = (comma >= 0 ? comma : j) - st;
         cv_trim(&nm, &nl);
-        const struct wcvar* v = isvar ? var_find(vars, nm, nl) : 0;
-        if (v && v->vlen > 0) {
-            if (!var_subst(ss, vars, ss->strpool.p + v->val, (int)v->vlen, out, depth + 1)) return 0;
-        } else if (comma >= 0) {
+        const struct wcvar* v = 0;
+        char ub[256];
+        int ul = var_name_unescape(nm, nl, ub, (int)sizeof ub);
+        if (isvar) v = ul > 0 ? var_find(vars, ub, ul) : var_find(vars, nm, nl);
+        int before = out->len, ok_out = 1;
+        if (v && !v->cyclic) {
+            if (v->vlen > 0) {
+                if (!var_subst(ss, vars, ss->strpool.p + v->val, (int)v->vlen, out, depth + 1)) ok_out = 0;
+            }
+            // vlen == 0: a defined empty value substitutes as nothing
+        } else if (comma >= 0) {          // undefined or cyclic: the fallback (if any) is used
             const char* fb = s + comma + 1; int fbl = j - comma - 1;
             cv_trim(&fb, &fbl);
-            if (!var_subst(ss, vars, fb, fbl, out, depth + 1)) return 0;
+            if (!var_subst(ss, vars, fb, fbl, out, depth + 1)) ok_out = 0;
         } else if (isenv) {
             wbuf_put(out, "0px", 3);
         } else {
-            return 0;
+            ok_out = 0;
         }
+        if (!ok_out) { out->len = before; return 0; }
+        // substitution preserves token boundaries: the substituted value is NOT
+        // re-lexed together with adjacent identifier characters (var(--a)var(--b)
+        // stays two idents — orange|red is not orangered, and var(--a)px is not a
+        // dimension). A space where the substituted text's last char meets an
+        // identifier char in the source keeps the tokens apart.
+        if (out->len > before && is_name_char_c(out->p[out->len - 1]) &&
+            j + 1 < len && is_name_char_c(s[j + 1]))
+            wbuf_putc(out, ' ');
         i = j + 1;
     }
     return 1;
@@ -1894,7 +2163,9 @@ static struct wcvars* vars_block(struct wstyleset* ss, struct wcvars* parent, in
 
 // ---- cascade --------------------------------------------------------------------------
 
-struct slot { const struct cdecl* d; const struct wsheet* sh; };
+// ord = position in cascade order (see remap_logical: a physical and a logical
+// declaration of the same side are only comparable through their source order).
+struct slot { const struct cdecl* d; const struct wsheet* sh; uint32_t ord; };
 
 static int match_cmp(const struct ruleref* a, const struct ruleref* b) {
     if (a->origin != b->origin) return a->origin < b->origin ? -1 : 1;
@@ -1972,12 +2243,13 @@ static void gather(struct wstyleset* ss, int el) {
 static void cascade(struct wstyleset* ss, int pe, struct slot* slots,
                     const struct cdecl** customs, const struct wsheet** custom_sh, int* ncustom,
                     int hint_first, int hint_count, int inl_first, int inl_count) {
-    for (int i = 0; i < P_COUNT; i++) slots[i].d = 0;
+    uint32_t seq = 0;
+    for (int i = 0; i < P_COUNT; i++) { slots[i].d = 0; slots[i].ord = 0; }
     *ncustom = 0;
     #define APPLY(dd, shp) do { \
         const struct cdecl* d_ = (dd); \
         if (d_->prop == P_CUSTOM) { if (*ncustom < CUSTOM_MAX) { customs[*ncustom] = d_; custom_sh[*ncustom] = (shp); (*ncustom)++; } } \
-        else if (d_->prop < P_COUNT) { slots[d_->prop].d = d_; slots[d_->prop].sh = (shp); } \
+        else if (d_->prop < P_COUNT) { slots[d_->prop].d = d_; slots[d_->prop].sh = (shp); slots[d_->prop].ord = ++seq; } \
     } while (0)
     for (int pass = 0; pass < 2; pass++) {
         int imp = pass;
@@ -2005,20 +2277,21 @@ static void cascade(struct wstyleset* ss, int pe, struct slot* slots,
                 if (d->important == imp) APPLY(d, rr->sh);
             }
         }
-        if (pe == PE_NONE)
+        if (pe == PE_NONE) {
             for (int k = 0; k < inl_count; k++) {
                 const struct cdecl* d = &ss->inl.decls[inl_first + k];
                 if (d->important == imp) APPLY(d, &ss->inl);
             }
-    }
-    for (int m = 0; m < ss->nmatch; m++) {
-        struct ruleref* rr = ss->match[m];
-        if (rr->origin != CSS_ORIGIN_UA) continue;
-        const struct crule* r = &rr->sh->rules[rr->rule];
-        if (r->pseudo != pe) continue;
-        for (int k = 0; k < r->ndecl; k++) {
-            const struct cdecl* d = &rr->sh->decls[r->decl + k];
-            if (d->important) APPLY(d, rr->sh);
+        }
+        for (int m = 0; m < ss->nmatch; m++) {
+            struct ruleref* rr = ss->match[m];
+            if (rr->origin != CSS_ORIGIN_UA) continue;
+            const struct crule* r = &rr->sh->rules[rr->rule];
+            if (r->pseudo != pe) continue;
+            for (int k = 0; k < r->ndecl; k++) {
+                const struct cdecl* d = &rr->sh->decls[r->decl + k];
+                if (d->important) APPLY(d, rr->sh);
+            }
         }
     }
     #undef APPLY
@@ -2271,7 +2544,7 @@ static void copy_prop(struct wstyle* dst, const struct wstyle* src, int p) {
     case P_FONT_WEIGHT: dst->font_weight = src->font_weight; break;
     case P_FONT_STYLE: dst->font_style = src->font_style; break;
     case P_FONT_VARIANT: dst->font_small_caps = src->font_small_caps; break;
-    case P_LINE_HEIGHT: dst->line_height = src->line_height; dst->lh_factor = src->lh_factor; break;
+    case P_LINE_HEIGHT: dst->line_height = src->line_height; dst->lh_factor = src->lh_factor; dst->lh_normal = src->lh_normal; break;
     case P_TEXT_ALIGN: dst->text_align = src->text_align; break;
     case P_TEXT_ALIGN_LAST: dst->text_align_last = src->text_align_last; break;
     case P_TAB_SIZE: dst->tab_size = src->tab_size; break;
@@ -2282,6 +2555,9 @@ static void copy_prop(struct wstyle* dst, const struct wstyle* src, int p) {
     case P_DECO_STYLE: dst->deco_style = src->deco_style; break;
     case P_TEXT_TRANSFORM: dst->text_transform = src->text_transform; break;
     case P_TEXT_INDENT: dst->text_indent = src->text_indent; break;
+    case P_CLIP_TOP: case P_CLIP_RIGHT: case P_CLIP_BOTTOM: case P_CLIP_LEFT:
+        dst->clip[p - P_CLIP_TOP] = src->clip[p - P_CLIP_TOP];
+        dst->clip_auto[p - P_CLIP_TOP] = src->clip_auto[p - P_CLIP_TOP]; break;
     case P_TEXT_OVERFLOW: dst->text_overflow_ellipsis = src->text_overflow_ellipsis; dst->text_overflow_str = src->text_overflow_str; dst->text_overflow_len = src->text_overflow_len; break;
     case P_LETTER_SPACING: dst->letter_spacing = src->letter_spacing; break;
     case P_WORD_SPACING: dst->word_spacing = src->word_spacing; break;
@@ -2324,12 +2600,15 @@ static void copy_prop(struct wstyle* dst, const struct wstyle* src, int p) {
     case P_ORDER: dst->order = src->order; break;
     case P_ROW_GAP: dst->row_gap = src->row_gap; break;
     case P_COLUMN_GAP: dst->column_gap = src->column_gap; break;
+    case P_FIT_TOL: dst->fit_tol = src->fit_tol; dst->fit_tol_set = src->fit_tol_set; break;
+    case P_GRID_LANES_PACK: dst->grid_auto_flow_dense = src->grid_auto_flow_dense; break;
     case P_GRID_TEMPLATE_COLUMNS: dst->grid_cols = src->grid_cols; dst->grid_cols_len = src->grid_cols_len; break;
     case P_GRID_TEMPLATE_ROWS: dst->grid_rows = src->grid_rows; dst->grid_rows_len = src->grid_rows_len; break;
     case P_GRID_TEMPLATE_AREAS: dst->grid_areas = src->grid_areas; dst->grid_areas_len = src->grid_areas_len; break;
     case P_GRID_AUTO_FLOW: dst->grid_auto_flow_col = src->grid_auto_flow_col; dst->grid_auto_flow_dense = src->grid_auto_flow_dense; break;
     case P_GRID_AUTO_COLUMNS: dst->grid_auto_cols = src->grid_auto_cols; dst->grid_auto_cols_len = src->grid_auto_cols_len; break;
     case P_GRID_AUTO_ROWS: dst->grid_auto_rows = src->grid_auto_rows; dst->grid_auto_rows_len = src->grid_auto_rows_len; break;
+    case P_GRID_LANES_DIR: dst->lanes_dir = src->lanes_dir; dst->lanes_dir_len = src->lanes_dir_len; break;
     case P_GRID_COLUMN_START: dst->gc_start = src->gc_start; break;
     case P_GRID_COLUMN_END: dst->gc_end = src->gc_end; break;
     case P_GRID_ROW_START: dst->gr_start = src->gr_start; dst->grid_area_name = src->grid_area_name; dst->grid_area_name_len = src->grid_area_name_len; break;
@@ -2350,6 +2629,9 @@ static void copy_prop(struct wstyle* dst, const struct wstyle* src, int p) {
         dst->tf_a = src->tf_a; dst->tf_b = src->tf_b; dst->tf_c = src->tf_c; dst->tf_d = src->tf_d; dst->tf_e = src->tf_e; dst->tf_f = src->tf_f;
         dst->tf_gen = src->tf_gen; dst->tf_decl = src->tf_decl; break;
     case P_TFO: dst->tfo_x = src->tfo_x; dst->tfo_y = src->tfo_y; dst->tfo_decl = src->tfo_decl; break;
+    case P_ANIM: case P_ANIM_NAME: case P_ANIM_DUR: case P_ANIM_DELAY: case P_ANIM_ITER:
+        dst->anim_name = src->anim_name; dst->anim_iter = src->anim_iter;
+        dst->anim_dur = src->anim_dur; dst->anim_delay = src->anim_delay; break;
     case P_TBOX: dst->tbox = src->tbox; break;
     case P_SCALE: dst->scale_x = src->scale_x; dst->scale_y = src->scale_y; break;
     case P_ASPECT_RATIO: dst->aspect_ratio = src->aspect_ratio; break;
@@ -2417,8 +2699,8 @@ static void apply_decl(struct cctx* c, int p, const struct cdecl* d) {
     switch (p) {
     case P_DISPLAY: if (d->kind == VK_KW) { s->display = (uint8_t)(d->a & 0xFF); s->webkit_box = (uint8_t)((d->a >> 8) & 1); } break;
     case P_POSITION: if (d->kind == VK_KW) s->position = (uint8_t)d->a; break;
-    case P_FLOAT: if (d->kind == VK_KW) s->float_ = (uint8_t)d->a; break;
-    case P_CLEAR: if (d->kind == VK_KW) s->clear = (uint8_t)d->a; break;
+    case P_FLOAT: if (d->kind == VK_KW) s->float_ = d->a == FL_LSTART ? (s->direction_rtl ? FL_RIGHT : FL_LEFT) : d->a == FL_LEND ? (s->direction_rtl ? FL_LEFT : FL_RIGHT) : (uint8_t)d->a; break;
+    case P_CLEAR: if (d->kind == VK_KW) s->clear = d->a == CLR_LSTART ? (s->direction_rtl ? CLR_RIGHT : CLR_LEFT) : d->a == CLR_LEND ? (s->direction_rtl ? CLR_LEFT : CLR_RIGHT) : (uint8_t)d->a; break;
     case P_MARGIN_TRIM: {
         raw = draw_of(c, d, &len);
         int bits = 0, pos = 0;
@@ -2508,8 +2790,11 @@ static void apply_decl(struct cctx* c, int p, const struct cdecl* d) {
                 bg_pos_one(c, "center", 6, 0); bg_pos_one(c, raw, len, 1);
             } else {
                 bg_pos_one(c, raw, len, 0);
+                // a single value leaves the second component as center
+                // (background-position: -0% = x:0%, y:center — CSS2/backgrounds 100/102/030...)
                 if (w_ieq(raw, len, "left") || w_ieq(raw, len, "right") || w_ieq(raw, len, "center"))
                     bg_pos_one(c, "center", 6, 1);
+                else { struct wlen* o = &c->s->bg_pos[1]; o->px = 0; o->pct = 5000; o->t = WL_LEN; }
             }
         }
         break;
@@ -2536,11 +2821,12 @@ static void apply_decl(struct cctx* c, int p, const struct cdecl* d) {
     case P_FONT_STYLE: if (d->kind == VK_KW) s->font_style = (uint8_t)d->a; break;
     case P_FONT_VARIANT: if (d->kind == VK_KW) s->font_small_caps = (uint8_t)d->a; break;
     case P_LINE_HEIGHT:
-        if (d->kind == VK_KW && d->a == 0) { s->line_height = 0; s->lh_factor = 0; }
-        else if (d->kind == VK_NUM) { s->lh_factor = d->a; s->line_height = w_muldiv(fs, d->a, 1000); }
+        if (d->kind == VK_KW && d->a == 0) { s->line_height = 0; s->lh_factor = 0; s->lh_normal = 1; }
+        else if (d->kind == VK_NUM) { s->lh_factor = d->a; s->line_height = w_muldiv(fs, d->a, 1000); s->lh_normal = 0; }
         else if (dlen(c, d, fs, &w) && w.t == WL_LEN) {
             s->lh_factor = 0;
             s->line_height = w.px + w_muldiv(fs, w.pct, 10000);
+            s->lh_normal = 0;
         }
         break;
     case P_TEXT_ALIGN:
@@ -2568,6 +2854,12 @@ static void apply_decl(struct cctx* c, int p, const struct cdecl* d) {
     case P_DECO_STYLE: if (d->kind == VK_KW) s->deco_style = (uint8_t)d->a; break;
     case P_TEXT_TRANSFORM: if (d->kind == VK_KW) s->text_transform = (uint8_t)d->a; break;
     case P_TEXT_INDENT: if (dlen(c, d, fs, &w)) s->text_indent = w; break;
+    case P_CLIP_TOP: case P_CLIP_RIGHT: case P_CLIP_BOTTOM: case P_CLIP_LEFT: {
+        int i = p - P_CLIP_TOP;
+        if (d->kind == VK_AUTO) { s->clip_auto[i] = 1; if (i == 0 && d->a) s->clip[0] = -1; }
+        else if (d->kind == VK_LEN) { s->clip[i] = unit_lu(c, d->a, d->unit, fs); s->clip_auto[i] = 0; }
+        break;
+    }
     case P_TEXT_OVERFLOW: {
         // clip | ellipsis | <string>, optionally two of them (left right): the end side is the last one
         raw = draw_of(c, d, &len);
@@ -2697,8 +2989,16 @@ static void apply_decl(struct cctx* c, int p, const struct cdecl* d) {
         if (d->kind == VK_KW || d->kind == VK_AUTO) s->column_gap = wl_px(0);
         else if (dlen(c, d, fs, &w)) s->column_gap = w;
         break;
+    case P_FIT_TOL:
+        if (dlen(c, d, fs, &w) && w.t == WL_LEN && w.pct == 0) { s->fit_tol = w.px; s->fit_tol_set = 1; }
+        break;
+    case P_GRID_LANES_PACK:
+        raw = draw_of(c, d, &len);
+        cv_trim(&raw, &len);
+        if (w_ieq(raw, len, "dense")) s->grid_auto_flow_dense = 1;
+        break;
     case P_GRID_TEMPLATE_COLUMNS: case P_GRID_TEMPLATE_ROWS: case P_GRID_TEMPLATE_AREAS:
-    case P_GRID_AUTO_COLUMNS: case P_GRID_AUTO_ROWS: {
+    case P_GRID_AUTO_COLUMNS: case P_GRID_AUTO_ROWS: case P_GRID_LANES_DIR: {
         raw = draw_of(c, d, &len);
         cv_trim(&raw, &len);
         int32_t ref = (len && !w_ieq(raw, len, "none") && !w_ieq(raw, len, "auto")) ? str_intern(c->ss, raw, len) : 0;
@@ -2707,6 +3007,7 @@ static void apply_decl(struct cctx* c, int p, const struct cdecl* d) {
         else if (p == P_GRID_TEMPLATE_ROWS) { s->grid_rows = ref; s->grid_rows_len = rl; }
         else if (p == P_GRID_TEMPLATE_AREAS) { s->grid_areas = ref; s->grid_areas_len = rl; }
         else if (p == P_GRID_AUTO_COLUMNS) { s->grid_auto_cols = ref; s->grid_auto_cols_len = rl; }
+        else if (p == P_GRID_LANES_DIR) { s->lanes_dir = ref; s->lanes_dir_len = rl; }
         else { s->grid_auto_rows = ref; s->grid_auto_rows_len = rl; }
         break;
     }
@@ -2743,6 +3044,10 @@ static void apply_decl(struct cctx* c, int p, const struct cdecl* d) {
     case P_CTR_SET: raw = draw_of(c, d, &len); ctr_text(c, raw, len, &s->ctr_set, &s->ctr_set_len); break;
     case P_BOX_SHADOW: raw = draw_of(c, d, &len); box_shadow(c, raw, len); break;
     case P_TRANSFORM: raw = draw_of(c, d, &len); transform(c, raw, len); break;
+    case P_ANIM: case P_ANIM_NAME: case P_ANIM_DUR: case P_ANIM_DELAY: case P_ANIM_ITER:
+        raw = draw_of(c, d, &len);
+        anim_apply(c, raw, len, d->prop == P_ANIM, d->prop);
+        break;
     case P_SCALE: {
         raw = draw_of(c, d, &len);
         cv_trim(&raw, &len);
@@ -2764,25 +3069,35 @@ static void apply_decl(struct cctx* c, int p, const struct cdecl* d) {
     }
     case P_TFO: {
         // transform-origin: [left|center|right|<len-percentage>] [top|center|bottom|<len-percentage>]
+        // keywords are axis-bound: left/right set x, top/bottom set y (with
+        // one keyword the missing axis is center)
         raw = draw_of(c, d, &len);
         int q = 0; const char* t; int tl;
-        struct wlen v[2]; int nv = 0;
-        while (nv < 2 && cv_next(raw, len, &q, &t, &tl)) {
+        struct wlen vx = wl_px(0), vy = wl_px(0);
+        vx.pct = 5000; vy.pct = 5000;
+        int gotx = 0, goty = 0;
+        while ((!gotx || !goty) && cv_next(raw, len, &q, &t, &tl)) {
             struct wlen w = wl_px(0);
             int32_t m; int u;
-            if (w_ieq(t, tl, "left") || w_ieq(t, tl, "top")) { }
-            else if (w_ieq(t, tl, "right") || w_ieq(t, tl, "bottom")) w.pct = 10000;
-            else if (w_ieq(t, tl, "center")) w.pct = 5000;
+            int axis = 0;   // 1 = x, 2 = y
+            if (w_ieq(t, tl, "left")) { axis = 1; }
+            else if (w_ieq(t, tl, "right")) { axis = 1; w.pct = 10000; }
+            else if (w_ieq(t, tl, "top")) { axis = 2; }
+            else if (w_ieq(t, tl, "bottom")) { axis = 2; w.pct = 10000; }
+            else if (w_ieq(t, tl, "center")) { axis = gotx ? 2 : 1; w.pct = 5000; }
             else if (cv_number(t, tl, &m, &u)) {
                 if (u < tl && t[u] == '%') { w.px = 0; w.pct = m / 10; }
                 else { int un = u < tl ? cv_unit(t + u, tl - u) : U_PX; w = wl_px(unit_lu(c, m, un < 0 ? U_PX : un, s->font_size)); }
+                axis = gotx ? 2 : 1;   // first bare length = x, second = y
             } else break;
-            v[nv++] = w;
+            if (axis == 1 && !gotx) { vx = w; gotx = 1; }
+            else if (axis == 2 && !goty) { vy = w; goty = 1; }
+            else break;
         }
-        if (nv >= 1) {
-            s->tfo_x = v[0];
-            if (nv >= 2) s->tfo_y = v[1];
-            else { s->tfo_y = wl_px(0); s->tfo_y.pct = 500; }
+        if (gotx || goty) {
+            if (!gotx) { vx.pct = 5000; vx.px = 0; }
+            s->tfo_x = vx;
+            s->tfo_y = vy;
             s->tfo_decl = 1;
         }
         break;
@@ -3135,7 +3450,7 @@ static int32_t intern_style(struct wstyleset* ss, const struct wstyle* s) {
 
 static int is_atomic_or_abs(const struct wstyle* s) {
     return s->display == D_INLINE_BLOCK || s->display == D_INLINE_FLEX ||
-           s->display == D_INLINE_GRID || s->display == D_INLINE_TABLE ||
+           s->display == D_INLINE_GRID || s->display == D_INLINE_TABLE || s->display == D_INLINE_LANES ||
            s->float_ != FL_NONE || s->position == POS_ABSOLUTE || s->position == POS_FIXED;
 }
 
@@ -3148,6 +3463,7 @@ static uint8_t blockify(uint8_t d) {
     case D_INLINE_FLEX: return D_FLEX;
     case D_INLINE_GRID: return D_GRID;
     case D_INLINE_TABLE: return D_TABLE;
+    case D_INLINE_LANES: return D_LANES;
     }
     return d;
 }
@@ -3155,7 +3471,10 @@ static uint8_t blockify(uint8_t d) {
 // Compute the style of element el (pe = PE_NONE) or one of its
 // pseudo-elements. parent: the parent's computed style. Returns style index.
 // Move the declarations of logical properties (inline-size, margin-inline-start, ...) to the physical slots they stand for in
-// writing mode wm / direction rtl. The logical declaration wins over a physical one of the same side (source order is not kept).
+// writing mode wm / direction rtl. A logical property and the physical one it maps to are distinct properties in the cascade,
+// so when both name the same side the one later in cascade order wins (css-writing-modes): `#q{margin-block-start:9px}
+// #q{margin-top:1px}` leaves 1px, the reverse leaves 9px: the UA rule `p{margin-block-start:1em}` must not beat a page's
+// `p{margin-top:4px}` just because it is logical.
 static void remap_logical(struct slot* slots, int wm, int rtl) {
     // physical sides: 0 top 1 right 2 bottom 3 left
     int bs, be, is, ie;
@@ -3178,9 +3497,16 @@ static void remap_logical(struct slot* slots, int wm, int rtl) {
     };
     for (unsigned i = 0; i < sizeof mv / sizeof mv[0]; i++) {
         if (!slots[mv[i].from].d) continue;
+        if (slots[mv[i].to].d && slots[mv[i].to].ord > slots[mv[i].from].ord) { // later physical: it wins this side
+            slots[mv[i].from].d = 0;
+            slots[mv[i].from].ord = 0;
+            continue;
+        }
         slots[mv[i].to] = slots[mv[i].from];
         slots[mv[i].from].d = 0;
+        slots[mv[i].from].ord = 0;
     }
+    // (logical float/clear resolve in apply_decl against the element direction)
 }
 
 static int32_t compute_one(struct wstyleset* ss, int el, int pe, const struct wstyle* parent,
@@ -3228,6 +3554,7 @@ static int32_t compute_one(struct wstyleset* ss, int el, int pe, const struct ws
                 cv->nlen = d->namelen;
                 cv->val = (uint32_t)(r - 1);
                 cv->vlen = (uint32_t)vl;
+                cv->cyclic = 0;
             }
             for (int i = 0; i < ncustom; i++) {
                 if (!pend[i]) continue;
@@ -3243,6 +3570,32 @@ static int32_t compute_one(struct wstyleset* ss, int el, int pe, const struct ws
                     int32_t r = str_intern(ss, sb.p ? sb.p : "", sb.len);
                     cv->val = (uint32_t)(r - 1);
                     cv->vlen = (uint32_t)sb.len;
+                    for (int k = 0; k + 4 <= vl && !cv->cyclic; k++) {
+                        if (!w_ieq_prefix(raw + k, vl - k, "var(") || (k > 0 && is_name_char_c(raw[k - 1]))) continue;
+                        int st = k + 4, de = 1, m = st;
+                        while (m < vl && de) {
+                            if (raw[m] == '(') de++;
+                            else if (raw[m] == ')') { if (--de == 0) break; }
+                            m++;
+                        }
+                        const char* rn = raw + st; int rnl = m - st;
+                        {
+                            int d4 = 0;
+                            for (int q = st; q < m; q++) {
+                                if (raw[q] == '(') d4++;
+                                else if (raw[q] == ')') d4--;
+                                else if (raw[q] == ',' && !d4) { rnl = q - st; break; }
+                            }
+                        }
+                        cv_trim(&rn, &rnl);
+                        char ub[256];
+                        int ul = var_name_unescape(rn, rnl, ub, (int)sizeof ub);
+                        if (ul < 0) ul = -ul;
+                        if (ul > 0 && ul == (int)cv->nlen && w_ieq_n(ub, ss->strpool.p + cv->name, ul)) cv->cyclic = 1;
+                    }
+                } else {
+                    cv->vlen = 0;
+                    cv->cyclic = 1;              // a failed substitution leaves the property invalid
                 }
                 wbuf_free(&sb);
                 w_free(raw);
@@ -3319,6 +3672,10 @@ static int32_t compute_one(struct wstyleset* ss, int el, int pe, const struct ws
         s.color_set = (slots[P_COLOR].d->kind == VK_KW && slots[P_COLOR].d->a == KW_INHERIT) ? 2 : 1;
         apply_decl(&c, P_COLOR, slots[P_COLOR].d);
     }
+    // writing-mode / text-orientation before every length-bearing property: the
+    // ch unit (and the lh unit) depend on the upright vertical advance
+    if (slots[P_WM].d) { c.sh = slots[P_WM].sh; apply_decl(&c, P_WM, slots[P_WM].d); }
+    if (slots[P_TOR].d) { c.sh = slots[P_TOR].sh; apply_decl(&c, P_TOR, slots[P_TOR].d); }
     // line-height before the lengths: the lh unit is the element's own line height
     if (slots[P_LINE_HEIGHT].d) { c.sh = slots[P_LINE_HEIGHT].sh; apply_decl(&c, P_LINE_HEIGHT, slots[P_LINE_HEIGHT].d); }
     {
@@ -3331,7 +3688,7 @@ static int32_t compute_one(struct wstyleset* ss, int el, int pe, const struct ws
         remap_logical(slots, wm, rtl);
     }
     for (int p = 1; p < P_COUNT; p++) {
-        if (p == P_FONT_SIZE || p == P_FONT_FAMILY || p == P_COLOR || p == P_LINE_HEIGHT) continue;
+        if (p == P_FONT_SIZE || p == P_FONT_FAMILY || p == P_COLOR || p == P_LINE_HEIGHT || p == P_WM || p == P_TOR) continue;
         if (!slots[p].d) continue;
         c.sh = slots[p].sh;
         apply_decl(&c, p, slots[p].d);
@@ -3483,6 +3840,7 @@ void css_compute_all(struct wstyleset* ss, int vw, int vh) {
             int32_t si = compute_one(ss, node, PE_NONE, &pcopy, rs, hf, hc, inf, inc);
             if (si < 0) { node = wdom_next(d, node, 0); continue; }
             ss->node_style[node] = si;
+            if (ss->styles[si].anim_name) anim_record(ss, node, &ss->styles[si], (uint32_t)wjs_now());
             if (d->n[node].parent == 0) root_idx = si;
             struct wstyle me;
             memcpy(&me, &ss->styles[si], sizeof me);

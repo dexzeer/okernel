@@ -3,6 +3,7 @@
 #include "wdom.h"
 #include "css.h"
 #include "layout.h"
+#include "lay_int.h"
 #include "paint.h"
 #include "image.h"
 #include "wurl.h"
@@ -85,6 +86,7 @@ struct wdoc {
     int images_dirty;       // image sources changed: rescan
     int last_forced_ms;     // layout forced by a script (throttle)
     int last_layout_ms;     // cost of the last layout pass
+    uint32_t anim_last;     // last css-animation tick (wdoc_anim_step)
     int forced_budget;      // ms of script-forced layout still allowed (refills with time, see script_layout_ex)
     int forced_budget_t;    // when it was last refilled
     // parsed stylesheets by content: the set is rebuilt whenever a script touches a <style>/<link> element, and parsing
@@ -96,6 +98,7 @@ struct wdoc {
     char* ablock_css;
     int ablock_dirty;
     int ablock_ms;
+    unsigned char updating;   // a wdoc_update pass is on the stack (reentrancy guard)
 };
 
 // ---- data: URLs --------------------------------------------------------------------
@@ -231,8 +234,8 @@ static int svg_to_image(const char* bytes, int len, int* W, int* H, uint32_t** o
         if (k == 4) { vw = v[2] / 1000; vh = v[3] / 1000; }
     }
     if (w <= 0 && h <= 0) { w = vw > 0 ? vw : 300; h = vh > 0 ? vh : 150; }
-    else if (w <= 0) w = (vw > 0 && vh > 0) ? h * vw / vh : h;
-    else if (h <= 0) h = (vw > 0 && vh > 0) ? w * vh / vw : w;
+    else if (w <= 0) w = (vw > 0 && vh > 0) ? h * vw / vh : 300;
+    else if (h <= 0) h = (vw > 0 && vh > 0) ? w * vh / vw : 150;
     // render small icons at 2x for crisper downscaling, cap large ones
     int scale = (w < 128 && h < 128) ? 2 : 1;
     int RW = w * scale, RH = h * scale;
@@ -528,8 +531,8 @@ void wdoc_set_frame_name(struct wdoc* d, const char* name) {
 }
 const char* wdoc_frame_name(struct wdoc* d) { return d ? d->frame_name : ""; }
 
-static void doc_clear(struct wdoc* d) {
-    if (d->js) wjs_free(d->js);   // first: it holds references into the DOM
+static int doc_clear(struct wdoc* d) {
+    if (d->js && !wjs_free(d->js)) return 0;   // deferred: the realm's slice is mid-run; the DOM it references must stay too
     d->js = 0;
     if (d->L) wlay_free(d->L);
     if (d->ss) css_set_free(d->ss);
@@ -553,6 +556,7 @@ static void doc_clear(struct wdoc* d) {
     d->nimg = d->capimg = d->nres = d->capres = d->nsheet = d->capsheet = d->node_img_cap = 0;
     d->styles_dirty = d->images_dirty = 0;
     d->focus = -1;
+    return 1;
 }
 
 // CSS request: reuse a fetched sheet (stylesheet rebuilds), retarget a
@@ -602,7 +606,13 @@ static void css_request(struct wdoc* d, const char* url, int32_t order, const ch
 void wdoc_free(struct wdoc* d) {
     if (d) wpaint_cache_free(&d->pc);
     if (!d) return;
-    doc_clear(d);
+    if (!doc_clear(d)) {
+#if defined(KERNEL) && KERNEL
+        { extern void serial_printf(const char* fmt, ...); extern unsigned long tick_count;
+          serial_printf("[wdoc] teardown deferred (realm mid-run) tick=%lu\n", tick_count); }
+#endif
+        return;   // the whole document struct stays allocated; nothing points at it any more
+    }
     w_free(d);
 }
 
@@ -832,7 +842,13 @@ static void rebuild_styles(struct wdoc* d) {
 }
 
 int wdoc_load(struct wdoc* d, const char* url, const char* html, int len, const char* charset) {
-    doc_clear(d);
+    if (!doc_clear(d)) {
+#if defined(KERNEL) && KERNEL
+        { extern void serial_printf(const char* fmt, ...); extern unsigned long tick_count;
+          serial_printf("[wdoc] load deferred (old realm mid-run) tick=%lu\n", tick_count); }
+#endif
+        return -1;   // the old realm owns this document until its task ends: this load is dropped
+    }
     int n = (int)strlen(url);
     if (n > (int)sizeof d->url - 1) n = (int)sizeof d->url - 1;
     memcpy(d->url, url, n);
@@ -1025,6 +1041,12 @@ void wdoc_fetch_done2(struct wdoc* d, int id, const char* bytes, int len, const 
 }
 
 void wdoc_set_viewport(struct wdoc* d, int w, int h) {
+#if defined(KERNEL) && KERNEL
+    {   // TEMP probe (hypothesis: a frame's paint sets the PARENT doc's viewport, collapsing it to 300px)
+        static int vp_gate;
+        if (!vp_gate || w != d->vw) { w_log("[vp] doc=%p vw=%d->%d vh=%d->%d\n", (void*)d, d->vw, w, d->vh, h); vp_gate = 1; }
+    }
+#endif
     if (w != d->vw) { d->style_dirty = 1; d->layout_dirty = 1; }
     if (h != d->vh) { d->style_dirty = 1; d->layout_dirty = 1; }
     d->vw = w;
@@ -1035,6 +1057,18 @@ void wdoc_invalidate(struct wdoc* d) { d->style_dirty = 1; d->layout_dirty = 1; 
 
 int wdoc_update(struct wdoc* d) {
     if (!d->d) return 0;
+    // Reentrancy guard: an engine pump during a long pass (W_PROGRESS inside a style
+    // or layout loop) can run a script whose getBoundingClientRect forces a nested
+    // update on the SAME document. The nested pass would free the var blocks and the
+    // layout the outer pass is still walking (var_find page fault on YouTube). Skip
+    // the nested work and leave the dirty flags set so the outer pass is repeated.
+    if (d->updating) { d->style_dirty = 1; d->layout_dirty = 1; return 0; }
+    d->updating = 1;
+    // css animation clock: advance it on every update (any caller); a running animation
+    // re-emits the DL so the interpolated overlay reaches the painter
+    if (d->ss && css_anim_active(d->ss, (uint32_t)wjs_now())) {
+        d->layout_dirty = 1;
+    }
     // pending adblock re-collection: rebuild the sheet set with fresh hide
     // rules (throttled; rebuild_styles re-attaches ours)
     if (d->ablock_dirty && ablock_ready() && wjs_now() - d->ablock_ms >= 200) {
@@ -1044,8 +1078,8 @@ int wdoc_update(struct wdoc* d) {
     int t0 = wjs_now(), rebuilt = d->styles_dirty;
     if (d->styles_dirty) { d->styles_dirty = 0; rebuild_styles(d); }
     if (d->images_dirty) { d->images_dirty = 0; collect_images(d); }
-    if (!d->ss) return 0;
-    if (!d->style_dirty && !d->layout_dirty && d->L) return 0;
+    if (!d->ss) { d->updating = 0; return 0; }
+    if (!d->style_dirty && !d->layout_dirty && d->L) { d->updating = 0; return 0; }
     int t1 = wjs_now(), restyled = d->style_dirty;
     if (d->style_dirty) css_compute_all(d->ss, d->vw, d->vh);
     int t2 = wjs_now();
@@ -1056,6 +1090,7 @@ int wdoc_update(struct wdoc* d) {
     if (t3 - t0 >= 100)
         w_log("[wdoc] update %dms: sheets%s %dms, style%s %dms, layout %dms (%d nodes)\n", t3 - t0, rebuilt ? " REBUILT" : "", t1 - t0,
               restyled ? " recomputed" : "", t2 - t1, t3 - t2, d->d->nn);
+    d->updating = 0;
     d->style_dirty = 0;
     d->layout_dirty = 0;
     return 1;
@@ -1083,6 +1118,19 @@ void wdoc_paint_stale(struct wdoc* d, struct wsurf* s, int scroll_y) {
 
 long wdoc_last_painted_px;
 void wdoc_paint_invalidate(struct wdoc* d) { if (d) d->pc.valid = 0; }     // the surface was cleared or changed behind the painter's back
+
+// css animation clock: 1 = an animation is running (the caller renders). The DL is rebuilt
+// at ~25 Hz so the interpolated overlay (opacity / translate / border-arc shift) reaches the
+// painter; between ticks nothing changes and the main loop may halt as usual.
+int wdoc_anim_step(struct wdoc* d) {
+    if (!d || !d->ss) return 0;
+    uint32_t now = (uint32_t)wjs_now();
+    if (!css_anim_active(d->ss, now)) return 0;
+    if (now - d->anim_last < 40) return 1;
+    d->anim_last = now;
+    d->layout_dirty = 1;
+    return 1;
+}
 int wdoc_paint_check;       // 1 = after every damage-based repaint also paint everything and compare (reports [paint] MISMATCH)
 
 void wdoc_paint(struct wdoc* d, struct wsurf* s, int scroll_y) {
@@ -1499,14 +1547,34 @@ int wdoc_video_dest(struct wdoc* d, int node, int* x, int* y, int* w, int* h, in
     if (!d->L) return 0;           // the layout that exists: a stale position is fine (the next render fixes it), a forced relayout per video frame is not
     const struct ditem* it;
     int n = wlay_items(d->L, &it);
+    int ndi = 0;
     for (int i = 0; i < n; i++) {
-        if (it[i].kind != DI_IMAGE || it[i].a != slot) continue;
+        if (it[i].kind != DI_IMAGE) continue;
+        ndi++;
+        if (it[i].a != slot) continue;
         *x = LU_ROUND(it[i].x);
         *y = LU_ROUND(it[i].y);
         *w = LU_ROUND(it[i].x + it[i].w) - *x;
         *h = LU_ROUND(it[i].y + it[i].h) - *y;
         *fixed = it[i].fixed;
         return 1;
+    }
+    w_log("[vdest] MISS node=%d imgslot=%d ext=%d items=%d DI_IMAGE=%d (need a=%d)\n",
+          node, slot, d->img[slot].ext, n, ndi, slot);
+    {
+        int bx = (node >= 0 && node < d->L->node_box_n) ? d->L->node_box[node] : -1;
+        if (bx >= 0 && bx < d->L->nb) {
+            const struct lbox* bb = &d->L->b[bx];
+            int sl2 = 0;
+            const char* sa = wdom_attr(d->d, node, A_style, &sl2);
+            char sb[200];
+            int sn = 0;
+            for (const char* q = sa; q && *q && sn < (int)sizeof sb - 1; q++) sb[sn++] = *q;
+            sb[sn] = 0;
+            w_log("[vdest]   box=%d img=%d w=%d h=%d kind=%d rk=%d vis=%d disp=%d pos=%d style=[%s]\n", bx, bb->img, (int)(bb->w >> 6), (int)(bb->h >> 6), bb->kind, bb->rk, bb->pst ? (int)bb->pst->visibility : -9, bb->st ? (int)bb->st->display : -1, bb->st ? (int)bb->st->position : -1, sb);
+        } else {
+            w_log("[vdest]   box=%d (node not in layout)\n", bx);
+        }
     }
     return 0;
 }
@@ -1530,10 +1598,20 @@ int wdoc_img_info(struct wdoc* d, int node, int* w, int* h, int* state) {
 // The topmost element at a viewport point: of everything whose box contains it, the one painted last (the layout records the
 // paint order, so z-index, positioned layers and floats count; DOM order only breaks ties). Boxes inside a fixed subtree are
 // in viewport coordinates. pointer-events:none and visibility:hidden elements are transparent to the pointer.
+static int hit_force_next;   // click routing: the next hit test must lay out fresh (the challenge DOM mutates
+                             // constantly; a budget-throttled stale layout answers a click against boxes that
+                             // no longer exist, and the click is lost). One-shot, cleared by the first hit test.
+void wdoc_hit_set_force(int f) { hit_force_next = f; }
+
 int wdoc_hit_element(struct wdoc* d, int x, int y) {
-    if (!script_layout(d)) return -1;
+    int f = hit_force_next;
+    hit_force_next = 0;
+    if (!script_layout_ex(d, f)) {   // TEMP probe: why the frame click misses
+        w_log("[hitelem] nolayout force=%d L=%d sd=%d ld=%d\n", f, d->L != 0, d->style_dirty, d->layout_dirty);
+        return -1;
+    }
     struct wdom* dom = d->d;
-    int best = -1, best_rank = -1;
+    int best = -1, best_rank = -1, ncand = 0;
     for (int el = dom->n[0].first; el >= 0; el = wdom_next(dom, el, 0)) {
         if (dom->n[el].type != WN_ELEM) continue;
         int32_t rx, ry, rw, rh;
@@ -1543,9 +1621,17 @@ int wdoc_hit_element(struct wdoc* d, int x, int y) {
         int32_t X = PX(x), Y = PX(fixed ? y : y + d->scroll_y);
         if (X < rx || X >= rx + rw || Y < ry || Y >= ry + rh) continue;
         const struct wstyle* st = d->ss ? css_style_of(d->ss, el) : 0;
-        if (st && (st->pointer_events_none || st->visibility != 0)) continue;
+        w_log("[hit] cand el=%d tag=%d vis=%d pe=%d rank=%d rect=%d,%d %dx%d pt=%d,%d\n", el, dom->n[el].tag, st ? (int)st->visibility : -9, st ? (int)st->pointer_events_none : -9, rank, (int)(rx >> 6), (int)(ry >> 6), (int)(rw >> 6), (int)(rh >> 6), (int)(X >> 6), (int)(Y >> 6));
+        if (st && (st->pointer_events_none || st->visibility != 0)) {
+#if 1
+            w_log("[hit] skip el=%d pe=%d vis=%d rect=%d,%d %dx%d tag=%d\n", el, st->pointer_events_none, (int)st->visibility, (int)(rx >> 6), (int)(ry >> 6), (int)(rw >> 6), (int)(rh >> 6), dom->n[el].tag);
+#endif
+            continue;
+        }
         if (rank >= best_rank) { best = el; best_rank = rank; }
+        ncand++;
     }
+    if (best < 0) w_log("[hitelem] miss pt=%d,%d ncand=%d nn=%d scroll=%d\n", x, y, ncand, dom->nn, (int)d->scroll_y);   // TEMP probe
     return best;
 }
 
@@ -1577,6 +1663,48 @@ int wdoc_set_view(struct wdoc* d, int y0, int y1) {
         if (bot >= y0 && top <= y1) { d->res[r].near_ = 1; woke++; }
     }
     return woke;
+}
+
+// temporary debug: what a document's layout looks like from the click router's point of view
+void wdoc_docstat(struct wdoc* d) {
+    if (!d) { w_log("[docstat] no doc\n"); return; }
+    int elems = 0, with_rect = 0, iframes = 0;
+    int32_t rx, ry, rw, rh;
+    if (d->d) {
+        for (int el = d->d->n[0].first; el >= 0; el = wdom_next(d->d, el, 0)) {
+            if (d->d->n[el].type != WN_ELEM) continue;
+            elems++;
+            if (d->L && wlay_node_rect(d->L, el, &rx, &ry, &rw, &rh)) {
+                with_rect++;
+                int t = d->d->n[el].tag;
+                if (wdom_is(d->d, el, T_iframe)) {
+                    iframes++;
+                    w_log("[docstat] iframe el=%d rect=%d,%d %dx%d\n", el, (int)(rx >> 6), (int)(ry >> 6), (int)(rw >> 6), (int)(rh >> 6));
+                } else if (rx >= 0 && rx < PX(320) && ry >= 0 && ry < PX(160)) {
+                    const struct wstyle* st = d->ss ? css_style_of(d->ss, el) : 0;
+                    int nl = 0;
+                    const char* tn = wdom_tag_name(d->d, el, &nl);
+                    char tn2[24];
+                    int tn3 = 0;
+                    for (const char* w = tn; w && *w && tn3 < 20; w++) tn2[tn3++] = *w;
+                    tn2[tn3] = 0;
+                    w_log("[docstat] inarea el=%d <%s> rect=%d,%d %dx%d vis=%d pe=%d disp=%d\n", el, tn2, (int)(rx >> 6), (int)(ry >> 6), (int)(rw >> 6), (int)(rh >> 6), st ? (int)st->visibility : -9, st ? (int)st->pointer_events_none : -9, st ? (int)st->display : -1);
+                } else if (iframes < 24) {   // TEMP probe: out-of-area elements (the checkbox input may be display:none)
+                    const struct wstyle* st = d->ss ? css_style_of(d->ss, el) : 0;
+                    int nl = 0;
+                    const char* tn = wdom_tag_name(d->d, el, &nl);
+                    char tn2[24];
+                    int tn3 = 0;
+                    for (const char* w = tn; w && *w && tn3 < 20; w++) tn2[tn3++] = *w;
+                    tn2[tn3] = 0;
+                    if (d->d->n[el].tag == 62 || d->d->n[el].tag == 65 || d->d->n[el].tag == 70 || st)   // iframes, inputs, labels, styled
+                        w_log("[docstat] outarea el=%d <%s> rect=%d,%d %dx%d vis=%d pe=%d disp=%d\n", el, tn2, (int)(rx >> 6), (int)(ry >> 6), (int)(rw >> 6), (int)(rh >> 6), st ? (int)st->visibility : -9, st ? (int)st->pointer_events_none : -9, st ? (int)st->display : -1);
+                }
+            }
+        }
+    }
+    w_log("[docstat] elems=%d with_rect=%d iframes=%d boxes=%d style_dirty=%d layout_dirty=%d scroll=%d\n",
+          elems, with_rect, iframes, d->L ? d->L->nb : -1, d->style_dirty, d->layout_dirty, (int)d->scroll_y);
 }
 
 #if !(defined(KERNEL) && KERNEL)

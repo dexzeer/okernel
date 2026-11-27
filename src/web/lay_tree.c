@@ -91,6 +91,7 @@ static int is_table_part(const struct lbox* b) {
 }
 
 // Fix the children of block container bi.
+static void fixup(struct wlayout* L, int bi);
 static void fixup_flow(struct wlayout* L, int bi) {
     int* ch;
     int n = children_of(L, bi, &ch);
@@ -100,6 +101,7 @@ static void fixup_flow(struct wlayout* L, int bi) {
         struct lbox* c = &L->b[ch[i]];
         if (is_table_part(c)) any_tpart = 1;
         else if (is_block_level(c)) any_block = 1;
+        else if (c->flags & BF_FLOAT) any_block = 1;   // floats are block-level: a float beside inline content is not a pure IFC
         else if (is_inline_level(c) && !collapsible_ws_text(L, ch[i])) any_inline = 1;
     }
     if (any_tpart) {
@@ -135,10 +137,12 @@ static void fixup_flow(struct wlayout* L, int bi) {
     clear_children(L, bi);
     for (int i = 0; i < n;) {
         struct lbox* c = &L->b[ch[i]];
-        if (is_block_level(c) || is_table_part(c)) { lb_append(L, bi, ch[i]); i++; continue; }
-        // collect a run of non-block children
+        if (is_block_level(c) || is_table_part(c) || (c->flags & BF_FLOAT)) { lb_append(L, bi, ch[i]); i++; continue; }
+        // collect a run of non-block children (floats break the run: they stay
+        // direct children, positioned by the parent's float context)
         int j = i, real = 0;
-        while (j < n && !is_block_level(&L->b[ch[j]]) && !is_table_part(&L->b[ch[j]])) {
+        while (j < n && !is_block_level(&L->b[ch[j]]) && !is_table_part(&L->b[ch[j]]) &&
+               !(L->b[ch[j]].flags & BF_FLOAT)) {
             if (is_inline_level(&L->b[ch[j]]) && !collapsible_ws_text(L, ch[j])) real = 1;
             j++;
         }
@@ -158,8 +162,9 @@ static void fixup_flow(struct wlayout* L, int bi) {
 }
 
 // flex/grid containers: every in-flow child is an item; text runs become
-// anonymous block items
-static void fixup_items(struct wlayout* L, int bi) {
+// anonymous block items. For lanes the element children are blockified
+// individually (CSS blockification of lane items).
+static void fixup_items(struct wlayout* L, int bi, int blockify) {
     int* ch;
     int n = children_of(L, bi, &ch);
     if (!n) return;
@@ -179,6 +184,41 @@ static void fixup_items(struct wlayout* L, int bi) {
                L->b[ch[j]].kind != LB_REPLACED) {
             if (!collapsible_ws_text(L, ch[j])) real = 1;
             j++;
+        }
+        if (blockify) {
+            // blockify each element child; bundle only the text runs
+            int k = i;
+            while (k < j) {
+                struct lbox* c2 = &L->b[ch[k]];
+                if (c2->kind != LB_TEXT || !collapsible_ws_text(L, ch[k])) {
+                    if (c2->kind == LB_TEXT) {
+                        // text run: wrap in an anonymous block item
+                        int j2 = k;
+                        int real2 = 0;
+                        while (j2 < j && L->b[ch[j2]].kind == LB_TEXT) {
+                            if (!collapsible_ws_text(L, ch[j2])) real2 = 1;
+                            j2++;
+                        }
+                        if (real2) {
+                            int a = anon_block(L, bi, FC_FLOW);
+                            if (a >= 0) {
+                                L->b[a].flags |= BF_IFC;
+                                for (int m = k; m < j2; m++) lb_append(L, a, ch[m]);
+                                lb_append(L, bi, a);
+                            }
+                        }
+                        k = j2;
+                        continue;
+                    }
+                    c2->flags &= ~(BF_INLINE_LEVEL | BF_FLOAT);
+                    c2->kind = LB_BLOCK;
+                    fixup(L, ch[k]);
+                    lb_append(L, bi, ch[k]);
+                }
+                k++;
+            }
+            i = j;
+            continue;
         }
         if (real) {
             int a = anon_block(L, bi, FC_FLOW);
@@ -231,7 +271,8 @@ static void fixup(struct wlayout* L, int bi) {
     struct lbox* b = &L->b[bi];
     if (b->kind != LB_BLOCK) return;
     switch (b->fc) {
-    case FC_FLEX: case FC_GRID: fixup_items(L, bi); break;
+    case FC_FLEX: case FC_GRID: fixup_items(L, bi, 0); break;
+    case FC_LANES: fixup_items(L, bi, 1); break;
     case FC_TABLE: case FC_ROWGROUP: case FC_ROW: fixup_table(L, bi, b->fc); break;
     case FC_COLUMN: clear_children(L, bi); break;
     default: fixup_flow(L, bi); break;
@@ -302,18 +343,30 @@ static int dyn_render_name(const struct wstyleset* ss, const char* nm, int nl, i
 static int marker_dyn(const struct wstyle* st, int ord, char* out, const struct wstyleset* ss) {
     const char* nm = css_str(ss, st->list_marker, 0);
     if (!nm || !nm[0]) return 0;
-    char core[64];
+    char core[700];
     const char* pre = 0;
     const char* suf = 0;
     int n = dyn_render_name(ss, nm, (int)strlen(nm), ord, core, (int)sizeof core, &pre, &suf, 0);
     if (n <= 0) return 0;
     int o = 0;
-    int cap = 78;
+    int cap = 700;
     for (const char* p = pre; p && *p && o < cap; p++) out[o++] = *p;
     for (int k = 0; k < n && o < cap; k++) out[o++] = core[k];
     if (suf) { for (const char* p = suf; *p && o < cap; p++) out[o++] = *p; }
     else { out[o++] = '.'; out[o++] = ' '; }
     return o;
+}
+
+// Predefined suffix overrides (css-counter-styles-3): the CJK speaking styles
+// use 、 and hebrew/ethiopic use a bare space; everything else keeps ". ".
+static const char* predefined_suffix(const char* name) {
+    static const char* CJK_SUF = "\xE3\x80\x81 ";   // 、 + space
+    static const char* SP = " ";
+    if (strstr(name, "cjk-") == name || strstr(name, "japanese") == name ||
+        strstr(name, "korean") == name || strstr(name, "chinese") == name)
+        return CJK_SUF;
+    if (!strcmp(name, "hebrew") || !strcmp(name, "ethiopic-numeric")) return SP;
+    return 0;
 }
 
 static int marker_text(const struct wstyle* st, int ord, char* out, const struct wstyleset* ss) {
@@ -325,7 +378,12 @@ static int marker_text(const struct wstyle* st, int ord, char* out, const struct
     }
     if (st->list_style_type >= LS_CSTYLE0 && st->cstyle_idx >= 0) {
         o = cstyle_format(st->cstyle_idx, ord, out);
-        if (o > 0) { out[o++] = '.'; out[o++] = ' '; return o; }
+        if (o > 0) {
+            const char* suf = predefined_suffix(cstyle_name(st->cstyle_idx));
+            if (suf) { while (*suf && o < 76) out[o++] = *suf++; }
+            else { out[o++] = '.'; out[o++] = ' '; }
+            return o;
+        }
         goto dec;
     }
     switch (st->list_style_type) {
@@ -683,6 +741,7 @@ static int fc_of(int display) {
     switch (display) {
     case D_FLEX: case D_INLINE_FLEX: return FC_FLEX;
     case D_GRID: case D_INLINE_GRID: return FC_GRID;
+    case D_LANES: case D_INLINE_LANES: return FC_LANES;
     case D_TABLE: case D_INLINE_TABLE: return FC_TABLE;
     case D_TABLE_ROW_GROUP: case D_TABLE_HEADER_GROUP: case D_TABLE_FOOTER_GROUP: return FC_ROWGROUP;
     case D_TABLE_ROW: return FC_ROW;
@@ -694,7 +753,7 @@ static int fc_of(int display) {
 }
 
 static int is_inline_display(int d) {
-    return d == D_INLINE_BLOCK || d == D_INLINE_FLEX || d == D_INLINE_GRID || d == D_INLINE_TABLE;
+    return d == D_INLINE_BLOCK || d == D_INLINE_FLEX || d == D_INLINE_GRID || d == D_INLINE_TABLE || d == D_INLINE_LANES;
 }
 
 static int text_box(struct wlayout* L, int parent, int node, const struct wstyle* st) {
@@ -908,7 +967,7 @@ static void build_el(struct wlayout* L, int el, int parent_box, const struct cse
         int ord = lp >= 0 ? L->ctr[mine.ix[lp]].val : 0;
         b->list_ord = ord;
         const struct wstyle* ms = css_pseudo_of(L->ss, el, 3);
-        char mt[80];
+        char mt[768];
         int ml;
         struct cset mset = mine;                      // ::marker is the list item's first child: its own counter properties apply
         if (ms) ctr_apply(L, &mset, ctr_id(el, 3), ms, -1);
@@ -998,6 +1057,8 @@ int lay_build_tree(struct wlayout* L) {
     // initial containing block holder (anonymous, not painted)
     const struct wstyle* rs = html >= 0 ? css_style_of(L->ss, html) : 0;
     struct wstyle* icb_style = (struct wstyle*)lay_anon_style(L, rs, D_BLOCK);
+    icb_style->wmode = WM_HTB;      // the ICB always lays out in the physical frame; a vertical
+                                    // principal mode propagates to the root ELEMENT, not the ICB box
     int icb = lb_new(L, -1, icb_style, LB_BLOCK);
     if (icb < 0) return -1;
     L->b[icb].flags |= BF_ANON | BF_BFC | BF_POSITIONED;

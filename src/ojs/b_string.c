@@ -215,6 +215,17 @@ static jv string_from_code_point(ojs* J, jv this_v, int argc, jv* argv, int magi
         if (n == JV_EXC) { sb_free(&b); return JV_EXC; }
         double d = jv_num(n);
         if (d != d || d < 0 || d > 0x10FFFF || d != (double)(int64_t)d) {
+#if defined(KERNEL) && KERNEL
+            {   // TEMP probe: which value did the page feed? (the challenge's decoder produced it)
+                extern void serial_printf(const char* fmt, ...);
+                unsigned long long bits; __builtin_memcpy(&bits, &d, 8);
+                serial_printf("[fromcp] bad bits=%016llx argc=%d i=%d\n", bits, argc, i);
+                extern void ojs_where_raw(ojs* J, char* out, int cap);   // allocation-free
+                char w[160];
+                ojs_where_raw(J, w, (int)sizeof w);
+                serial_printf("[fromcp] at %s\n", w);
+            }
+#endif
             sb_free(&b);
             return throw_range(J, "Invalid code point");
         }

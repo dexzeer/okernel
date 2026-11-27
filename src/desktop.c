@@ -26,6 +26,7 @@
 #include "editor.h"
 #include "okai.h"
 #include "ablock.h"
+#include "bw.h"
 #include "media/meng.h"
 
 #include "theme.h"
@@ -118,6 +119,7 @@ static int info_win = -1;
 static int crash_win = -1;    // recovery: the last boot's crash
 
 uint32_t tick_count = 0;
+uint64_t tick_count64 = 0;   // the same tick, 64 bits (uptime: the 32-bit counter wraps after 497 days)
 int needs_redraw = 1; // Global flag: wallpaper + windows need full redraw
 // Booted with `recovery` on the command line (GRUB's recovery entry: the known-good kernel from the read-only partition,
 // part.h): a reduced desktop with one recovery terminal (recovery.c). The data partition is not mounted and the log of
@@ -807,7 +809,7 @@ static void sysinfo_text(char* out, int cap) {
     sx_s(&b, "kanarchy os - okapi desktop\n");
     sx_s(&b, "---------------------------\n");
     sx_pad(&b, "os");      sx_s(&b, "kanarchy os, build " __DATE__ " " __TIME__ "\n");
-    sx_pad(&b, "kernel");  sx_s(&b, "okernel (32-bit x86, high-half, preemptive, smp)\n");
+    sx_pad(&b, "kernel");  sx_s(&b, "okernel (x86-64, high-half, preemptive, smp)\n");
     char brand[56];
     sx_cpu_brand(brand, sizeof brand);
     sx_pad(&b, "cpu");
@@ -1139,6 +1141,7 @@ static void shell_execute(int win_id, const char* input) {
         else if (args[0] >= '0' && args[0] <= '9') { uint32_t n = 0; for (const char* a = args; *a >= '0' && *a <= '9'; a++) n = n * 10 + (uint32_t)(*a - '0'); ojs_jit_set_threshold(n); }
         char t[256];
         ojs_jit_report(t, sizeof t);
+        serial_printf("[jit] %s\n", t);
         window_puts(win_id, t);
     }
     else if (str_eq(cmd_buf, "gcpar")) {
@@ -1160,6 +1163,7 @@ static void shell_execute(int win_id, const char* input) {
         extern int ojs_trace_throw_on, ojs_trace_miss_on;
         ojs_trace_sink = serial_puts;
         if (str_eq(args, "off")) ojs_trace_throw_on = 0;
+        else if (str_eq(args, "3")) ojs_trace_throw_on = 3;
         else ojs_trace_throw_on = args[0] == '2' ? 2 : 1;
         window_puts(win_id, ojs_trace_throw_on ? "JS throw trace on (serial)\n" : "JS throw trace off\n");
     }
@@ -1213,6 +1217,31 @@ static void shell_execute(int win_id, const char* input) {
                           (uint32_t)((t1 - t0) / pages), mhz ? (uint32_t)((t1 - t0) / pages / mhz) : 0, (uint32_t)((t2 - t1) / pages));
             kfree(p);
             window_puts(win_id, "see the serial log: [memtouch]\n");
+        }
+    }
+    else if (str_eq(cmd_buf, "hosts")) {
+        if (str_eq(args, "")) {
+            char st[512];
+            hosts_status(st, sizeof st);
+            window_puts(win_id, st);
+        } else if (str_eq(args, "clear")) {
+            hosts_clear();
+            window_puts(win_id, "cleared\n");
+        } else if (args[0] == 'a' && args[1] == 'd' && args[2] == 'd' && args[3] == ' ' && args[4]) {
+            char* name = (char*)(args + 4);
+            char* ipp = name;
+            while (*ipp && *ipp != ' ') ipp++;
+            int ok = 0;
+            if (*ipp) {
+                *ipp = 0; ipp++;
+                while (*ipp == ' ') ipp++;
+                ok = *name && *ipp && hosts_set(name, ipp);
+            }
+            window_puts(win_id, ok ? "added\n" : "usage: hosts add <name> <a.b.c.d>\n");
+        } else if (args[0] == 'd' && args[1] == 'e' && args[2] == 'l' && args[3] == ' ' && args[4]) {
+            window_puts(win_id, hosts_set(args + 4, 0) ? "removed\n" : "no such entry\n");
+        } else {
+            window_puts(win_id, "usage: hosts [add <name> <a.b.c.d>|del <name>|clear]\n");
         }
     }
     else if (str_eq(cmd_buf, "doh")) {
@@ -1403,6 +1432,11 @@ static void shell_execute(int win_id, const char* input) {
         int msr_ok = cpufreq_msr_selftest();
         window_puts(win_id, msr_ok ? "msr fault-safety: pass\n" : "msr fault-safety: fail\n");
         serial_puts(msr_ok ? "[cpu] msrtest PASS\n" : "[cpu] msrtest FAIL\n");
+    }
+    else if (str_eq(cmd_buf, "jsprof")) {
+        // sample the running JS function and print the hottest as [profjs] lines (debug aid)
+        wjs_host.jsprof = !wjs_host.jsprof;
+        window_puts(win_id, wjs_host.jsprof ? "jsprof on\n" : "jsprof off\n");
     }
     else if (str_eq(cmd_buf, "cpu")) {
         // "cpu": clock measurements; "cpu slow N" forces the slow-CPU factor (script time limits, muted-autoplay block,
@@ -1617,6 +1651,24 @@ static void shell_execute(int win_id, const char* input) {
         else if (args[0] && str_eq(args, "selftest stop")) { xhci_selftest_stop(ub, sizeof ub); window_puts(win_id, ub); }
         else { xhci_status(ub, sizeof ub); window_puts(win_id, ub); }
     }
+    else if (str_eq(cmd_buf, "bw")) {
+        static char bb[1600];
+        bb[0] = 0;
+        if (str_eq(args, "log")) bw_log_tail(bb, (int)sizeof bb);
+        else if (str_eq(args, "tiers")) bw_tiers(bb, (int)sizeof bb);
+        else if (str_eq(args, "trust reset") || (args[0] && !strncmp(args, "trust reset ", 12))) {
+            int n = bw_trust_reset(str_eq(args, "trust reset") ? "" : args + 12);
+            const char* pre = "reset ";
+            int k = 0;
+            while (pre[k]) { bb[k] = pre[k]; k++; }
+            if (n == 0) bb[k++] = '0';
+            else { char d[12]; int dn = 0; while (n) { d[dn++] = (char)('0' + n % 10); n /= 10; } while (dn) bb[k++] = d[--dn]; }
+            bb[k++] = '\n'; bb[k] = 0;
+        }
+        else bw_status(bb, (int)sizeof bb);
+        window_puts(win_id, bb);
+        serial_puts(bb);           // headless tests read the serial log
+    }
     else if (str_eq(cmd_buf, "shutdown")) {
         window_puts(win_id, "shutting down...\n");
         acpi_pm_poweroff(acpi_get_pm());             // ACPI S5; the emulator ports are its fallback
@@ -1827,6 +1879,7 @@ static void on_keypress(char c, int alt) {
 static uint64_t tk_tsc0;
 static uint32_t tk_div;                  // TSC cycles per tick (0 = TSC not used)
 static uint32_t pit_ticks, tk_base, tk_lost_logged, tk_irq;
+static uint32_t tk_last32;               // the 32-bit tick the 64-bit counter was last advanced from
 static uint32_t tk_test_drop;            // shell `tickdrop N`: lose every Nth timer interrupt (what a busy host does to QEMU), to test the correction
 void timekeeping_test_drop(uint32_t n) { tk_test_drop = n; }
 static void timekeeping_init(void) {
@@ -1848,7 +1901,21 @@ static void on_timer(void) {
             serial_printf("[time] %u of %u ticks were not delivered (%u%%)\n", now_tick - pit_ticks, now_tick, (now_tick - pit_ticks) * 100 / now_tick);
         }
     }
+    {   // TEMP: JIT compilation stats every 30 s so headless runs can see the tiered compiler working
+        static uint32_t jit_logged;
+        if (now_tick - jit_logged >= 3000) {
+            jit_logged = now_tick;
+            extern void ojs_jit_report(char*, int);
+            extern void ojs_jit_top_stepped(char*, int);
+            char jr[256], jt2[160];
+            ojs_jit_report(jr, sizeof jr);
+            ojs_jit_top_stepped(jt2, sizeof jt2);
+            serial_printf("[jit30s] %s | %s\n", jr, jt2);
+        }
+    }
     tick_count = now_tick;
+    tick_count64 += (uint32_t)(now_tick - tk_last32);   // unsigned delta: exact across the 32-bit wrap
+    tk_last32 = now_tick;
     audio_tick();           // HD Audio play position (no-op without audio)
     // Scheduler tick FIRST (cheap, runs at IRQ): count down the running
     // user process's slice and round-robin on expiry. No-op when only the
@@ -1921,8 +1988,29 @@ static void desktop_sched_yield(void) {
 // the page. The main loop runs the same calls once per pass.
 // Put one window's pending pixel damage on the screen right now (okai.c: a video frame that arrived while a page script is running).
 void desktop_present_window(int win_id) {
-    if (window_draw(win_id)) { graphics_flush(); okai_note_flush(); }
+    if (window_draw(win_id)) {
+        // window_draw paints the client surface only: without this the okai chrome band
+        // (tab strip + toolbar) is shown as the bare content-bg fill for one presented
+        // frame, and a mid-load present pump makes the chrome flicker and disappear.
+        // Compose the overlay over the window exactly like the main compositor pass.
+        int ob = okai_find_by_win(win_id);
+        if (ob >= 0) {
+            struct window* w = window_get(win_id);
+            int oc0, oc1, oc2, oc3;
+            graphics_get_clip(&oc0, &oc1, &oc2, &oc3);
+            graphics_set_clip(w->x, w->y, w->w, w->h);
+            okai_paint_overlays(ob);
+            winfx_shadows_above(w->z, w->x, w->y, w->w, w->h);
+            winfx_round_corners(win_id, w->x, w->y, w->x + w->w, w->y + w->h);
+            graphics_set_clip(oc0, oc1, oc2 - oc0, oc3 - oc1);
+        }
+        graphics_flush(); okai_note_flush();
+    }
 }
+
+static int in_desktop_click;
+
+void desktop_mouse_input(int mx, int my, int mb);
 
 void desktop_bg_poll(void) {
     e1000_poll();
@@ -1932,6 +2020,305 @@ void desktop_bg_poll(void) {
     if (!recovery_mode) klog_poll();     // recovery keeps the crashed boot's log
     net_poll();
     fetch_poll();
+    okai_poll_deliveries();              // completed fetches reach the page even mid-script (nested delivery,
+                                         // the same sub_complete path okai_poll always ran at task ends)
+    // A fresh mouse-button press while a page script hogs the main loop: dispatch it now (the
+    // main loop may not run for the whole challenge's async chain). The press/release edge is
+    // tracked by mouse_down inside desktop_mouse_input; a click must be armed by a release, so
+    // the pump only dispatches a press the main loop has not seen yet.
+    if (!in_desktop_click) {
+        in_desktop_click = 1;
+        desktop_mouse_input(mouse_get_x(), mouse_get_y(), mouse_get_left_button());
+        in_desktop_click = 0;
+    }
+    {   extern void okai_bg_render(void);
+        okai_bg_render();            // pending page/frame repaints + the css animation clock (C-only)
+    }
+    {   // mouse wheel: scroll the okai page under the cursor (or a terminal's scrollback)
+        // while a page script holds the main loop — the wheel deltas otherwise pile up and
+        // the whole scroll lands as one 5-second jolt when the hook ends
+        int wheel = mouse_get_scroll();
+        if (wheel) {
+            int wid = window_from_point(mouse_get_x(), mouse_get_y());
+            if (wid >= 0) {
+                int br_id = okai_find_by_win(wid);
+                if (br_id >= 0) {
+                    okai_handle_wheel_at(br_id, wheel, mouse_get_x(), mouse_get_y());
+                    desktop_present_window(wid);   // the scroll must reach the screen even while a page script holds the main loop
+                }
+                else if (find_term_idx(wid) >= 0) window_scroll_view(wid, wheel);
+            }
+        }
+    }
+    {   // okai-window keystrokes while a page script holds the main loop: typing must land in
+        // the page's fields. The kernel-side field edit is C-only and the page's key events
+        // dispatch nested here (the same supported shape as the pump's fetch deliveries).
+        // Every other window kind stays queued for the main loop: shell commands and editor
+        // state must never run mid-script.
+        int win_id = window_get_focused();
+        if (win_id >= 0 && key_tail != key_head) {
+            int br_id = okai_find_by_win(win_id);
+            if (br_id >= 0) keys_dispatch();
+        }
+    }
+    // okai_pump_due();                  // TEMP disabled: the nested due-timer slice corrupts engine state (panics; see turn log)
+}
+
+
+
+static int in_desktop_click;   // defined here; used by desktop_bg_poll below
+
+// The desktop's mouse-button handling (clicks, drag starts, window focus), extracted so the
+// engine pump can dispatch clicks while a page script hogs the main loop (the challenge's async
+// chain runs tasks back-to-back; without this a click waits for the whole chain). Safe here: the
+// pump runs on the main stack and in_engine is set, so run_job executes the JS inline - the same
+// shape as the proven fetch-delivery path.
+void desktop_mouse_input(int mx, int my, int mb) {
+        if (mb && !mouse_down) {
+            serial_printf("[dbgdown] pt=%d,%d\n", mx, my);   // TEMP
+            int clicked = 0;
+
+            // Taskbar clicks (geometry from taskbar.c's layout)
+            if (my >= SCREEN_H - TASKBAR_H) {
+                int hit = taskbar_hit(mx, my);
+                clicked = 1;
+                if (hit >= 0) {
+                    struct window* w = window_get(hit);
+                    if (w->minimized) serial_printf("[win] %d restored from taskbar\n", hit);
+                    window_restore(hit);
+                    window_set_focus(hit);
+                    int tidx = find_term_idx(hit);
+                    if (tidx >= 0) active_term_idx = tidx;
+                }
+            }
+
+            // Check desktop icon clicks. Windows (and their chrome) always
+            // win over icons: the icon grid sits at the top-left UNDER the
+            // default terminal, so an unchecked icon test steals clicks
+            // meant for windows (opening the editor on background files).
+            // Icons live on bare desktop — only test when no window is hit.
+            if (!clicked && window_from_point(mx, my) < 0) {
+                int icon_idx = check_icon_click(mx, my);
+                if (icon_idx >= 0) {
+                    const char* name = fs_get_name(icon_idx);
+                    if (name) {
+                        int ed = editor_open(name);
+                        if (ed >= 0) {
+                            // Editor opened
+                        }
+                    }
+                    clicked = 1;
+                }
+            }
+
+            // Check window buttons and title bars
+            if (!clicked) {
+                // Topmost window first (by z, not slot index): with okai in
+                // slot 1 and the terminal in slot 0, an index-ordered scan gave
+                // clicks on the terminal's overlapping area — and its buttons —
+                // to the browser underneath, so typing went to okai.
+                int order[MAX_WINDOWS], no = 0;
+                for (int i = 0; i < MAX_WINDOWS; i++) {
+                    struct window* w = window_get(i);
+                    if (!w || !w->visible || w->minimized) continue;
+                    int k = no++;
+                    while (k > 0 && window_get(order[k - 1])->z < w->z) { order[k] = order[k - 1]; k--; }
+                    order[k] = i;
+                }
+                for (int oi = 0; oi < no; oi++) {
+                    int i = order[oi];
+                    struct window* w = window_get(i);
+
+                    if (window_check_close_click(i, mx, my)) {
+                        int tidx = find_term_idx(i);
+                        if (tidx >= 0) {
+                            destroy_terminal(tidx);
+                            if (term_count > 0) {
+                                active_term_idx = 0;
+                                window_set_focus(term_wins[0]);
+                            }
+                        } else if (i == info_win) {
+                            close_sysinfo();
+                        } else if (i == crash_win) {
+                            window_destroy(crash_win);
+                            crash_win = -1;
+                            serial_puts("[recovery] crash window closed\n");
+                            if (term_wins[0] >= 0) { active_term_idx = 0; window_set_focus(term_wins[0]); }
+                        } else if (i == wifigui_win()) {
+                            wifigui_close();
+                        } else if (i == gamewin_win()) {
+                            gamewin_close();
+                        } else if (lx_okwin_is(i)) {
+                            extern void lx_okwin_close_request(int);
+                            lx_okwin_close_request(i);
+                        } else if (i == lx_fb_win()) {
+                            extern void lx_fb_close(void);
+                            lx_fb_close();
+                        } else if (textview_owns(i)) {
+                            textview_close(i);
+                        } else {
+                            int ed_id = editor_find_by_win(i);
+                            if (ed_id >= 0) {
+                                editor_close(ed_id);
+                            } else {
+                                int br_id = okai_find_by_win(i);
+                                if (br_id >= 0) {
+                                    okai_close(br_id);
+                                }
+                            }
+                        }
+                        clicked = 1;
+                        break;
+                    }
+
+                    if (window_check_minimize_click(i, mx, my)) {
+                        window_minimize(i);
+                        serial_printf("[win] %d minimized\n", i);
+                        // window_minimize sets needs_redraw — the periodic
+                        // full-redraw section rebuilds wallpaper and marks all
+                        // remaining windows dirty later this same frame
+                        clicked = 1;
+                        break;
+                    }
+
+                    if (window_check_maximize_click(i, mx, my)) {
+                        window_toggle_maximize(i);
+                        window_set_focus(i);
+                        serial_printf("[win] %d %s\n", i, window_is_maximized(i) ? "maximized" : "restored");
+                        int br_id = okai_find_by_win(i);
+                        if (br_id >= 0) okai_render_content(br_id); // new viewport
+                        clicked = 1;
+                        break;
+                    }
+
+                    if (window_check_resize_grip(i, mx, my)) {
+                        resize_win = i;
+                        resize_off_w = w->w - (mx - w->x);
+                        resize_off_h = w->h - (my - w->y);
+                        window_restore(i);
+                        window_set_focus(i);
+                        int tidx = find_term_idx(i);
+                        if (tidx >= 0) active_term_idx = tidx;
+                        clicked = 1;
+                        break;
+                    }
+
+                    // Click anywhere inside the window selects/focuses it (the
+                    // whole window, not just the title bar) and routes keyboard
+                    // input to it. A terminal also becomes the active terminal.
+                    if (mx >= w->x && mx < w->x + w->w &&
+                        my >= w->y && my < w->y + w->h) {
+                        int tidx = find_term_idx(i);
+                        if (tidx >= 0) active_term_idx = tidx;
+                        window_restore(i);
+                        window_set_focus(i);
+
+                        // Tab strip: switch tabs / close via ×, then toolbar
+                        // nav buttons — both before the drag/link branches that
+                        // would otherwise claim the top chrome band.
+                        {
+                            int br_id = okai_find_by_win(i);
+                            if (br_id >= 0) {
+                                struct okai* ok = okai_get(br_id);
+                                // Lock icon toggles a security popup; any other
+                                // click inside the window dismisses it first.
+                                if (okai_lock_hit(br_id, mx, my)) {
+                                    ok->show_security = !ok->show_security;
+                                    serial_printf("[okai] security popup %s\n", ok->show_security ? "open" : "closed");
+                                    ok->chrome_dirty = 1;
+                                    needs_redraw = 1;
+                                    clicked = 1;
+                                    break;
+                                }
+                                if (ok->show_security) { ok->show_security = 0; ok->chrome_dirty = 1; needs_redraw = 1; }
+                                int on_close = 0;
+                                int ti = okai_tab_hit(br_id, mx, my, &on_close);
+                                if (ti >= 0) {
+                                    if (on_close) okai_close_tab(br_id, ti);
+                                    else okai_switch_tab(br_id, ti);
+                                    clicked = 1;
+                                    break;
+                                }
+                                int nav = okai_check_nav_click(br_id, mx, my);
+                                if (nav != NAV_NONE) {
+                                    serial_printf("[okai] nav action=%d (mx=%d my=%d)\n", nav, mx, my);
+                                    if (nav == NAV_BACK) okai_nav_back(br_id);
+                                    else if (nav == NAV_FWD) okai_nav_fwd(br_id);
+                                    else if (nav == NAV_RELOAD) okai_nav_reload(br_id);
+                                    else if (nav == NAV_HOME) okai_nav_home(br_id);
+                                    else if (nav == NAV_NEWTAB) okai_new_tab(br_id, OKAI_HOME_URL);
+                                    clicked = 1;
+                                    break;
+                                }
+                            }
+                        }
+
+                        // Grid top mirrors window_paint_region: a no_titlebar
+                        // window's content grid starts right below the border
+                        // (the old +WIN_TITLE_H offset put every click ~1.25
+                        // rows below the link it was aimed at — links never
+                        // hit).
+                        int grid_top = w->y + WIN_BORDER +
+                                       (w->no_titlebar ? 0 : WIN_TITLE_H);
+                        // Top chrome band: drag the window by it — except the
+                        // address bar, which click-focuses for typing (like
+                        // pressing 'g'). Anything else must NOT clear the URL
+                        // display or fall through to content/link hit-testing;
+                        // stray chrome clicks used to wipe it or trigger link
+                        // navigation. For a no-titlebar browser the chrome is the
+                        // whole tab strip + toolbar; for a titled window it is
+                        // just the title bar (above grid_top).
+                        if (w->no_titlebar
+                                ? (my <= grid_top + CHROME_TAB_H + CHROME_TOOL_H)
+                                : (my < grid_top)) {
+                            int br_id2 = okai_find_by_win(i);
+                            if (br_id2 >= 0 && okai_addr_bar_hit(br_id2, mx, my)) {
+                                struct okai* ok = okai_get(br_id2);
+                                if (ok && !ok->addr_bar_focused) {
+                                    serial_printf("[okai] address bar focused\n");
+                                    ok->addr_bar_focused = 1;
+                                    ok->addr_input_len = 0;
+                                    ok->addr_input[0] = 0;
+                                    ok->chrome_dirty = 1;
+                                }
+                            } else {
+                                drag_win = i;
+                                drag_off_x = mx - w->x;
+                                drag_off_y = my - w->y;
+                            }
+                        }
+                        // Okai page area → pixel hit test (links, form
+                        // controls) against the engine's layout.
+                        else if (i == wifigui_win()) {
+                            wifigui_click(mx - (w->x + WIN_BORDER), my - grid_top);
+                        }
+                        else {
+                            int br_id = okai_find_by_win(i);
+                            serial_printf("[dbgclick] win=%d br=%d pt=%d,%d\n", i, br_id, mx, my);   // TEMP
+                            if (br_id >= 0) okai_content_click(br_id, mx, my);
+                        }
+                        clicked = 1;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // (drag/resize repair runs after the cursor erase below — the drag
+        // blit must copy pixels that contain no cursor sprite)
+
+        if (!mb) {
+            if (drag_win >= 0 || resize_win >= 0) needs_redraw = 1; // settle on release
+            // A resize changes the content-grid geometry: re-lay-out browser
+            // pages now (the old layout plus blank fill would otherwise stay
+            // as black dead area). Terminals/editors keep their grids.
+            if (resize_win >= 0) {
+                int br_id = okai_find_by_win(resize_win);
+                if (br_id >= 0) okai_render_content(br_id);
+            }
+            mouse_down = 0; drag_win = -1; resize_win = -1;
+        }
+        else { mouse_down = 1; }
 }
 
 void kernel_main(uint32_t mboot_phys) {
@@ -1949,10 +2336,31 @@ void kernel_main(uint32_t mboot_phys) {
     memory_init(mboot_phys);
     if (*(volatile uint32_t*)(uintptr_t)(mboot_phys + 0) & (1u << 2)) {        // the command line: "/known/kanarchy.bin recovery"
         const volatile char* cl = (const volatile char*)(uintptr_t)*(volatile uint32_t*)(uintptr_t)(mboot_phys + 16);
-        for (int i = 0; i < 240 && cl[i]; i++)
+        for (int i = 0; i < 240 && cl[i]; i++) {
             if ((i == 0 || cl[i - 1] == ' ') && cl[i] == 'r' && cl[i + 1] == 'e' && cl[i + 2] == 'c' && cl[i + 3] == 'o' &&
                 cl[i + 4] == 'v' && cl[i + 5] == 'e' && cl[i + 6] == 'r' && cl[i + 7] == 'y' && (!cl[i + 8] || cl[i + 8] == ' '))
                 recovery_mode = 1;
+            if ((i == 0 || cl[i - 1] == ' ') && cl[i] == 'n' && cl[i + 1] == 'o' && cl[i + 2] == 'm' && cl[i + 3] == 'a' &&
+                cl[i + 4] == 'c' && cl[i + 5] == 'r' && cl[i + 6] == 'a' && cl[i + 7] == 'n' && cl[i + 8] == 'd' &&
+                (!cl[i + 9] || cl[i + 9] == ' '))
+                bw_set_nomacrand(1);
+            if ((i == 0 || cl[i - 1] == ' ') && cl[i] == 'n' && cl[i + 1] == 'o' && cl[i + 2] == 'g' && cl[i + 3] == 'c' &&
+                cl[i + 4] == 'p' && cl[i + 5] == 'a' && cl[i + 6] == 'r' && (!cl[i + 7] || cl[i + 7] == ' '))
+                wjs_sys_parallel_gc(0);       // boot flag: page-JS GC marks on one CPU (A/B for the par-GC panic)
+            if ((i == 0 || cl[i - 1] == ' ') && cl[i] == 'g' && cl[i + 1] == 'c' && cl[i + 2] == 'p' && cl[i + 3] == 'r' &&
+                cl[i + 4] == 'o' && cl[i + 5] == 'b' && cl[i + 6] == 'e' && (!cl[i + 7] || cl[i + 7] == ' ')) {
+                extern void ojs_kernel_gc_probe(int on);
+                ojs_kernel_gc_probe(1);       // TEMP: arm the [gc] ftempl-sweep probe (kernel_gc_probe_on)
+                serial_puts("[boot] gcprobe\n");
+            }
+            if ((i == 0 || cl[i - 1] == ' ') && cl[i] == 'n' && cl[i + 1] == 'o' && cl[i + 2] == 'j' && cl[i + 3] == 'i' &&
+                cl[i + 4] == 't' && cl[i + 5] == 'd' && cl[i + 6] == 'i' && cl[i + 7] == 'r' && cl[i + 8] == 'e' &&
+                cl[i + 9] == 'c' && cl[i + 10] == 't' && (!cl[i + 11] || cl[i + 11] == ' ')) {
+                extern int ojs_jit_direct;
+                ojs_jit_direct = 0;           // boot flag: calls take the C roads (A/B for the gen_call_fast vstack leak)
+                serial_puts("[boot] nojitdirect\n");
+            }
+        }
         if (recovery_mode) serial_puts("[boot] recovery mode\n");
     }
 
@@ -2720,249 +3128,8 @@ void kernel_main(uint32_t mboot_phys) {
             }
         }
 
-        if (mb && !mouse_down) {
-            int clicked = 0;
+        desktop_mouse_input(mx, my, mb);
 
-            // Taskbar clicks (geometry from taskbar.c's layout)
-            if (my >= SCREEN_H - TASKBAR_H) {
-                int hit = taskbar_hit(mx, my);
-                clicked = 1;
-                if (hit >= 0) {
-                    struct window* w = window_get(hit);
-                    if (w->minimized) serial_printf("[win] %d restored from taskbar\n", hit);
-                    window_restore(hit);
-                    window_set_focus(hit);
-                    int tidx = find_term_idx(hit);
-                    if (tidx >= 0) active_term_idx = tidx;
-                }
-            }
-
-            // Check desktop icon clicks. Windows (and their chrome) always
-            // win over icons: the icon grid sits at the top-left UNDER the
-            // default terminal, so an unchecked icon test steals clicks
-            // meant for windows (opening the editor on background files).
-            // Icons live on bare desktop — only test when no window is hit.
-            if (!clicked && window_from_point(mx, my) < 0) {
-                int icon_idx = check_icon_click(mx, my);
-                if (icon_idx >= 0) {
-                    const char* name = fs_get_name(icon_idx);
-                    if (name) {
-                        int ed = editor_open(name);
-                        if (ed >= 0) {
-                            // Editor opened
-                        }
-                    }
-                    clicked = 1;
-                }
-            }
-
-            // Check window buttons and title bars
-            if (!clicked) {
-                // Topmost window first (by z, not slot index): with okai in
-                // slot 1 and the terminal in slot 0, an index-ordered scan gave
-                // clicks on the terminal's overlapping area — and its buttons —
-                // to the browser underneath, so typing went to okai.
-                int order[MAX_WINDOWS], no = 0;
-                for (int i = 0; i < MAX_WINDOWS; i++) {
-                    struct window* w = window_get(i);
-                    if (!w || !w->visible || w->minimized) continue;
-                    int k = no++;
-                    while (k > 0 && window_get(order[k - 1])->z < w->z) { order[k] = order[k - 1]; k--; }
-                    order[k] = i;
-                }
-                for (int oi = 0; oi < no; oi++) {
-                    int i = order[oi];
-                    struct window* w = window_get(i);
-
-                    if (window_check_close_click(i, mx, my)) {
-                        int tidx = find_term_idx(i);
-                        if (tidx >= 0) {
-                            destroy_terminal(tidx);
-                            if (term_count > 0) {
-                                active_term_idx = 0;
-                                window_set_focus(term_wins[0]);
-                            }
-                        } else if (i == info_win) {
-                            close_sysinfo();
-                        } else if (i == crash_win) {
-                            window_destroy(crash_win);
-                            crash_win = -1;
-                            serial_puts("[recovery] crash window closed\n");
-                            if (term_wins[0] >= 0) { active_term_idx = 0; window_set_focus(term_wins[0]); }
-                        } else if (i == wifigui_win()) {
-                            wifigui_close();
-                        } else if (i == gamewin_win()) {
-                            gamewin_close();
-                        } else if (lx_okwin_is(i)) {
-                            extern void lx_okwin_close_request(int);
-                            lx_okwin_close_request(i);
-                        } else if (i == lx_fb_win()) {
-                            extern void lx_fb_close(void);
-                            lx_fb_close();
-                        } else if (textview_owns(i)) {
-                            textview_close(i);
-                        } else {
-                            int ed_id = editor_find_by_win(i);
-                            if (ed_id >= 0) {
-                                editor_close(ed_id);
-                            } else {
-                                int br_id = okai_find_by_win(i);
-                                if (br_id >= 0) {
-                                    okai_close(br_id);
-                                }
-                            }
-                        }
-                        clicked = 1;
-                        break;
-                    }
-
-                    if (window_check_minimize_click(i, mx, my)) {
-                        window_minimize(i);
-                        serial_printf("[win] %d minimized\n", i);
-                        // window_minimize sets needs_redraw — the periodic
-                        // full-redraw section rebuilds wallpaper and marks all
-                        // remaining windows dirty later this same frame
-                        clicked = 1;
-                        break;
-                    }
-
-                    if (window_check_maximize_click(i, mx, my)) {
-                        window_toggle_maximize(i);
-                        window_set_focus(i);
-                        serial_printf("[win] %d %s\n", i, window_is_maximized(i) ? "maximized" : "restored");
-                        int br_id = okai_find_by_win(i);
-                        if (br_id >= 0) okai_render_content(br_id); // new viewport
-                        clicked = 1;
-                        break;
-                    }
-
-                    if (window_check_resize_grip(i, mx, my)) {
-                        resize_win = i;
-                        resize_off_w = w->w - (mx - w->x);
-                        resize_off_h = w->h - (my - w->y);
-                        window_restore(i);
-                        window_set_focus(i);
-                        int tidx = find_term_idx(i);
-                        if (tidx >= 0) active_term_idx = tidx;
-                        clicked = 1;
-                        break;
-                    }
-
-                    // Click anywhere inside the window selects/focuses it (the
-                    // whole window, not just the title bar) and routes keyboard
-                    // input to it. A terminal also becomes the active terminal.
-                    if (mx >= w->x && mx < w->x + w->w &&
-                        my >= w->y && my < w->y + w->h) {
-                        int tidx = find_term_idx(i);
-                        if (tidx >= 0) active_term_idx = tidx;
-                        window_restore(i);
-                        window_set_focus(i);
-
-                        // Tab strip: switch tabs / close via ×, then toolbar
-                        // nav buttons — both before the drag/link branches that
-                        // would otherwise claim the top chrome band.
-                        {
-                            int br_id = okai_find_by_win(i);
-                            if (br_id >= 0) {
-                                struct okai* ok = okai_get(br_id);
-                                // Lock icon toggles a security popup; any other
-                                // click inside the window dismisses it first.
-                                if (okai_lock_hit(br_id, mx, my)) {
-                                    ok->show_security = !ok->show_security;
-                                    serial_printf("[okai] security popup %s\n", ok->show_security ? "open" : "closed");
-                                    ok->chrome_dirty = 1;
-                                    needs_redraw = 1;
-                                    clicked = 1;
-                                    break;
-                                }
-                                if (ok->show_security) { ok->show_security = 0; ok->chrome_dirty = 1; needs_redraw = 1; }
-                                int on_close = 0;
-                                int ti = okai_tab_hit(br_id, mx, my, &on_close);
-                                if (ti >= 0) {
-                                    if (on_close) okai_close_tab(br_id, ti);
-                                    else okai_switch_tab(br_id, ti);
-                                    clicked = 1;
-                                    break;
-                                }
-                                int nav = okai_check_nav_click(br_id, mx, my);
-                                if (nav != NAV_NONE) {
-                                    serial_printf("[okai] nav action=%d (mx=%d my=%d)\n", nav, mx, my);
-                                    if (nav == NAV_BACK) okai_nav_back(br_id);
-                                    else if (nav == NAV_FWD) okai_nav_fwd(br_id);
-                                    else if (nav == NAV_RELOAD) okai_nav_reload(br_id);
-                                    else if (nav == NAV_HOME) okai_nav_home(br_id);
-                                    else if (nav == NAV_NEWTAB) okai_new_tab(br_id, OKAI_HOME_URL);
-                                    clicked = 1;
-                                    break;
-                                }
-                            }
-                        }
-
-                        // Grid top mirrors window_paint_region: a no_titlebar
-                        // window's content grid starts right below the border
-                        // (the old +WIN_TITLE_H offset put every click ~1.25
-                        // rows below the link it was aimed at — links never
-                        // hit).
-                        int grid_top = w->y + WIN_BORDER +
-                                       (w->no_titlebar ? 0 : WIN_TITLE_H);
-                        // Top chrome band: drag the window by it — except the
-                        // address bar, which click-focuses for typing (like
-                        // pressing 'g'). Anything else must NOT clear the URL
-                        // display or fall through to content/link hit-testing;
-                        // stray chrome clicks used to wipe it or trigger link
-                        // navigation. For a no-titlebar browser the chrome is the
-                        // whole tab strip + toolbar; for a titled window it is
-                        // just the title bar (above grid_top).
-                        if (w->no_titlebar
-                                ? (my <= grid_top + CHROME_TAB_H + CHROME_TOOL_H)
-                                : (my < grid_top)) {
-                            int br_id2 = okai_find_by_win(i);
-                            if (br_id2 >= 0 && okai_addr_bar_hit(br_id2, mx, my)) {
-                                struct okai* ok = okai_get(br_id2);
-                                if (ok && !ok->addr_bar_focused) {
-                                    serial_printf("[okai] address bar focused\n");
-                                    ok->addr_bar_focused = 1;
-                                    ok->addr_input_len = 0;
-                                    ok->addr_input[0] = 0;
-                                    ok->chrome_dirty = 1;
-                                }
-                            } else {
-                                drag_win = i;
-                                drag_off_x = mx - w->x;
-                                drag_off_y = my - w->y;
-                            }
-                        }
-                        // Okai page area → pixel hit test (links, form
-                        // controls) against the engine's layout.
-                        else if (i == wifigui_win()) {
-                            wifigui_click(mx - (w->x + WIN_BORDER), my - grid_top);
-                        }
-                        else {
-                            int br_id = okai_find_by_win(i);
-                            if (br_id >= 0) okai_content_click(br_id, mx, my);
-                        }
-                        clicked = 1;
-                        break;
-                    }
-                }
-            }
-        }
-
-        // (drag/resize repair runs after the cursor erase below — the drag
-        // blit must copy pixels that contain no cursor sprite)
-
-        if (!mb) {
-            if (drag_win >= 0 || resize_win >= 0) needs_redraw = 1; // settle on release
-            // A resize changes the content-grid geometry: re-lay-out browser
-            // pages now (the old layout plus blank fill would otherwise stay
-            // as black dead area). Terminals/editors keep their grids.
-            if (resize_win >= 0) {
-                int br_id = okai_find_by_win(resize_win);
-                if (br_id >= 0) okai_render_content(br_id);
-            }
-            mouse_down = 0; drag_win = -1; resize_win = -1;
-        }
-        else { mouse_down = 1; }
 
         // Check for pending HTTP responses to save
 
@@ -3227,6 +3394,7 @@ void kernel_main(uint32_t mboot_phys) {
             unsigned busy = sp_k ? 100 - ht_k * 100 / sp_k : 100;
             serial_printf("[fps] %u loops=%u busy=%u%% awake: composed=%u cursor=%u mouse=%u fetch=%u okai=%u mplay=%u\n", fps, main_loops, busy,
                           why_composed, why_cursor, why_mouse, why_fetch, why_okai, why_mplay); // 1Hz, headless perf ground truth
+            extern void okai_jsdbg_dump(void); okai_jsdbg_dump();   // [JSPUMP-DBG]
             { extern uint32_t lx_okwin_presents; if (lx_okwin_presents) { serial_printf("[okwin] presents=%u\n", lx_okwin_presents); lx_okwin_presents = 0; } }
             why_composed = why_cursor = why_mouse = why_fetch = why_okai = why_mplay = 0;
             prof_report();

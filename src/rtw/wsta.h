@@ -25,9 +25,11 @@ struct wsta_bss {
     char ssid[33];
     uint32_t seen;
     uint8_t rates_5g;                        // channel > 14
+    uint8_t rsn_fp;                          // the blackwall's security-fingerprint byte (see parse_ies)
 };
 
 void wsta_init(const uint8_t mac[6], const struct wsta_ops* ops);
+void wsta_set_mac(const uint8_t mac[6]);               // change our address between connections (MAC randomization)
 void wsta_reset_scan(void);
 int wsta_bss_count(void);
 const struct wsta_bss* wsta_bss_at(int i);

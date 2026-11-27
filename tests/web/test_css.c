@@ -87,6 +87,15 @@ static void unit_tests(void) {
     load("<p id=q>x</p>", "#q{margin-left:5px} #q{margin:var(--zz, 7px)} #q{margin-top:1px}");
     s = S("q"); CHECK(s && PXV(s->margin[3].px) == 7 && PXV(s->margin[0].px) == 1, "var shorthand overrides earlier longhand (%d %d)", s ? PXV(s->margin[3].px) : -1, s ? PXV(s->margin[0].px) : -1);
 
+    // a physical longhand and the logical one of the same side: the later declaration wins
+    // (the UA says p{margin-block-start:1em}, which must not beat a page's margin-top)
+    load("<p id=q>x</p>", "#q{margin-top:1px}");
+    s = S("q"); CHECK(s && PXV(s->margin[0].px) == 1, "margin-top beats the UA logical margin (%d)", s ? PXV(s->margin[0].px) : -1);
+    load("<p id=q>x</p>", "#q{margin-block-start:9px} #q{margin-top:1px}");
+    s = S("q"); CHECK(s && PXV(s->margin[0].px) == 1, "later physical beats earlier logical (%d)", s ? PXV(s->margin[0].px) : -1);
+    load("<p id=q>x</p>", "#q{margin-top:1px} #q{margin-block-start:9px}");
+    s = S("q"); CHECK(s && PXV(s->margin[0].px) == 9, "later logical beats earlier physical (%d)", s ? PXV(s->margin[0].px) : -1);
+
     // media queries
     // <link media> gating (sheet-level media condition)
     load("<p id=lm>x</p>", 0);

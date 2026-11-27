@@ -13,6 +13,9 @@ size_t gc_size_of(ojs* J, const void* p);
 int  gc_is_marked(const void* p);
 size_t gc_live_bytes(ojs* J);
 void gc_scan_conservative(ojs* J, const void* lo, const void* hi);   // mark whatever the words point into
+extern void* (*gc_alt_stack_sp)(void);   // SP of a task suspended on another stack (0 = none) — see mark_stack
+extern void* (*gc_alt_stack_top)(void);  // ceiling of that stack (0 = J->stack_top)
+extern void* (*gc_cur_stack_top)(void);  // ceiling of the stack the collector is on (0 = J->stack_top)
 size_t gc_live_of_type(ojs* J, int type);
 void gc_collect_minor(ojs* J);   // generational: mark young + remembered set only
 

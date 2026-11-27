@@ -17,8 +17,42 @@ extern const uint8_t wfd_mono_b[], wfd_mono_b_end[];
 extern const uint8_t wfd_sym[], wfd_sym_end[];
 extern const uint8_t wfd_cjk[], wfd_cjk_end[];
 
+// Script faces (fontdata.asm, same order): one per major script so every
+// language renders; resolve() picks them by codepoint range.
+extern const uint8_t wfd_sc_arabic[], wfd_sc_arabic_end[];
+extern const uint8_t wfd_sc_hebrew[], wfd_sc_hebrew_end[];
+extern const uint8_t wfd_sc_thai[], wfd_sc_thai_end[];
+extern const uint8_t wfd_sc_lao[], wfd_sc_lao_end[];
+extern const uint8_t wfd_sc_deva[], wfd_sc_deva_end[];
+extern const uint8_t wfd_sc_bengali[], wfd_sc_bengali_end[];
+extern const uint8_t wfd_sc_gurmukhi[], wfd_sc_gurmukhi_end[];
+extern const uint8_t wfd_sc_gujarati[], wfd_sc_gujarati_end[];
+extern const uint8_t wfd_sc_oriya[], wfd_sc_oriya_end[];
+extern const uint8_t wfd_sc_tamil[], wfd_sc_tamil_end[];
+extern const uint8_t wfd_sc_telugu[], wfd_sc_telugu_end[];
+extern const uint8_t wfd_sc_kannada[], wfd_sc_kannada_end[];
+extern const uint8_t wfd_sc_malayalam[], wfd_sc_malayalam_end[];
+extern const uint8_t wfd_sc_sinhala[], wfd_sc_sinhala_end[];
+extern const uint8_t wfd_sc_syriac[], wfd_sc_syriac_end[];
+extern const uint8_t wfd_sc_thaana[], wfd_sc_thaana_end[];
+extern const uint8_t wfd_sc_nko[], wfd_sc_nko_end[];
+extern const uint8_t wfd_sc_ethiopic[], wfd_sc_ethiopic_end[];
+extern const uint8_t wfd_sc_myanmar[], wfd_sc_myanmar_end[];
+extern const uint8_t wfd_sc_khmer[], wfd_sc_khmer_end[];
+extern const uint8_t wfd_sc_tibetan[], wfd_sc_tibetan_end[];
+extern const uint8_t wfd_sc_mongolian[], wfd_sc_mongolian_end[];
+extern const uint8_t wfd_sc_tifinagh[], wfd_sc_tifinagh_end[];
+extern const uint8_t wfd_sc_vai[], wfd_sc_vai_end[];
+extern const uint8_t wfd_sc_cherokee[], wfd_sc_cherokee_end[];
+extern const uint8_t wfd_sc_georgianm[], wfd_sc_georgianm_end[];
+
 enum { F_SANS_R, F_SANS_B, F_SANS_I, F_SANS_BI, F_SERIF_R, F_SERIF_B, F_SERIF_I,
-       F_MONO_R, F_MONO_B, F_SYM, F_CJK, F_COUNT };
+       F_MONO_R, F_MONO_B, F_SYM, F_CJK, F_SC0,
+       F_SC_HEBREW, F_SC_THAI, F_SC_LAO, F_SC_DEVA, F_SC_BENGALI, F_SC_GURMUKHI,
+       F_SC_GUJARATI, F_SC_ORIYA, F_SC_TAMIL, F_SC_TELUGU, F_SC_KANNADA,
+       F_SC_MALAYALAM, F_SC_SINHALA, F_SC_SYRIAC, F_SC_THAANA, F_SC_NKO,
+       F_SC_ETHIOPIC, F_SC_MYANMAR, F_SC_KHMER, F_SC_TIBETAN, F_SC_MONGOLIAN,
+       F_SC_TIFINAGH, F_SC_VAI, F_SC_CHEROKEE, F_SC_GEORGIANM, F_COUNT };
 
 struct face {
     const uint8_t* d;
@@ -60,7 +94,7 @@ static struct webfont* webfont_at(int i) {
 }
 
 static struct face* face_at(int fi) {
-    if (fi < F_COUNT) return &faces[fi];
+    if (fi >= 0 && fi < F_COUNT) return &faces[fi];   // a negative index is a caller bug, not a face
     struct webfont* w = webfont_at(fi - F_COUNT);
     return w ? &w->f : &faces[F_SANS_R];
 }
@@ -260,6 +294,36 @@ void wfont_init(void) {
     face_load(&faces[F_MONO_B], wfd_mono_b, wfd_mono_b_end);
     face_load(&faces[F_SYM], wfd_sym, wfd_sym_end);
     face_load(&faces[F_CJK], wfd_cjk, wfd_cjk_end);
+    static const struct { const uint8_t *a, *b; } sc[F_COUNT - F_SC0] = {
+        {wfd_sc_arabic, wfd_sc_arabic_end},
+        {wfd_sc_hebrew, wfd_sc_hebrew_end},
+        {wfd_sc_thai, wfd_sc_thai_end},
+        {wfd_sc_lao, wfd_sc_lao_end},
+        {wfd_sc_deva, wfd_sc_deva_end},
+        {wfd_sc_bengali, wfd_sc_bengali_end},
+        {wfd_sc_gurmukhi, wfd_sc_gurmukhi_end},
+        {wfd_sc_gujarati, wfd_sc_gujarati_end},
+        {wfd_sc_oriya, wfd_sc_oriya_end},
+        {wfd_sc_tamil, wfd_sc_tamil_end},
+        {wfd_sc_telugu, wfd_sc_telugu_end},
+        {wfd_sc_kannada, wfd_sc_kannada_end},
+        {wfd_sc_malayalam, wfd_sc_malayalam_end},
+        {wfd_sc_sinhala, wfd_sc_sinhala_end},
+        {wfd_sc_syriac, wfd_sc_syriac_end},
+        {wfd_sc_thaana, wfd_sc_thaana_end},
+        {wfd_sc_nko, wfd_sc_nko_end},
+        {wfd_sc_ethiopic, wfd_sc_ethiopic_end},
+        {wfd_sc_myanmar, wfd_sc_myanmar_end},
+        {wfd_sc_khmer, wfd_sc_khmer_end},
+        {wfd_sc_tibetan, wfd_sc_tibetan_end},
+        {wfd_sc_mongolian, wfd_sc_mongolian_end},
+        {wfd_sc_tifinagh, wfd_sc_tifinagh_end},
+        {wfd_sc_vai, wfd_sc_vai_end},
+        {wfd_sc_cherokee, wfd_sc_cherokee_end},
+        {wfd_sc_georgianm, wfd_sc_georgianm_end},
+    };
+    for (int i = 0; i < F_COUNT - F_SC0; i++)
+        face_load(&faces[F_SC0 + i], sc[i].a, sc[i].b);
     fonts_ready = 1;
 }
 
@@ -349,14 +413,70 @@ static inline int32_t fu_lu(const struct face* f, int32_t v, int px) {
     return w_muldiv(v, px * LU, f->upem);
 }
 
-// Resolve cp to (face, gid). Fallback chain: chosen face -> symbols face ->
-// sans -> CJK face (the sans subsets stop before the CJK blocks; the CJK face
-// carries Latin too but must stay last so western text keeps Noto Sans).
+// Script faces by Unicode block: picked between the chosen face and the
+// symbols fallback. Ranges must not overlap and stay sorted.
+static const struct scrng { uint32_t lo, hi; uint8_t face; } sc_rngs[] = {
+    {0x0590, 0x05FF, F_SC0 + 1},              // hebrew + hebrew presentation
+    {0x0600, 0x06FF, F_SC0 + 0},              // arabic
+    {0x0700, 0x074F, F_SC0 + 14},             // syriac
+    {0x0750, 0x077F, F_SC0 + 0},              // arabic supplement (arabic face has the base block only; forms are in FB50+)
+    {0x0780, 0x07BF, F_SC0 + 15},             // thaana
+    {0x07C0, 0x07FF, F_SC0 + 16},             // n'ko
+    {0x0800, 0x083F, F_SC0 + 0},              // arabic extended-a
+    {0x08A0, 0x08FF, F_SC0 + 0},              // arabic extended-b
+    {0x0900, 0x097F, F_SC0 + 4},              // devanagari
+    {0x0980, 0x09FF, F_SC0 + 5},              // bengali
+    {0x0A00, 0x0A7F, F_SC0 + 6},              // gurmukhi
+    {0x0A80, 0x0AFF, F_SC0 + 7},              // gujarati
+    {0x0B00, 0x0B7F, F_SC0 + 8},              // oriya
+    {0x0B80, 0x0BFF, F_SC0 + 9},              // tamil
+    {0x0C00, 0x0C7F, F_SC0 + 10},             // telugu
+    {0x0C80, 0x0CFF, F_SC0 + 11},             // kannada
+    {0x0D00, 0x0D7F, F_SC0 + 12},             // malayalam
+    {0x0D80, 0x0DFF, F_SC0 + 13},             // sinhala
+    {0x0E00, 0x0E7F, F_SC0 + 2},              // thai
+    {0x0E80, 0x0EFF, F_SC0 + 3},              // lao
+    {0x0F00, 0x0FFF, F_SC0 + 20},             // tibetan
+    {0x1000, 0x109F, F_SC0 + 18},             // myanmar
+    {0x1200, 0x139F, F_SC0 + 17},             // ethiopic
+    {0x13A0, 0x13FF, F_SC0 + 24},             // cherokee
+    {0x1780, 0x17FF, F_SC0 + 19},             // khmer
+    {0x1800, 0x18AF, F_SC0 + 21},             // mongolian
+    {0x1C90, 0x1CBF, F_SC0 + 25},             // georgian mtavruli
+    {0x2D30, 0x2D7F, F_SC0 + 22},             // tifinagh
+    {0x2D80, 0x2DDE, F_SC0 + 17},             // ethiopic extended
+    {0xA500, 0xA63F, F_SC0 + 23},             // vai
+    {0xAB70, 0xABBF, F_SC0 + 24},             // cherokee supplement
+    {0xFB1D, 0xFB4F, F_SC0 + 1},              // hebrew presentation forms
+    {0xFB50, 0xFDFF, F_SC0 + 0},              // arabic presentation forms-a
+    {0xFE70, 0xFEFF, F_SC0 + 0},              // arabic presentation forms-b
+};
+
+static int script_face_for(uint32_t cp) {
+    int lo = 0, hi = (int)(sizeof(sc_rngs) / sizeof(sc_rngs[0])) - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        if (sc_rngs[mid].hi < cp) lo = mid + 1;
+        else if (sc_rngs[mid].lo > cp) hi = mid - 1;
+        else return faces[sc_rngs[mid].face].ok ? (int)sc_rngs[mid].face : -1;
+    }
+    return -1;
+}
+
+// Resolve cp to (face, gid). Fallback chain: chosen face -> per-script face
+// (arabic/hebrew/indic/... by codepoint block) -> symbols face -> sans -> CJK
+// face (the sans subsets stop before the CJK blocks; the CJK face carries
+// Latin too but must stay last so western text keeps Noto Sans).
 // Returns face index or -1 (no outline anywhere).
 static int resolve(int fi, uint32_t cp, uint32_t* gid) {
     uint32_t g = face_gid(face_at(fi), cp);
     if (g) { *gid = g; return fi; }
     if (cp < 0x20) { *gid = 0; return fi; }
+    int sf = script_face_for(cp);
+    if (sf >= 0 && sf != fi) {
+        g = face_gid(&faces[sf], cp);
+        if (g) { *gid = g; return sf; }
+    }
     g = face_gid(&faces[F_SYM], cp);
     if (g) { *gid = g; return F_SYM; }
     if (fi != F_SANS_R) {
@@ -422,6 +542,7 @@ int32_t wfont_advance(const struct wfont* f, uint32_t cp) {
         uint32_t g;
         int r = resolve(fi, cp, &g);
         if (r < 0 || cp == 0xAD) return 0;
+        if ((cp >= 0x200B && cp <= 0x200F) || cp == 0xFEFF || cp == 0x2060) return 0;
     }
     uint32_t gid;
     int r = is_ctrl(cp) ? -1 : resolve(fi, cp, &gid);
@@ -782,7 +903,9 @@ int32_t wfont_draw(struct wsurf* s, const struct wfont* f, int32_t x, int32_t y,
             adv = missing_adv(px, cp);
         } else {
             adv = (cp == 0xAD) ? 0 : fu_lu(face_at(r), face_adv_fu(face_at(r), gid), px);
-            if (cp > ' ' && cp != 0xAD) {
+            // invisible direction/word-joiner characters: advance only, no glyph
+            if ((cp >= 0x200B && cp <= 0x200F) || cp == 0xFEFF || cp == 0x2060) adv = 0;
+            if (cp > ' ' && cp != 0xAD && !((cp >= 0x200B && cp <= 0x200F) || cp == 0xFEFF || cp == 0x2060)) {
                 int32_t pp = pen; // LU; quarter-pixel phase
                 int ipx = pp >> 6;
                 int phase = (pp & 63) >> 4;
@@ -796,3 +919,5 @@ int32_t wfont_draw(struct wsurf* s, const struct wfont* f, int32_t x, int32_t y,
     }
     return pen - x;
 }
+
+

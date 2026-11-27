@@ -10,7 +10,7 @@ LDFLAGS = -e _start -Wl,-z,max-page-size=0x1000 -Wl,-z,noseparate-code -Wl,--bui
 
 PROGS = hello forktest pipetest exectest sh init dbgchild forkexec dbg2 dbg3 panic
 
-# Ring-3 ABI library: every userland program links usys.o, so the INT 0x80
+# Ring-3 ABI library: every userland program links usys.o, so the SYSCALL
 # trap site lives in exactly one translation unit (usys.c).
 USYS_OBJ = usys.o
 

@@ -381,6 +381,12 @@ static int header_block(struct h2* h, uint32_t sid, const uint8_t* blk, uint32_t
         if (sid >= (uint32_t)h->next_id || (sid & 1) == 0) return conn_error(h, E_PROTOCOL);
         return 0;                                                    // a stream we already closed or cancelled
     }
+#ifndef H2_HOST
+    {   // TEMP probe: the decoded response status per stream (204-vs-200 delivery bug)
+        extern int serial_printf(const char* fmt, ...);
+        serial_printf("[h2dbg] sid=%u st=%d end=%d blk=%u done=%d\n", sid, h->head_status, end_stream, len, s->head_done);
+    }
+#endif
     if (s->head_done) {                                              // trailers: nothing to hand on
         if (!end_stream) { stream_rst(h, sid, E_PROTOCOL); stream_end(h, s, H2_END_RESET, E_PROTOCOL); return 0; }
     } else {

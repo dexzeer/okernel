@@ -15,7 +15,7 @@ CFLAGS = -m64 -mcmodel=kernel -ffreestanding -nostdlib -fno-builtin -fno-stack-p
          -nostartfiles -nodefaultlibs -fno-pic -fno-pie -mno-red-zone -mno-sse -mno-sse2 -mno-mmx \
          -fno-asynchronous-unwind-tables -fno-unwind-tables \
          -O2 -fno-strict-aliasing -MMD -MP \
-         -Wall -Wextra -Werror=implicit-function-declaration -Werror=int-conversion -DKERNEL -Isrc
+         -Wall -Wextra -Werror=implicit-function-declaration -Werror=int-conversion -DKERNEL -DBW_ENABLED -Isrc
 FP_CFLAGS = $(filter-out -mno-sse -mno-sse2,$(CFLAGS)) -msse2 -mfpmath=sse
 
 # Assembler flags
@@ -58,10 +58,10 @@ userland/.gen:
 WEB_OBJ = src/web/wdom.o src/web/html5.o src/web/charset.o src/web/wurl.o \
           src/web/css_values.o src/web/css_parse.o src/web/css_select.o src/web/css_style.o \
           src/web/lay_tree.o src/web/lay_main.o src/web/lay_inline.o src/web/lay_flex.o \
-          src/web/lay_grid.o src/web/lay_table.o src/web/lay_dl.o src/web/bidi.o src/web/cstyles.o \
+          src/web/lay_grid.o src/web/lay_table.o src/web/lay_dl.o src/web/bidi.o src/web/cstyles.o src/web/ascript.o \
           src/web/paint.o src/web/raster.o src/web/font.o src/web/svg.o src/web/image.o \
           src/web/wdoc.o src/web/pscan.o src/web/fontdata.o src/web/callstack.o \
-          src/web/wjs.o src/web/wjs_gl.o src/web/wjs_dom.o src/web/wgl.o src/web/wgl_sl.o src/web/wgl_ir.o src/web/wgl_exec.o src/web/wgl_tex.o src/web/wgl_rast.o src/web/wjs_media.o src/web/wjs_canvas.o src/web/wjs_crypto.o src/web/wjs_wasm.o src/web/wasm.o src/web/wcanvas.o src/web/wjs_sys.o src/web/wjs_prelude.o src/web/wcookie.o
+          src/web/wjs.o src/web/wjs_gl.o src/web/wjs_dom.o src/web/wgl.o src/web/wgl_sl.o src/web/wgl_ir.o src/web/wgl_exec.o src/web/wgl_tex.o src/web/wgl_rast.o src/web/wjs_media.o src/web/wjs_canvas.o src/web/wjs_crypto.o src/web/wjs_wasm.o src/web/wasm.o src/web/wasm_jit.o src/web/wcanvas.o src/web/wjs_sys.o src/web/wjs_prelude.o src/web/wcookie.o
 WEB_HEADERS := $(wildcard src/web/*.h) $(wildcard src/ojs/*.h)
 src/wallpaper.o: src/wallpaper.asm tools/wallpaper/wallpaper.jpg
 	$(AS) $(ASFLAGS) $< -o $@
@@ -78,7 +78,7 @@ src/web/wjs_prelude.o: src/web/wjs_prelude.asm src/web/wjs_prelude.js
 # SSE2 doubles (thread context only; a context switch saves XMM); our libm (src/kmath.c), the realm clock (src/kclock.c). vm.c is the
 # interpreter: GCC copies its dispatch jump into every instruction.
 OJS_CFLAGS = -m64 -mcmodel=kernel -ffreestanding -fno-pic -fno-pie -mno-red-zone -O2 -fno-strict-aliasing \
-             -fno-stack-protector -msse2 -mfpmath=sse -mno-mmx \
+             -fno-stack-protector -msse2 -mfpmath=sse -mno-mmx -DOJS_NATIVE_PROF \
              -fno-asynchronous-unwind-tables -fno-unwind-tables -DKERNEL -Isrc -MMD -MP -Werror=implicit-function-declaration -Werror=int-conversion \
              -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare
 OJS_SRC = gc str obj util conv num unicode unicode_data lex parse compile ops vm realm b_object b_function \
@@ -86,7 +86,7 @@ OJS_SRC = gc str obj util conv num unicode unicode_data lex parse compile ops vm
           b_json b_date re b_regexp module api srctext intl intl_data b_intl
 OJS_OBJ = $(patsubst %,src/ojs/%.o,$(OJS_SRC)) src/kmath.o src/kclock.o
 src/ojs/vm.o: src/ojs/vm.c
-	$(CC) $(OJS_CFLAGS) --param max-goto-duplication-insns=64 -c $< -o $@
+	$(CC) $(OJS_CFLAGS) --param max-goto-duplication-insns=64 -DOJS_OPSTATS -c $< -o $@
 src/ojs/%.o: src/ojs/%.c
 	$(CC) $(OJS_CFLAGS) -c $< -o $@
 # kmath: computes in x87 extended precision (see the file header)
@@ -109,7 +109,7 @@ src/gamewin.o: src/gamewin.c
 	$(CC) $(OJS_CFLAGS) -c $< -o $@
 src/game/levels.o: src/game/levels.asm games/level1.dmccl games/level2.dmccl games/level3.dmccl games/level4.dmccl
 	$(AS) $(ASFLAGS) $< -o $@
-DESKTOP_OBJ = src/mplay.o $(MEDIA_OBJ) $(GAME_OBJ) src/hda.o src/ac97.o src/audio_rate.o src/pcix.o src/acpi_pm.o src/xhci.o src/wifigui.o src/rtw/rtw_hw.o src/rtw/rtw_pci.o src/rtw/rtw_wifi.o src/rtw/wsta.o src/rtw/wcrypto.o src/rtw/rtw_tables.o src/rtw/rtwfw.o src/hid.o src/devlog.o src/dwi2c.o src/hidi2c.o src/ptp.o src/i2caml.o src/i2chid.o src/klog.o src/virtio.o src/vgpu.o src/i915.o src/cpufreq.o src/fpu.o src/simd.o src/simd_test.o src/prof.o src/acpi.o src/lapic.o src/smp.o src/graphics.o src/window.o src/winfx.o src/paging.o src/process.o src/sched.o src/sys_proc.o src/elf.o src/spinlock.o src/ata.o src/part.o src/pfs.o src/panic.o src/recovery.o src/textview.o src/lx.o src/lx_elf.o src/lx_sys.o src/lx_tty.o src/lx_fb.o src/lx_okwin.o src/lx_snd.o src/lx_sig.o src/lx_sys2.o src/lx_net.o src/lx_ev.o src/lx_pe.o src/lxfs.o src/userland_seed.o src/net/pci.o src/net/e1000.o src/net/network.o src/filesystem.o src/editor.o src/okai.o src/okai_ui.o src/taskbar.o src/cursor.o src/wallpaper.o src/textslot.o src/cjk.o src/ablock.o \
+DESKTOP_OBJ = src/verdict.o src/mplay.o $(MEDIA_OBJ) $(GAME_OBJ) src/hda.o src/ac97.o src/audio_rate.o src/pcix.o src/acpi_pm.o src/xhci.o src/wifigui.o src/rtw/rtw_hw.o src/rtw/rtw_pci.o src/rtw/rtw_wifi.o src/rtw/wsta.o src/rtw/wcrypto.o src/rtw/rtw_tables.o src/rtw/rtwfw.o src/hid.o src/devlog.o src/dwi2c.o src/hidi2c.o src/ptp.o src/i2caml.o src/i2chid.o src/klog.o src/virtio.o src/vgpu.o src/i915.o src/cpufreq.o src/fpu.o src/simd.o src/simd_test.o src/prof.o src/acpi.o src/lapic.o src/smp.o src/graphics.o src/window.o src/winfx.o src/paging.o src/process.o src/sched.o src/sys_proc.o src/elf.o src/spinlock.o src/ata.o src/part.o src/pfs.o src/panic.o src/recovery.o src/textview.o src/lx.o src/lx_elf.o src/lx_sys.o src/lx_tty.o src/lx_fb.o src/lx_okwin.o src/lx_snd.o src/lx_sig.o src/lx_sys2.o src/lx_net.o src/lx_ev.o src/lx_pe.o src/lxfs.o src/userland_seed.o src/net/pci.o src/net/e1000.o src/net/network.o src/filesystem.o src/editor.o src/okai.o src/okai_ui.o src/taskbar.o src/cursor.o src/wallpaper.o src/textslot.o src/cjk.o src/ablock.o src/bw.o \
               src/font_data.o $(WEB_OBJ) $(OJS_OBJ) \
              src/crypto/sha256.o src/crypto/sha1.o src/crypto/ocsp.o src/crypto/hmac.o src/crypto/hkdf.o \
              src/crypto/aead.o src/crypto/aes.o src/crypto/chacha20.o src/crypto/poly1305.o \
@@ -135,10 +135,10 @@ win:
 # tests/web/; ASan: SAN="-fsanitize=address,undefined" sh tests/web/build.sh).
 WEB_HOST_SRC = src/web/wdom.c src/web/html5.c src/web/charset.c src/web/css_values.c src/web/css_parse.c \
                src/web/css_select.c src/web/css_style.c src/web/wurl.c src/web/font.c src/web/raster.c \
-               src/web/lay_tree.c src/web/lay_main.c src/web/lay_inline.c src/web/lay_flex.c src/web/lay_grid.c src/web/bidi.c src/web/cstyles.c \
+               src/web/lay_tree.c src/web/lay_main.c src/web/lay_inline.c src/web/lay_flex.c src/web/lay_grid.c src/web/bidi.c src/web/cstyles.c src/web/ascript.c \
                src/web/lay_table.c src/web/lay_dl.c src/web/paint.c src/web/svg.c src/web/wdoc.c src/web/image.c src/cjk.c src/web/wcookie.c src/ablock.c
 # media engine sources the script realm links (wjs_media.c) + the WebGL 2 stack wjs_gl.c calls into
-WEB_HOST_MEDIA = src/web/wjs_media.c src/web/wjs_canvas.c src/web/wjs_crypto.c src/web/wjs_wasm.c src/web/wasm.c src/crypto/sha1.c src/crypto/sha256.c src/crypto/sha512.c src/web/wcanvas.c src/media/meng.c src/media/webm.c src/media/opus_dec.c src/media/opus_packet.c src/media/celt.c src/media/celt_tables.c src/media/ec.c src/media/vp9.c src/media/vp9_recon.c src/media/vp9_simd.c src/media/vcvt.c src/media/vp9_lf.c src/media/vp9_tables.c src/media/mp4.c src/media/aac.c src/media/aac_tables.c src/media/resample.c src/media/h264.c src/media/h264_slice.c src/media/h264_recon.c src/media/h264_cabac.c src/media/h264_inter.c src/media/h264_lf.c src/media/h264_tables.c
+WEB_HOST_MEDIA = src/web/wjs_media.c src/web/wjs_canvas.c src/web/wjs_crypto.c src/web/wjs_wasm.c src/web/wasm.c src/web/wasm_jit.c src/crypto/sha1.c src/crypto/sha256.c src/crypto/sha512.c src/web/wcanvas.c src/media/meng.c src/media/webm.c src/media/opus_dec.c src/media/opus_packet.c src/media/celt.c src/media/celt_tables.c src/media/ec.c src/media/vp9.c src/media/vp9_recon.c src/media/vp9_simd.c src/media/vcvt.c src/media/vp9_lf.c src/media/vp9_tables.c src/media/mp4.c src/media/aac.c src/media/aac_tables.c src/media/resample.c src/media/h264.c src/media/h264_slice.c src/media/h264_recon.c src/media/h264_cabac.c src/media/h264_inter.c src/media/h264_lf.c src/media/h264_tables.c
 WEB_HOST_GL = src/web/wjs_gl.c src/web/wgl.c src/web/wgl_sl.c src/web/wgl_ir.c src/web/wgl_exec.c src/web/wgl_tex.c src/web/wgl_rast.c
 # the ojs objects tests/web/build.sh made (globbed when the recipe runs)
 WEB_HOST_LINK = build-host/fontdata.o build-host/wjs_prelude.o build-host/ojs-web64-nopie_O2/*.o -lm
@@ -149,18 +149,19 @@ wpt-th:
 web-tests:
 	mkdir -p build-host
 	sh tests/web/build.sh
-	$(WEB_HOST_CC) -o build-host/t_webcss tests/web/test_css.c $(WEB_HOST_SRC) src/web/wjs.c src/web/wjs_dom.c src/web/wjs_sys.c $(WEB_HOST_MEDIA) $(WEB_HOST_GL) $(WEB_HOST_LINK) && ./build-host/t_webcss | tail -n 2
-	$(WEB_HOST_CC) -o build-host/t_font tests/web/test_font.c $(WEB_HOST_SRC) src/web/wjs.c src/web/wjs_dom.c src/web/wjs_sys.c $(WEB_HOST_MEDIA) $(WEB_HOST_GL) $(WEB_HOST_LINK) && ./build-host/t_font | tail -n 2
-	$(WEB_HOST_CC) -o build-host/t_lazy tests/web/test_lazy.c $(WEB_HOST_SRC) src/web/wjs.c src/web/wjs_dom.c src/web/wjs_sys.c $(WEB_HOST_MEDIA) $(WEB_HOST_GL) $(WEB_HOST_LINK) && ./build-host/t_lazy | tail -n 2
-	gcc -m64 -O1 -Isrc -o build-host/t_cookie tests/web/test_cookie.c src/web/wcookie.c src/web/wurl.c && ./build-host/t_cookie | tail -n 1
-	gcc -m64 -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -o build-host/t_hpack tests/test_hpack.c && ASAN_OPTIONS=detect_leaks=1 ./build-host/t_hpack | tail -n 1
-	gcc -m64 -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -o build-host/t_h2 tests/test_h2.c && ASAN_OPTIONS=detect_leaks=1 ./build-host/t_h2 | tail -n 1
-	$(WEB_HOST_CC) -fsanitize=address,undefined -fno-sanitize-recover=undefined -o build-host/t_pscan tests/web/test_pscan.c src/web/pscan.c src/web/wurl.c && ./build-host/t_pscan | tail -n 1
+	$(WEB_HOST_CC) -o build-host/t_webcss tests/web/test_css.c $(WEB_HOST_SRC) src/web/wjs.c src/web/wjs_dom.c src/web/wjs_sys.c $(WEB_HOST_MEDIA) $(WEB_HOST_GL) $(WEB_HOST_LINK) && sh tests/web/runq.sh build-host/t_webcss.log 2 -- ./build-host/t_webcss
+	$(WEB_HOST_CC) -o build-host/t_font tests/web/test_font.c $(WEB_HOST_SRC) src/web/wjs.c src/web/wjs_dom.c src/web/wjs_sys.c $(WEB_HOST_MEDIA) $(WEB_HOST_GL) $(WEB_HOST_LINK) && sh tests/web/runq.sh build-host/t_font.log 2 -- ./build-host/t_font
+	$(WEB_HOST_CC) -o build-host/t_lazy tests/web/test_lazy.c $(WEB_HOST_SRC) src/web/wjs.c src/web/wjs_dom.c src/web/wjs_sys.c $(WEB_HOST_MEDIA) $(WEB_HOST_GL) $(WEB_HOST_LINK) && sh tests/web/runq.sh build-host/t_lazy.log 2 -- ./build-host/t_lazy
+	gcc -m64 -O1 -Isrc -o build-host/t_cookie tests/web/test_cookie.c src/web/wcookie.c src/web/wurl.c && sh tests/web/runq.sh build-host/t_cookie.log 1 -- ./build-host/t_cookie
+	gcc -m64 -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -o build-host/t_hpack tests/test_hpack.c && ASAN_OPTIONS=detect_leaks=1 sh tests/web/runq.sh build-host/t_hpack.log 1 -- ./build-host/t_hpack
+	gcc -m64 -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -o build-host/t_h2 tests/test_h2.c && ASAN_OPTIONS=detect_leaks=1 sh tests/web/runq.sh build-host/t_h2.log 1 -- ./build-host/t_h2
+	$(WEB_HOST_CC) -fsanitize=address,undefined -fno-sanitize-recover=undefined -o build-host/t_pscan tests/web/test_pscan.c src/web/pscan.c src/web/wurl.c && sh tests/web/runq.sh build-host/t_pscan.log 1 -- ./build-host/t_pscan
 	./build-host/wbrowse tests/web/js/basic.html 800 600 build-host/js-basic.ppm 3 | grep RESULT
 	./build-host/wbrowse tests/web/js/fragparse.html 640 400 build-host/js-frag.ppm 3 | grep 'RESULT ALLPASS'
 	./build-host/wbrowse tests/web/js/bbox_spacing.html 640 400 build-host/js-bbox.ppm 3 | grep 'RESULT ALLPASS'
 	./build-host/wbrowse tests/web/js/media_loadstart.html 300 200 build-host/js-mls.ppm 2 | grep 'RESULT ALLPASS'
 	./build-host/wbrowse tests/web/js/event_enum.html 300 200 build-host/js-evenum.ppm 2 | grep 'RESULT ALLPASS'
+	./build-host/wbrowse tests/web/js/css_surface.html 800 600 build-host/js-csss.ppm 2 | grep 'RESULT ALLPASS'
 	./build-host/wbrowse tests/web/js/xml_offset_xhr.html 640 400 build-host/js-xox.ppm 3 | grep 'RESULT ALLPASS'
 	sh tests/web/test_webgl.sh
 	./build-host/wbrowse tests/web/js/loc_assign_window.html 400 300 build-host/js-locw.ppm 3 | grep 'script navigation -> file:///verify?a=1&b=2'
@@ -205,6 +206,7 @@ host-tests:
 	gcc -m64 -O1 -fsanitize=address,undefined -Isrc -o build-host/t_acpi tests/test_acpi.c && ./build-host/t_acpi | tail -n 1
 	gcc -m64 -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -Isrc -o build-host/t_hid tests/test_hid.c src/hid.c && ./build-host/t_hid | tail -n 1
 	gcc -m64 -O2 -Isrc -o build-host/t_ablock tests/test_ablock.c src/ablock.c src/web/wdom.c && ./build-host/t_ablock | tail -n 2
+	gcc -m64 -O2 -DBW_ENABLED -Isrc -o build-host/t_bw tests/test_bw.c src/bw.c && ./build-host/t_bw | tail -n 1
 	gcc -m64 -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -Isrc -o build-host/t_touch tests/test_touch.c src/hid.c src/ptp.c src/dwi2c.c src/hidi2c.c src/i2caml.c && ./build-host/t_touch | tail -n 1
 	gcc -m64 -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -Isrc -o build-host/t_rtw -DRTWPCI_HOST tests/test_rtw.c src/rtw/rtw_pci.c src/rtw/rtw_tables.c src/rtw/wsta.c src/rtw/wcrypto.c src/crypto/sha1.c src/crypto/aes.c && ./build-host/t_rtw | tail -n 1
 	gcc -m64 -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -o build-host/t_wcrypto tests/test_wcrypto.c src/rtw/wcrypto.c src/crypto/sha1.c src/crypto/aes.c && (python3 tests/wcrypto_vectors.py 1 | ./build-host/t_wcrypto | tail -n 1)

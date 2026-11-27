@@ -2,6 +2,18 @@
 
 #include "ojs_int.h"
 #include "atoms.h"
+#include "vm.h"
+
+#ifndef KERNEL
+// host builds (wbrowse/test harnesses) have no serial line: route to stderr
+#include <stdarg.h>
+#include <stdio.h>
+void serial_printf(const char* fmt, ...) {
+    va_list ap; va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+}
+#endif
 
 // ---------------------------------------------------------------- formatting
 
@@ -123,7 +135,7 @@ static void trace_throw(ojs* J, jv v) {
     J->exc = saved; J->has_exc = had;
     if (d) {
         int lines = 0;
-        for (char* p = d; *p; p++) if (*p == '\n' && ++lines == (mode > 1 ? 4 : 1)) { *p = 0; break; }
+        for (char* p = d; *p; p++) if (*p == '\n' && ++lines == (mode > 2 ? 10 : mode > 1 ? 4 : 1)) { *p = 0; break; }
         trace_out("THROW %s", d);
         if (mode > 1 && d[0] == '<') {
             trace_out("      raw value %016llx", (unsigned long long)(uintptr_t)v);
@@ -243,7 +255,30 @@ jv throw_oom(ojs* J) {
     return JV_EXC;
 }
 
-jv throw_stack_overflow(ojs* J) { return throw_range(J, "Maximum call stack size exceeded"); }
+jv throw_stack_overflow(ojs* J) {
+#if defined(KERNEL) && KERNEL
+    // TEMP probe: one-shot dump of the VM frame chain at overflow — names the recursion
+    // (t->name; pc offset locates the opcode). Fires for the first 4 overflows per boot.
+    static int dumps;
+    if (dumps < 4 && J->frame) {
+        dumps++;
+        extern void serial_printf(const char* fmt, ...);
+        serial_printf("[ovf] depth=%d sttop=%016llx limit=%d edepth=%d\n",
+            J->call_depth, (unsigned long long)(uintptr_t)J->stack_top, (int)J->stack_limit, J->entry_depth);
+        int n = 0;
+        for (struct ojs_frame* f = J->frame; f && n < 48; f = f->prev, n++) {
+            struct ftempl* t = f->t;
+            if (!t) { serial_printf("[ovf] f%d anon-templ\n", n); continue; }
+            uint32_t ln = t->name ? str_len(t->name) : 0;
+            serial_printf("[ovf] f%d name=", n);
+            if (ln) { for (uint32_t i = 0; i < ln && i < 60; i++) { uint32_t c = str_at(t->name, i); serial_printf("%c", c < 128 && c >= 32 ? (char)c : '?'); } }
+            else serial_printf("(anon)");
+            serial_printf(" pc=%d\n", f->pc && t->code ? (int)(f->pc - t->code) : -1);
+        }
+    }
+#endif
+    return throw_range(J, "Maximum call stack size exceeded");
+}
 
 jv take_exc(ojs* J) {
     jv e = J->exc;
@@ -255,8 +290,34 @@ jv take_exc(ojs* J) {
 
 int check_stack(ojs* J) {
     char probe;
-    if (J->stack_top && J->stack_limit &&
-        (uintptr_t)J->stack_top - (uintptr_t)&probe > J->stack_limit) {
+    if (!J->stack_top || !J->stack_limit) return 0;
+    uint64_t gap = (uint64_t)(uintptr_t)J->stack_top - (uint64_t)(uintptr_t)&probe;
+    if (gap > 16u * 1024 * 1024) {
+        // stack_top belongs to a DIFFERENT C stack (a leaked entry left it pinned to a dead
+        // job stack while JS now runs on the main stack, or parallel realms/worker entries):
+        // the unsigned gap is then garbage (gigabytes). Rebase onto the current stack once
+        // and keep checking within it — a stale cross-stack pointer must not fake an overflow.
+#if defined(KERNEL) && KERNEL
+        {
+            extern void serial_printf(const char* fmt, ...);
+            static int logged;
+            if (logged < 4) { logged++; serial_printf("[chk] rebase sttop=%016llx probe=%016llx edepth=%d\n",
+                (unsigned long long)(uintptr_t)J->stack_top, (unsigned long long)(uintptr_t)&probe, J->entry_depth); }
+        }
+#endif
+        J->stack_top = (char*)&probe + 4096;   // slack for this frame; usage measured from here
+        return 0;
+    }
+    if (gap > J->stack_limit) {
+#if defined(KERNEL) && KERNEL
+        {
+            extern void serial_printf(const char* fmt, ...);
+            static int once;
+            if (once < 2) { once++; serial_printf("[chk] over=%d sttop=%016llx probe=%016llx\n",
+                (int)(gap - J->stack_limit), (unsigned long long)(uintptr_t)J->stack_top,
+                (unsigned long long)(uintptr_t)&probe); }
+        }
+#endif
         throw_stack_overflow(J);
         return -1;
     }

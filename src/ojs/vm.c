@@ -78,12 +78,49 @@ struct vstack_chunk {
 
 #define CHUNK_VALUES (64 * 1024)
 
+#if defined(KERNEL) && KERNEL || !defined(KERNEL)
+unsigned long long vstk_alloc_n, vstk_alloc_slots, vstk_free_n, vstk_free_slots, vstk_skip_n;   // TEMP probe
+#endif
+
+#if defined(KERNEL) && KERNEL
+// TEMP wild-write probe: a vstack_chunk header (prev/base/top/end) that has been smashed by a
+// wild write makes every later vstack_alloc hand out frames INSIDE the kernel heap (the frames
+// then overwrite whatever lives there - the jreg nodes were the observed victims). Check the
+// invariant on every alloc and free so the cascade is caught at the FIRST step after the smash.
+static void vchunk_bad(struct vstack_chunk* c, const char* where) {
+    extern int serial_printf(const char* fmt, ...);
+    serial_printf("[vchunk] SMASHED header at %s: prev=%p base=%p top=%p end=%p\n",
+                  where, (void*)c->prev, (void*)c->base, (void*)c->top, (void*)c->end);
+    extern void kpanic(const char* fmt, ...);
+    kpanic("[vchunk] vstack chunk header corrupted (%s)", where);
+}
+static void vchunk_check(struct vstack_chunk* c, const char* where) {
+    if (!c) return;
+    if ((uintptr_t)c->base > (uintptr_t)c->top || (uintptr_t)c->top > (uintptr_t)c->end) vchunk_bad(c, where);
+    if (c->prev && ((uintptr_t)c->prev < 0x1000 || ((uintptr_t)c->prev & 7))) vchunk_bad(c, where);
+}
+#else
+static inline void vchunk_check(struct vstack_chunk* c, const char* where) { (void)c; (void)where; }
+#endif
+
 static inline jv* vstack_alloc(ojs* J, uint32_t n) {
     struct vstack_chunk* c = J->vchunks;
+    vchunk_check(c, "alloc");
     if (!c || c->top + n > c->end) {
         uint32_t cap = n > CHUNK_VALUES ? n : CHUNK_VALUES;
-        struct vstack_chunk* nc = (struct vstack_chunk*)ojs_sys_malloc(sizeof *nc + (size_t)cap * sizeof(jv));
+        struct vstack_chunk* nc = (struct vstack_chunk*)ojs_dbg_malloc(sizeof *nc + (size_t)cap * sizeof(jv), "vchunk");
         if (!nc) { throw_oom(J); return 0; }
+#if defined(KERNEL) && KERNEL || !defined(KERNEL)
+        {   // TEMP probe: chunk churn — a growing top-base gap here means a call path never rewinds
+            static unsigned vstk_n;
+            if ((++vstk_n & 15) == 0 && c) {
+                extern int serial_printf(const char* fmt, ...);
+                serial_printf("[vstk] chunk#%u n=%u prev_used=%uk net=[%llu:%llu - %llu:%llu] skip=%llu\n", vstk_n, n,
+                              (unsigned)((size_t)(c->top - c->base) >> 10),
+                              vstk_alloc_n, vstk_alloc_slots, vstk_free_n, vstk_free_slots, vstk_skip_n);
+            }
+        }
+#endif
         nc->base = (jv*)(nc + 1);
         nc->top = nc->base;
         nc->end = nc->base + cap;
@@ -93,18 +130,65 @@ static inline jv* vstack_alloc(ojs* J, uint32_t n) {
     }
     jv* p = c->top;
     c->top += n;
+#if defined(KERNEL) && KERNEL || !defined(KERNEL)
+    vstk_alloc_n++; vstk_alloc_slots += n;   // TEMP probe
+#endif
     return p;
 }
 
-static inline void vstack_free(ojs* J, jv* p) {
+static inline void vstack_free(ojs* J, jv* p, uint32_t n) {
     struct vstack_chunk* c = J->vchunks;
     if (!c) return;
-    if (p >= c->base && p <= c->end) { c->top = p; }
+    vchunk_check(c, "free");
+    if (p >= c->base && p <= c->end) {
+#if defined(KERNEL) && KERNEL
+        if ((uintptr_t)(p + n) != (uintptr_t)c->top) {   // TEMP probe: the freed block must end
+            // exactly at top: every vstack block is allocated and freed strictly LIFO (the calls
+            // nest). Anything else rewinds top PAST live frames - the chunk then empties and
+            // drops while those frames still run in it (the observed wild-write root).
+            extern int serial_printf(const char* fmt, ...);
+            serial_printf("[vstk] OUT-OF-ORDER free p=%p n=%u top=%p base=%p ra0=%p ra1=%p\n",
+                          (void*)p, n, (void*)c->top, (void*)c->base,
+                          __builtin_return_address(0), __builtin_return_address(1));
+            extern void kpanic(const char* fmt, ...);
+            kpanic("[vstk] out-of-order vstack free");
+        }
+#endif
+#if defined(KERNEL) && KERNEL || !defined(KERNEL)
+        vstk_free_n++; vstk_free_slots += n;   // TEMP probe
+#endif
+        c->top = p;
+    }
+#if defined(KERNEL) && KERNEL || !defined(KERNEL)
+    else {
+        vstk_skip_n++;                                       // TEMP probe: rewind's bounds check failed
+        {   // the first skip is fatal: the crash record's resolved trace names the caller that
+            // freed a block from a dead chunk (the out-of-order rewind that dropped it precedes)
+            extern int serial_printf(const char* fmt, ...);
+            unsigned depth = 0;
+            for (struct vstack_chunk* k = J->vchunks; k; k = k->prev) depth++;
+            serial_printf("[vskip] p=%p n=%u base=%p end=%p top=%p depth=%u ra0=%p ra1=%p\n",
+                          (void*)p, n, (void*)c->base, (void*)c->end, (void*)c->top, depth,
+                          __builtin_return_address(0), __builtin_return_address(1));
+#if defined(KERNEL) && KERNEL
+            extern void kpanic(const char* fmt, ...);
+            kpanic("[vskip] vstack free from a dead chunk");
+#endif
+        }
+    }
+#endif
     // drop an empty chunk (keep the first)
     if (c->top == c->base && c->prev) {
         J->vchunks = c->prev;
-        ojs_sys_free(c);
+        ojs_dbg_free(c);
     }
+}
+
+void vm_chunk_stats(ojs* J, unsigned* nch, size_t* slots) {
+    unsigned n = 0; size_t s = 0;
+    for (struct vstack_chunk* c = J->vchunks; c; c = c->prev) { n++; s += (size_t)(c->top - c->base); }
+    *nch = n;
+    *slots = s;
 }
 
 void vm_mark_roots(ojs* J) {
@@ -116,6 +200,8 @@ void vm_mark_roots(ojs* J) {
         gc_mark_value(J, f->this_v);
         gc_mark_value(J, f->new_target);
         gc_mark_value(J, f->completion);
+        gc_mark_value(J, f->resume_value);   // run_frame() stores the await/yield resume value here before vm_run reads and clears it
+        gc_mark_value(J, f->eval_vars);
         gc_mark_ptr(J, f->gen);
         for (struct upval* u = f->open; u; u = u->next_open) gc_mark_ptr(J, u);
     }
@@ -125,6 +211,44 @@ void vm_mark_roots(ojs* J) {
 
 void ftempl_trace(ojs* J, struct gch* g) {
     struct ftempl* t = (struct ftempl*)g;
+#if defined(KERNEL) && KERNEL
+    {   // TEMP probe: a NaN-boxed tag over a str* field means a jv was written over a live
+        // function template. Dump the realm state before the mark walks the garbage.
+        extern int serial_printf(const char* fmt, ...);
+        if ((t->name && ((uintptr_t)t->name >> 48) != 0xffff) ||
+            (t->filename && ((uintptr_t)t->filename >> 48) != 0xffff) ||
+            (t->source && ((uintptr_t)t->source >> 48) != 0xffff)) {
+            serial_printf("[ftcorrupt] t=%p flags=%x nlocals=%u nparams=%u jit=%p\n", g, t->flags, t->nlocals, t->nparams, t->jit);
+            serial_printf("[ftcorrupt] name=%016llx file=%016llx src=%016llx code=%p consts=%p nic=%u\n",
+                (unsigned long long)(uintptr_t)t->name, (unsigned long long)(uintptr_t)t->filename,
+                (unsigned long long)(uintptr_t)t->source, (void*)t->code, (void*)t->consts, t->nic);
+            {   // header + the first words of the object: a wrong type byte means the template was
+                // swept and its memory reused (a missed mark); right type + junk fields means a wild write
+                const uint64_t* w = (const uint64_t*)g;
+                serial_printf("[ftcorrupt] hdr type=%u flags=%u aux=%u words:", w[0] & 0xff, (w[0] >> 8) & 0xff, (w[0] >> 16) & 0xffff);
+                for (int i = 0; i < 12; i++) serial_printf(" %016llx", (unsigned long long)w[i]);
+                serial_printf("\n");
+            }
+            serial_printf("[ftcorrupt] chunks:");
+            for (struct vstack_chunk* c = J->vchunks; c; c = c->prev)
+                serial_printf(" [%p,%p)", (void*)c->base, (void*)c->top);
+            serial_printf("\n");
+            {   // TEMP probe: a jv PTR written over t->jit looks like a valid kernel pointer -
+                // only the jit registry can tell it from a live jitcode
+                extern int jit_pool_has(struct jitcode* c);
+                if (t->jit && !jit_pool_has(t->jit))
+                    serial_printf("[ftcorrupt] jit=%p NOT REGISTERED (freed or overwritten)\n", (void*)t->jit);
+            }
+            int n = 0;
+            for (struct ojs_frame* f = J->frame; f && n < 24; f = f->prev, n++)
+                serial_printf("[ftcorrupt] f%d fn=%p t=%p block=%p pc=%d open=%p\n", n,
+                              (void*)f->fn, (void*)f->t, (void*)f->block,
+                              f->pc && f->t && f->t->code ? (int)(f->pc - f->t->code) : -1, (void*)f->open);
+            extern void kpanic(const char* fmt, ...);
+            kpanic("ftempl fields hold jv values");
+        }
+    }
+#endif
     gc_mark_bytes(J, t->code);
     gc_mark_valarr(J, t->consts);
     gc_mark_bytes(J, t->upvals);
@@ -176,6 +300,8 @@ void frame_trace(ojs* J, struct gch* g) {
     gc_mark_value(J, f->this_v);
     gc_mark_value(J, f->new_target);
     gc_mark_value(J, f->completion);
+    gc_mark_value(J, f->resume_value);   // same: the resume value lives in this field between run_frame() and vm_run's entry read
+    gc_mark_value(J, f->eval_vars);
     gc_mark_ptr(J, f->gen);
     for (struct upval* u = f->open; u; u = u->next_open) gc_mark_ptr(J, u);
     for (int i = 0; i < f->argc; i++) gc_mark_value(J, f->argv[i]);
@@ -386,7 +512,7 @@ jv vm_call(ojs* J, jv fv, jv this_v, int argc, jv* argv, jv new_target) {
     struct obj* o = jv_obj(fv);
     if (!(o->flags & OF_CALLABLE)) return throw_type(J, "object is not a function");
     if (!jv_is_undef(new_target) && !(o->flags & OF_CONSTRUCTOR)) return throw_type(J, "object is not a constructor");
-    if (++J->call_depth > 4000) { J->call_depth--; return throw_stack_overflow(J); }
+    if (++J->call_depth > 14000) { J->call_depth--; return throw_stack_overflow(J); }
     if (check_stack(J)) { J->call_depth--; return JV_EXC; }
     jv r;
     switch (obj_class(o)) {
@@ -547,7 +673,7 @@ static jv call_closure(ojs* J, struct func* fn, jv this_v, int argc, jv* argv, j
     jv r = vm_run(J, &f);
     // the this binding may have been set by super() (possibly from an arrow)
     jv tv = t->this_slot >= 0 ? block[t->this_slot] : f.this_v;
-    vstack_free(J, block);
+    vstack_free(J, block, n);
     if (r == JV_EXC || !is_ctor) return r;
     // [[Construct]] result
     if (jv_is_obj(r)) return r;
@@ -567,7 +693,7 @@ jv vm_run_func(ojs* J, struct func* fn, jv this_v, jv new_target) {
     struct ojs_frame f;
     frame_init(J, &f, fn, block, n, this_v, 0, 0, new_target);
     jv r = vm_run(J, &f);
-    vstack_free(J, block);
+    vstack_free(J, block, n);
     return r;
 }
 
@@ -581,7 +707,7 @@ jv vm_run_script(ojs* J, struct ftempl* t, jv this_v) {
     struct ojs_frame f;
     frame_init(J, &f, fn, block, n, this_v, 0, 0, JV_UNDEFINED);
     jv r = vm_run(J, &f);
-    vstack_free(J, block);
+    vstack_free(J, block, n);
     return r;
 }
 
@@ -594,8 +720,7 @@ static jv jit_run_frame(ojs* J, struct ojs_frame* f);
 static inline jv call_plain(ojs* J, struct func* fn, jv this_v, int argc, jv* argv) {
     struct ftempl* t = fn->t;
     if (t->flags & TF_LAZY && !lazy_compile_body(J, t)) return JV_EXC;
-    if (++J->call_depth > 4000 ||
-        (J->stack_top && (uintptr_t)J->stack_top - (uintptr_t)__builtin_frame_address(0) > J->stack_limit)) {
+    if (++J->call_depth > 14000 || check_stack(J)) {
         J->call_depth--;
         return throw_stack_overflow(J);
     }
@@ -610,7 +735,19 @@ static inline jv call_plain(ojs* J, struct func* fn, jv this_v, int argc, jv* ar
     struct ojs_frame f;
     frame_init(J, &f, fn, block, n, this_v, argc, argv, JV_UNDEFINED);
     jv r = (t->jit && ojs_jit_mode) ? jit_run_frame(J, &f) : vm_run(J, &f);
-    vstack_free(J, block);
+#if defined(KERNEL) && KERNEL
+    if (f.locals != block || f.block != block) {   // TEMP probe: see jit_call_fast's [frmc] guard
+        extern int serial_printf(const char* fmt, ...);
+        serial_printf("[frmc] call_plain frame clobbered: block=%p locals=%p blockf=%p\n",
+                      (void*)block, (void*)f.locals, (void*)f.block);
+        const uint64_t* w = (const uint64_t*)&f;
+        for (size_t i = 0; i < sizeof f / 8; i++)
+            serial_printf("[frmc]  +%d %p\n", (int)(i * 8), (void*)w[i]);
+        extern void kpanic(const char* fmt, ...);
+        kpanic("[frmc] call_plain frame fields overwritten");
+    }
+#endif
+    vstack_free(J, block, n);
     J->call_depth--;
     return r;
 }

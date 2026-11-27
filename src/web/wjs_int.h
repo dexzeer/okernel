@@ -48,8 +48,8 @@ struct wjs_dyn {
 #define NF_IMGEVT  0x04  // load/error already fired for this <img>
 #define NF_LINKEVT 0x08  // load/error already queued for this <link rel=stylesheet>
 
-#define WJS_LOG_MAX 400
-#define WJS_DBG_MAX 1500          // engine trace lines (W.log level 4)
+#define WJS_LOG_MAX 4000
+#define WJS_DBG_MAX 15000          // engine trace lines (W.log level 4)
 #define WJS_REJ_MAX 32           // unhandled-rejection candidates held until the microtask queue is empty
 
 struct wmedia;               // media sessions (wjs_media.c)
@@ -57,7 +57,7 @@ struct wcvs;                 // canvases (wjs_canvas.c)
 struct wgljs;                // WebGL contexts (wjs_gl.c)
 struct wwasm;                // WebAssembly (wjs_wasm.c)
 
-#define WJS_MQ_MAX 16          // outgoing frame messages waiting for the shell
+#define WJS_MQ_MAX 64          // outgoing frame messages waiting for the shell (a single script run may post dozens)
 struct wjs {
     struct wdoc* doc;
     struct wdom* d;
@@ -103,6 +103,8 @@ struct wjs {
     // lifecycle
     int dcl_fired, load_fired;
     int t0;                  // creation time (ms)
+    double t0_f;             // creation time on the sub-ms clock (performance.now base)
+    int in_run;              // a wjs_run slice (or nested one) is executing in this realm
     int deadline;            // interrupt deadline (ms, 0 = none)
     int interrupted;
     int dead;                // realm aborted: never enter again

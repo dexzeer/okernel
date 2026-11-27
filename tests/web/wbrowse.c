@@ -116,7 +116,7 @@ static int http_get(const char* url, const char* method, const char* req_headers
             snprintf(bodyarg, sizeof bodyarg, " --data-binary @%s", rq);
         }
         snprintf(cmd, sizeof cmd,
-                 "curl -s -L --max-time 30 --compressed -A 'Mozilla/5.0 (X11; okernel i686) okai/0.6' -X %s%s%s "
+                 "curl -s -L --max-time 30 --compressed -A 'Mozilla/5.0 (X11; okernel x86_64) okai/0.6' -X %s%s%s "
                  "-D %s -o %s -w '%%{http_code} %%{url_effective} %%{content_type}' '%s' > %s 2>/dev/null",
                  method, hdrargs, bodyarg, hpath, bpath, url, mpath);
         int rc = system(cmd);
@@ -187,6 +187,11 @@ static int quiet;
 static void log_sink(const char* s) { if (!quiet) fputs(s, stdout); }
 static int t_base_ms;
 static int host_now(void) { return (int)now_ms() - t_base_ms; }
+static double host_now_f(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1000000.0;
+}
 static long long host_epoch(void) { return (long long)time(0); }
 
 // overridden by src/web/image.c when linked
@@ -205,6 +210,7 @@ int main(int argc, char** argv) {
     { extern int lay_memo_enabled; if (getenv("WB_NOMEMO")) lay_memo_enabled = 0; }
     t_base_ms = (int)now_ms();
     wjs_host.now_ms = host_now;
+    wjs_host.now_f = host_now_f;
     wjs_host.log = log_sink;
     wcookie_now = host_epoch;
 
@@ -336,6 +342,7 @@ again:
         if (js && wjs_media_active(js)) due = 5;
         if (now_ms() > deadline) break;
         if (due < 0 && wdoc_pending(d) > 0) due = 1;    // a request queued by the script that just ran
+        if (due < 0 && wdoc_anim_step(d)) due = 40;    // a css animation is running: keep the clock ticking
         if (due < 0) break;
         if (due > 0) usleep((due > 50 ? 50 : due) * 1000);
     }

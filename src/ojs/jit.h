@@ -20,6 +20,7 @@ struct jitcode {
     uint32_t n;                 // instructions with native code
     uint32_t* pcs;              // their bytecode offsets (ascending)
     void** addr;                // and native addresses
+    uint64_t crc;               // TEMP probe: fnv1a of the code bytes at registration; the sweep re-verifies (nothing legit writes jitcode after compile)
 };
 
 // 0: off, 1: tiered (hot functions), 2: everything at its first call (tests)
@@ -29,6 +30,7 @@ extern uint32_t ojs_jit_threshold;      // calls (or loop iterations) before a f
 int   jit_compile(ojs* J, struct ftempl* t);       // 0: t->jit is set; -1: not compiled (unsupported instructions, no memory, ...)
 void  jit_free(struct jitcode* c);
 void* jit_native_at(const struct jitcode* c, uint32_t pc_off);     // 0: no code for that instruction
+int   jit_verify_all(void);   // TEMP probe: sweep-time checksum of every registered jitcode (log-only)
 
 // statically computed operand stack depth before the instruction at pc_off (-1: unknown / unreachable); the interpreter checks it in
 // builds with OJS_JIT_CHECK. Returns -2 if the function cannot be analysed.

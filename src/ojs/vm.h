@@ -167,6 +167,7 @@ void     srccur_init(struct srccur* c, const struct srctext* t, uint32_t pos);
 uint32_t srccur_next(struct srccur* c);                 // next code unit, 0xFFFFFFFF at the end
 jv       srctext_slice(ojs* J, const struct srctext* t, uint32_t from, uint32_t to);
 void     srctext_compact(ojs* J, struct ftempl* top, struct ftempl* top2, const struct str* s);   // after a compile
+int      jit_fix_stack(struct ftempl* t);   // jit.c: birth-time flow analysis, grows stack_size to the real reach (finish_template calls it)
 
 // closure / bytecode function object (class OC_FUNCTION)
 struct func {

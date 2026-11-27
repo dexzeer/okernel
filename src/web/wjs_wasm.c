@@ -4,6 +4,8 @@
 
 #include "wjs_int.h"
 #include "wasm.h"
+#include "../serial.h"
+#include "../prof.h"
 
 #define JSX(ctx) ((struct wjs*)ojs_get_opaque(ctx))
 #define NATIVE(name) static ojsv name(ojs* ctx, ojsv this_val, int argc, ojsv* argv)
@@ -23,7 +25,15 @@ struct wwasm {
 };
 
 static char type_char(uint8_t t) {
-    switch (t) { case WT_I32: return 'i'; case WT_I64: return 'I'; case WT_F32: return 'f'; case WT_F64: return 'F'; case WT_FUNCREF: return 'r'; default: return 'e'; }
+    switch (t) { case WT_I32: return 'i'; case WT_I64: return 'I'; case WT_F32: return 'f'; case WT_F64: return 'F'; case WT_V128: return 'v'; case WT_FUNCREF: return 'r'; default: return 'e'; }
+}
+
+// the JS API has no representation for v128 values: a function whose signature mentions v128 cannot
+// be called from JS, and such a function cannot be imported from JS
+static int type_has_v128(const struct wasm_type* t) {
+    for (int i = 0; i < t->np; i++) if (t->p[i] == WT_V128) return 1;
+    for (int i = 0; i < t->nr; i++) if (t->r[i] == WT_V128) return 1;
+    return 0;
 }
 static int char_type(int c) {
     switch (c) { case 'i': return WT_I32; case 'I': return WT_I64; case 'f': return WT_F32; case 'F': return WT_F64; case 'r': return WT_FUNCREF; case 'e': return WT_EXTERNREF; }
@@ -197,7 +207,28 @@ NATIVE(n_module) {
     if (!p) return ojs_string(ctx, "BufferSource argument is empty or too short");
     struct wasm_module* m = 0;
     char err[200];
-    if (wasm_module_new(w->st, p, len, &m, err, sizeof err) < 0) return ojs_string(ctx, err);
+    if (wasm_module_new(w->st, p, len, &m, err, sizeof err) < 0) {
+        // dump small failing modules so embedder-side compile bugs can be replayed on the host
+        if (len <= 131072) {
+#ifdef KERNEL
+            serial_printf("[wasm] module-fail len=%u err=%s\n", (unsigned)len, err);
+            char hex[515];
+            for (size_t base = 0; base < len; base += 256) {
+                size_t n = len - base > 256 ? 256 : len - base;
+                for (size_t i = 0; i < n; i++) { hex[i * 2] = "0123456789abcdef"[p[base + i] >> 4]; hex[i * 2 + 1] = "0123456789abcdef"[p[base + i] & 15]; }
+                hex[n * 2] = 0;
+                serial_printf("[wasm] M%03u %s\n", (unsigned)base, hex);
+            }
+            serial_printf("[wasm] module-end\n");
+#else
+            fprintf(stderr, "[wasm] module-fail len=%u err=%s\n", (unsigned)len, err);
+#endif
+        }
+#ifdef KERNEL
+        else serial_printf("[wasm] module-fail len=%u err=%s (too big to dump)\n", (unsigned)len, err);
+#endif
+        return ojs_string(ctx, err);
+    }
     if (w->nmods >= w->capmods) {
         int nc = w->capmods ? w->capmods * 2 : 16;
         struct wasm_module** na = (struct wasm_module**)w_realloc(w->mods, (size_t)nc * sizeof(void*));
@@ -322,6 +353,8 @@ NATIVE(n_instantiate) {
         case WK_GLOBAL: obj = glob_of(w, (uint32_t)id); break;
         }
         const char* why = obj ? wasm_import_ok(m, i, obj) : "import is missing";
+        if (!why && m->imports[i].kind == WK_FUNC && type_has_v128(&m->types[m->imports[i].type]))
+            why = "a WebAssembly function with v128 in its signature cannot be imported from JavaScript";
         if (why) {
             char msg[300];
             int mn = 0;
@@ -387,13 +420,26 @@ NATIVE(n_call) {
     if (argc < 2 || ojs_to_int32(ctx, &id, argv[0]) < 0) return OJS_NULL;
     struct wasm_fn* f = fn_of(w, (uint32_t)id);
     if (!f) return OJS_NULL;
+    if (type_has_v128(f->type)) { ojs_throw_type_error(ctx, "cannot call a WebAssembly function with v128 in its signature from JavaScript"); return OJS_NULL; }
     size_t len = 0;
     uint8_t* p = ojs_bytes(ctx, argv[1], &len);
     int np = f->type->np, nr = f->type->nr;
     if ((!p && np) || len < (size_t)np * 8) return OJS_NULL;
     wval args[260], res[260];
     buf_to_slots(p, f->type->p, np, args, w);
+    extern uint64_t wasm_ops_total(void);   // TEMP probe: wasm interpreter throughput in the challenge
+    uint64_t op0 = wasm_ops_total();
+    uint32_t tc0 = (uint32_t)prof_tsc();
     int r = wasm_call(w->st, f, args, res);
+    uint64_t ops = wasm_ops_total() - op0;
+    uint32_t tc = (uint32_t)prof_tsc() - tc0;
+#if defined(KERNEL) && KERNEL
+    if (tc > 500000000u || ops > 10000000ull) {   // >~150ms or >10M ops: the challenge's PoW is the compute hog
+        extern void serial_printf(const char* fmt, ...);
+        serial_printf("[wasmx] ops=%llu cyc=%u (%llu ops/Mcyc) np=%d\n",
+            (unsigned long long)ops, (unsigned)tc, ops > 0 ? (unsigned long long)(ops / (tc / 1000000 + 1)) : 0, np);
+    }
+#endif
     if (r == WTRAP_HOST) return OJS_EXCEPTION;
     if (r == WTRAP_INTERRUPTED) return ojs_throw_range_error(ctx, "interrupted");
     if (r) return ojs_string(ctx, wasm_trap_name(r));

@@ -94,7 +94,7 @@ def main():
             f.write(open(img, 'rb').read())
         # the log partition: klog header (src/klog.h) at its start, crash header (src/crash.h) at +4096
         f.seek(P3[0] * 512); f.write(b'KANARCHY-LOG-V1\0')
-        f.seek((P3[0] + 4096) * 512); f.write(b'KANARCHY-CRASH1\0')
+        f.seek((P3[0] + 4096) * 512); f.write(b'KANARCHY-CRASH2\0')
     os.replace(out + '.tmp', out)
     print(f'mkdisk: {out}, {TOTAL // MB} MB: boot p1 {P1[1] // MB} MB, recovery p2 {P2[1] // MB} MB, log p3, data p4; GRUB core {ncore} sectors, EFI: {", ".join(n for _, n in efis) or "none"}')
 

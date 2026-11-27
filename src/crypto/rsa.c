@@ -258,7 +258,7 @@ int rsa_verify_pss(const rsa_pub* k, int alg,
     // DB must be 0x00...00 0x01 || salt
     uint32_t ps_len = 0;
     while (ps_len < db_len && db[ps_len] == 0) ps_len++;
-    if (ps_len == 0 || ps_len >= db_len) return -1;
+    if (ps_len < 8 || ps_len >= db_len) return -1; // encoding requires PS >= 8
     if (db[ps_len] != 0x01) return -1;
     const uint8_t* salt = db + ps_len + 1;
     uint32_t sLen = db_len - ps_len - 1;

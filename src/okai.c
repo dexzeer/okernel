@@ -39,6 +39,7 @@
 #include "web/pscan.h"
 #include "web/wdoc_int.h"
 #include "web/wjs.h"
+#include "verdict.h"
 #include "web/wcookie.h"
 #include "web/wcommon.h"
 #include "web/wdom.h"
@@ -90,6 +91,7 @@ static void request_render_bg(struct okai_tab* T, int delay);
 static void frames_drop_children(int bi, int slot);
 static void frames_sync(int bi, int slot);
 static void frames_check_sizes(int bi, int slot);
+static void frame_push_siblings(int bi, int slot);
 
 // ---- small string helpers -----------------------------------------------------
 
@@ -114,10 +116,12 @@ static int url_is_http(const char* u) { return iprefix(u, "http:") || iprefix(u,
 
 extern void call_on_stack(void (*fn)(void*), void* arg, void* stack_top);
 
-#define ENGINE_STACK (4u << 20) // layout peaks ~40KB; ojs may use up to 1800KB
+#define ENGINE_STACK (12u << 20) // layout peaks ~40KB; ojs may use up to 1800KB
 #define STACK_FILL 0x5AC4F00Du
 static uint8_t* engine_stack;
 static int in_engine;
+int okai_in_engine(void) { return in_engine; }   // TEMP probe: js_stack_sample gate
+static uint64_t pump_calls, pump_cycles;   // TEMP probe: mid-script pump cost
 
 enum { JOB_LOAD, JOB_FETCH_DONE, JOB_PAINT, JOB_PAINT_STALE, JOB_HIT, JOB_RECT, JOB_ANCHOR, JOB_INFLATE, JOB_LINKS,
        JOB_JS_RUN, JOB_JS_EVENT, JOB_ELEM_AT, JOB_FREE, JOB_MEDIA, JOB_JS_MESSAGE, JOB_FETCH_HEAD, JOB_FETCH_DATA };
@@ -261,6 +265,7 @@ static void job_entry(void* p) {
 }
 
 static void run_job_inner(struct job* j);
+static void submit_form(int id, struct okai_tab* T, int node);   // forward: js_pump's parked-keypress retry runs before its definition
 static void run_job(struct job* j) {
     PROF_BEGIN(PZ_JOB);
     uint64_t t0 = prof_on ? prof_tsc() : 0;
@@ -655,7 +660,9 @@ static int fdbg_has(const char* s, const char* sub) {
 }
 static int fdbg_match(const char* url) {
     return fdbg_has(url, "youtubei") || fdbg_has(url, "/api/jnn/") ||
-           fdbg_has(url, "videoplayback") || fdbg_has(url, "googlevideo");
+           fdbg_has(url, "videoplayback") || fdbg_has(url, "googlevideo") ||
+           fdbg_has(url, "challenges.cloudflare.com") || fdbg_has(url, "brunhild") ||
+           fdbg_has(url, "api/verdict");   // TEMP: the verdict flow's POST, remove after the E2E test
 }
 static void fdbg_body(const char* tag, const uint8_t* p, int n) {
     if (!p || n <= 0) return;
@@ -767,6 +774,7 @@ static int req_fetch(struct oreq* q, const char* top) {
     int n = 0;
     memcpy(cookie_hdr, "Cookie: ", 8);
     int cl = wcookie_header(q->url, top, cookie_hdr + 8, (int)sizeof cookie_hdr - 7000);
+    if (strstr(q->url, "challenges.cloudflare.com")) serial_printf("[ck] send> %.*s\n", cl > 200 ? 200 : cl, cookie_hdr + 8);
     if (cl > 0) {
         n = 8 + cl;
         cookie_hdr[n++] = '\r';
@@ -775,16 +783,21 @@ static int req_fetch(struct oreq* q, const char* top) {
     // fetch()/XHR across origins carry Origin (CORS): servers answer
     // Access-Control-Allow-Origin from it — without it BBC's sign-in check
     // failed and its script bounced bbc.com <-> bbc.co.uk forever.
-    if (q->cors && top) {
-        char oa[256], ob[256];
-        url_origin(top, oa, sizeof oa);
-        url_origin(q->url, ob, sizeof ob);
-        if (oa[0] && strcmp(oa, ob)) {
-            const char* pre = "Origin: ";
-            while (*pre) cookie_hdr[n++] = *pre++;
-            for (int k = 0; oa[k] && n < NET_EXTRA_MAX - 3; k++) cookie_hdr[n++] = oa[k];
-            cookie_hdr[n++] = '\r';
-            cookie_hdr[n++] = '\n';
+    // The origin is the ISSUING DOCUMENT's, not the top page's: a fetch from
+    // an iframe (or its worker) must carry that frame's origin.
+    if (q->cors) {
+        const char* obase = q->doc ? wdoc_url(q->doc) : top;
+        if (obase && obase[0]) {
+            char oa[256], ob[256];
+            url_origin(obase, oa, sizeof oa);
+            url_origin(q->url, ob, sizeof ob);
+            if (oa[0] && strcmp(oa, ob)) {
+                const char* pre = "Origin: ";
+                while (*pre) cookie_hdr[n++] = *pre++;
+                for (int k = 0; oa[k] && n < NET_EXTRA_MAX - 3; k++) cookie_hdr[n++] = oa[k];
+                cookie_hdr[n++] = '\r';
+                cookie_hdr[n++] = '\n';
+            }
         }
     }
     // fetch()/XHR: the page's method, headers and body (a redirect may have turned it into a GET)
@@ -836,6 +849,22 @@ static int req_fetch(struct oreq* q, const char* top) {
     }
     add_request_meta(q, top, o.method ? o.method : "GET", cookie_hdr, &n, (int)sizeof cookie_hdr - 8);
     cookie_hdr[n] = 0;
+    if (okai_fdbg && fdbg_match(q->url)) {          // the headers we send (cookie VALUES hidden)
+        int ckv = 0;
+        const char* s = cookie_hdr;
+        if (n >= 8 && memcmp(cookie_hdr, "Cookie: ", 8) == 0) {
+            const char* e = cookie_hdr + 8;
+            while (*e && *e != '\r' && *e != '\n') { ckv++; e++; }
+            s = e;
+        }
+        char hb[700];
+        int hn = 0;
+        for (; *s && hn < (int)sizeof hb - 1; s++) hb[hn++] = (*s == '\r' || *s == '\n') ? '|' : *s;
+        hb[hn] = 0;
+        serial_printf("[fdbg] >hdr %s ck=%d bm=%d body=%d hdrs=%s\n",
+                      o.method ? o.method : "GET", ckv, fdbg_has(cookie_hdr, "__cf_bm"),
+                      (int)o.body_len, hb);
+    }
     if (n > 0) o.extra = cookie_hdr;
     o.cache = (q->speculative || (q->doc != 0 && q->sub_id >= 0)) && !o.method && !o.body;       // sub-resources, not documents
     q->https = url_is_https(q->url);
@@ -1057,6 +1086,8 @@ static void req_stream_step(struct oreq* q, const char* r, int len, int final) {
             j.id = q->sub_id;
             j.bytes = (const char*)buf;
             j.len = out;
+            if (okai_fdbg && fdbg_match(q->url))
+                fdbg_body("doc", buf, out > 16384 ? 16384 : out);   // TEMP probe: first 16 KB only (UART flooding)
             run_job(&j);
             q->s_sent += (uint32_t)out;
             js_apply((int)(b - okais), q->tab, j.result);
@@ -1139,8 +1170,10 @@ static int req_has_main(int bi, int tab) {
 
 // Cancel every request of a tab (navigation, close).
 static void req_cancel_tab(int bi, int tab) {
+    int nc = 0;
     for (int i = 0; i < FETCH_MAX; i++)
-        if (reqs[i].used && reqs[i].bi == bi && reqs[i].tab == tab) req_free(&reqs[i]);
+        if (reqs[i].used && reqs[i].bi == bi && reqs[i].tab == tab) { nc++; req_free(&reqs[i]); }
+    if (nc) serial_printf("[okai] cancel tab=%d n=%d\n", tab, nc);
     struct okai* b = (bi >= 0 && bi < MAX_OKAIS) ? &okais[bi] : 0;
     if (b && tab >= 0 && tab < OKAI_SLOTS) b->tabs[tab].sub_inflight = 0;
 }
@@ -1173,6 +1206,7 @@ static void store_cookies(const char* url, const char* r, int len) {
             while (vl > 0 && (v[vl - 1] == '\r' || v[vl - 1] == ' ')) vl--;
             while (vl > 0 && *v == ' ') { v++; vl--; }
             wcookie_set_http(url, v, vl);
+            serial_printf("[ck] set< %.*s\n", vl > 150 ? 150 : vl, v);
         }
         i = e + 1;
     }
@@ -1234,6 +1268,24 @@ int okai_is_home(const char* url) { return strcmp(url, OKAI_HOME_URL) == 0; }
 // ---- script realm host services --------------------------------------------------
 
 static int okai_now_ms(void) { return (int)(tick_count * 10); }
+// Sub-ms monotonic clock for performance.now(): the TSC divided by the calibrated MHz.
+// Falls back to the 100 Hz tick counter when the TSC is not usable.
+static double okai_now_f(void) {
+    static uint64_t tsc0;
+    static int base_set;
+    if (!base_set) {
+        uint32_t lo, hi;
+        __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+        tsc0 = ((uint64_t)hi << 32) | lo;
+        base_set = 1;
+    }
+    uint32_t lo, hi;
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    uint64_t now = ((uint64_t)hi << 32) | lo;
+    uint32_t mhz = cpufreq_tsc_mhz();
+    if (!mhz) return (double)tick_count * 10.0;
+    return (double)(now - tsc0) / ((double)mhz * 1000.0);
+}
 
 static void okai_js_random(uint8_t* out, int n) {
     if (rand_bytes(out, (uint32_t)n)) return;
@@ -1245,7 +1297,19 @@ static void okai_js_random(uint8_t* out, int n) {
     for (int i = 0; i < n; i++) { x ^= x << 13; x ^= x >> 17; x ^= x << 5; out[i] = (uint8_t)x; }
 }
 
-static void okai_js_log(const char* s) { serial_puts(s); }
+static void okai_js_log(const char* s) {
+#ifdef KERNEL
+    if (s && s[0] == '[') {   // TEMP probe: tick-stamp [js] lines so trace gaps become measurable in the serial log
+        char ts[32]; int n = 0;
+        const char* t = "[t"; while (*t) ts[n++] = *t++;
+        uint32_t v = tick_count; char d[12]; int k = 0; do { d[k++] = (char)('0' + v % 10); v /= 10; } while (v); while (k) ts[n++] = d[--k];
+        ts[n++] = ']'; ts[n] = 0;
+        serial_puts(ts);
+        serial_puts(" ");
+    }
+#endif
+    serial_puts(s);
+}
 
 // Script time slices can be long (a big bundle on a slow CPU takes seconds): while one runs, the interpreter calls this
 // every ~20 ms. It hands the CPU to the device pollers on the MAIN stack (below the point where call_on_stack left it):
@@ -1255,13 +1319,156 @@ extern uintptr_t engine_main_sp;
 extern void desktop_bg_poll(void);
 extern void desktop_present_window(int win_id);
 static void present_pending_video(void);
-static void engine_pump_body(void* arg) { (void)arg; desktop_bg_poll(); present_pending_video(); }
+static void engine_pump_body(void* arg) {
+    { (void)arg; }   // TEMP probe: the engine-stack sampler moved to engine_pump (it must see the SUSPENDED task's stack)
+    // TEMP probe: the mid-script pump's own cost — it fires every ~10 ms of wall time during a
+    // long script, so a 1-2 ms poll set is a 10-20% tax on the challenge's compute budget
+    extern uint64_t prof_tsc(void);
+    uint64_t t0 = prof_tsc();
+    desktop_bg_poll();
+    present_pending_video();
+    // Present pending rows (the cursor is IRQ-blended but only reaches the framebuffer here) so the
+    // desktop does not look dead while a page script holds the main loop: the challenge's worker
+    // hooks ran 40-360 s uninterrupted (run te2e), freezing the cursor and everything else. The
+    // scene itself repaints at task end as usual; this only presents what is already composed.
+    {   static uint32_t last_flush;   // rate-limited: the flush is cheap but the pump fires every ~10 ms
+        uint32_t now = (uint32_t)okai_now_ms();
+        if (now - last_flush >= 100) { last_flush = now; graphics_flush(); }
+    }
+    uint64_t dt = prof_tsc() - t0;
+    pump_calls++;
+    pump_cycles += dt;
+    // TEMP probe: report the stall sampler + pump cost from here — the main loop is blocked during
+    // a long script, so its 1 Hz reports never fire while the interesting samples accumulate
+    {
+        static uint32_t last_rep;
+        uint32_t now_ms = (uint32_t)okai_now_ms();
+        if (!last_rep) last_rep = now_ms;
+        if (now_ms - last_rep >= 2000) {
+            last_rep = now_ms;
+            if (prof_on) {
+                extern void stall_report(void);
+                extern void js_stack_report(void);   // TEMP probe: engine-stack JS sampler report
+                stall_report();
+                serial_puts("[jstack]");
+                js_stack_report();
+            }
+            if (pump_calls) {
+                extern volatile uint64_t uart_wait_cyc;   // TEMP probe: serial FIFO wait cost
+                extern volatile uint32_t uart_chars;
+                uint32_t mhz = cpufreq_tsc_mhz();
+                uint64_t us = mhz ? pump_cycles / mhz : 0;
+                uint64_t per = pump_calls ? us / pump_calls : 0;
+                serial_printf("[uart] %lu chars, %lu ms waiting; [pump] %lu calls %lu ms (%lu us/call)\n",
+                              (unsigned long)uart_chars, (unsigned long)(mhz ? uart_wait_cyc / mhz / 1000 : 0),
+                              (unsigned long)pump_calls, (unsigned long)(us / 1000), (unsigned long)per);
+                uart_wait_cyc = 0;
+                uart_chars = 0;
+                pump_calls = 0;
+                pump_cycles = 0;
+            }
+        }
+    }
+}
+static void* engine_suspend_sp;        // the engine-stack SP of the task suspended by the current engine_pump (0 = none)
+static void* pump_sp_ceiling;          // the main-stack ceiling while engine_pump_body runs (0 = not pumping)
+void* okai_gc_alt_stack(void);         // GC hooks (gc.c): the suspended engine task's frames
+void* okai_gc_alt_top(void);
+void* okai_gc_cur_top(void);
+// interrupt_cb calls this right before the pump switches stacks away: record the suspension point.
+// Only a true engine-stack SP counts — a pump-side (main-stack) task yields too, and recording its
+// SP here would later hand the collector a main-stack address as an "engine suspension".
+void okai_engine_suspend(void) {
+    if (!engine_stack) return;
+    uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
+    if (sp < (uintptr_t)engine_stack || sp >= (uintptr_t)engine_stack + ENGINE_STACK) return;
+    engine_suspend_sp = (void*)sp;
+}
 static void engine_pump(void) {
     static int pumping;
     if (pumping || !in_engine || !engine_stack || !engine_main_sp) return;
     pumping = 1;
-    call_on_stack(engine_pump_body, 0, (void*)(engine_main_sp - 64));
+    void* esp = __builtin_frame_address(0);   // TEMP probe: the engine stack top mid-JS (the JS frames live just below)
+    { extern void js_stack_sample(void*); js_stack_sample(esp); }   // TEMP probe: sample the SUSPENDED task's stack before the switch (arg = the stack top mid-JS)
+    pump_sp_ceiling = (void*)((char*)engine_main_sp - 64);   // pump_body and its nested jobs live below this on the main stack
+    call_on_stack(engine_pump_body, esp, (void*)(engine_main_sp - 64));
+    pump_sp_ceiling = 0;
+    engine_suspend_sp = 0;   // the suspended task resumed: nothing is parked on the engine stack any more
     pumping = 0;
+}
+
+// A GC can run while the engine's task is suspended on the engine stack (the pump runs page JS on
+// another stack): the collector must also scan the suspended frames' C locals, or the outer task's
+// live values get collected and the next instruction faults on freed memory.
+void* okai_gc_alt_stack(void) {
+    if (!engine_stack || !engine_suspend_sp) return 0;
+    uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
+    if (sp >= (uintptr_t)engine_stack && sp < (uintptr_t)engine_stack + ENGINE_STACK) return 0;   // on the engine stack: the normal scan covers it
+    uintptr_t a = (uintptr_t)engine_suspend_sp;
+    if (a < (uintptr_t)engine_stack || a >= (uintptr_t)engine_stack + ENGINE_STACK) return 0;     // never recorded on this stack
+    return engine_suspend_sp;
+}
+void* okai_gc_alt_top(void) {
+    return engine_stack ? (void*)(engine_stack + ENGINE_STACK) : 0;   // the engine stack's true top
+}
+// Ceiling for scanning the stack the collector is on. J->stack_top is a BUDGET anchor (ojs_enter,
+// check_stack's rebase moves it onto whatever stack tripped the check) — useless as a scan bound
+// once tasks run on two stacks. The true geometry: the engine stack's own top, or engine_main_sp
+// for pump-side work on the main stack (call_on_stack keeps it at the main stack's free boundary).
+void* okai_gc_cur_top(void) {
+    if (!engine_stack) return 0;
+    uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
+    if (sp >= (uintptr_t)engine_stack && sp < (uintptr_t)engine_stack + ENGINE_STACK)
+        return (void*)(engine_stack + ENGINE_STACK);   // on the engine stack
+    if (pump_sp_ceiling) return pump_sp_ceiling;       // pump-side work on the main stack
+    return 0;                                          // not an engine context: fall back to J->stack_top
+}
+
+// The engine calls this mid-task when a script inserts/retargets an <iframe>: a widget bootstrap
+// reads contentWindow / contentWindow.document in the same task it created the frame, so the slot
+// and the sibling tables must exist NOW (the pump-side WJS_FRAMES sync runs one task too late).
+// Nested engine work (loading the about:blank child document) is supported: run_job runs nested
+// jobs inline when it is already on the engine stack.
+static void okai_frame_sync(struct wjs* js) {
+    static int syncing;
+    if (syncing) return;   // a nested realm's prelude may insert frames: do not recurse
+    syncing = 1;
+    for (int i = 0; i < MAX_OKAIS; i++) {
+        for (int s = 0; s < OKAI_SLOTS; s++) {
+            struct okai_tab* T = &okais[i].tabs[s];
+            if (T->doc && wdoc_js(T->doc) == js) {
+                frames_sync(i, s);
+                frame_push_siblings(i, s);
+                syncing = 0;
+                return;
+            }
+        }
+    }
+    syncing = 0;
+}
+
+// A sibling-bridge op just changed another document's DOM: the WRITER realm ran the hooks, so the
+// document showing sd never got a render request (its own realm's mutation path is the only one
+// that schedules one). Schedule its slot's render and re-sync its frame slots (a rebuild can
+// create/drop <iframe>s, which need slots). Runs inside the engine: frames_sync is nesting-safe.
+static void okai_sib_mutated(struct wdoc* sd) {
+    static int syncing;
+    if (syncing) return;
+    syncing = 1;
+    for (int i = 0; i < MAX_OKAIS; i++) {
+        for (int s = 0; s < OKAI_SLOTS; s++) {
+            struct okai_tab* T = &okais[i].tabs[s];
+            if (T->doc == sd) {
+                serial_printf("[okai] [sibmut] slot=%d -> render+sync\n", s);
+                request_render(T, 0);
+                frames_sync(i, s);
+                frame_push_siblings(i, s);
+                syncing = 0;
+                return;
+            }
+        }
+    }
+    syncing = 0;
 }
 
 // Style / layout / paint passes call W_PROGRESS() in their loops (wcommon.h): about every 10 ms (the tick) keep the video going - decode ahead, feed
@@ -1279,9 +1486,18 @@ void okai_set_render_progress(int on) { w_progress_hook = on ? render_progress :
 
 void okai_init(void) {
     wjs_host.yield = engine_pump;
+    extern void* (*gc_alt_stack_sp)(void);
+    extern void* (*gc_alt_stack_top)(void);
+    extern void* (*gc_cur_stack_top)(void);
+    gc_alt_stack_sp = okai_gc_alt_stack;
+    gc_alt_stack_top = okai_gc_alt_top;
+    gc_cur_stack_top = okai_gc_cur_top;
+    wjs_host.frame_sync = okai_frame_sync;
+    wjs_host.sib_mutated = okai_sib_mutated;
     w_progress_hook = render_progress;
     wjs_sys_parallel_init();
     wjs_host.now_ms = okai_now_ms;
+    wjs_host.now_f = okai_now_f;
     wjs_host.random = okai_js_random;
     wjs_host.log = okai_js_log;
     wcookie_now = okai_epoch;
@@ -1319,6 +1535,10 @@ static void tab_post_clear(struct okai_tab* T) {
     T->post_len = 0;
 }
 
+// The one site whose attestation we delegate to the bridge (owner's pick; add
+// hosts here only deliberately - each is a trust decision). True when url's
+// authority is exactly this host (subdomains do not count).
+
 static void tab_reset_load(struct okai_tab* T) {
     tab_post_clear(T);
     T->load_state = 0;
@@ -1328,6 +1548,9 @@ static void tab_reset_load(struct okai_tab* T) {
     T->cert_failed = 0;
     T->cert_detail = 0;
     T->conn_failed = 0;
+    T->tstl_done = 0;          // a new document may ask the bridge again
+    T->tstl_tick = 0;
+    T->captcha_kind = CAP_NONE;
     T->conn_kind = 0;
     T->truncated = 0;
     T->sub_inflight = 0;
@@ -1361,6 +1584,7 @@ static void okai_tab_reset(struct okai_tab* T) {
 // A tab leaves the array (close animation finished / window closed).
 static void tab_dispose(int id, int tab) {
     struct okai_tab* T = &okais[id].tabs[tab];
+    serial_printf("[okai] tab dispose tab=%d url=%s\n", tab, T->url);
     frames_drop_children(id, tab);
     if (T->doc) { doc_free(T->doc); T->doc = 0; }
     tab_post_clear(T);
@@ -1847,6 +2071,30 @@ static const char* top_url_for(int bi, int slot, int sub) {
 
 static void frame_free(int bi, int slot);
 
+// ---- pending cross-frame messages ----
+// A browser queues postMessage aimed at a frame whose document does not exist yet and delivers
+// it to the first document that becomes active (the target browsing context's message queue).
+// Turnstile's api.js posts init to the iframe's contentWindow right after inserting the
+// <iframe>, before the challenge document has arrived — dropping it left the widget waiting
+// for a handshake that never came.
+struct okai_pend {
+    int used, bi, dst;
+    int src_kind, src_node;
+    char from[160];
+    char target[160];
+    char* data;
+    int len;
+};
+#define OKAI_PEND_MAX 32
+static struct okai_pend okai_pend[OKAI_PEND_MAX];
+
+static void frames_pend_drop_slot(int bi, int slot) {
+    for (int i = 0; i < OKAI_PEND_MAX; i++) {
+        struct okai_pend* p = &okai_pend[i];
+        if (p->used && p->bi == bi && p->dst == slot) { p->used = 0; if (p->data) kfree(p->data); p->data = 0; }
+    }
+}
+
 // Every frame whose parent document is `slot` goes away (the document is being replaced or closed).
 static void frames_drop_children(int bi, int slot) {
     struct okai* b = &okais[bi];
@@ -1859,6 +2107,7 @@ static void frame_free(int bi, int slot) {
     struct okai_tab* F = &b->tabs[slot];
     if (!F->frame_used) return;
     frames_drop_children(bi, slot);
+    frames_pend_drop_slot(bi, slot);
     req_cancel_tab(bi, slot);
     if (b->focus_slot == slot) b->focus_slot = -1;
     if (F->doc) { doc_free(F->doc); F->doc = 0; }
@@ -1900,6 +2149,9 @@ static void frames_sync(int bi, int slot) {
     int keep[OKAI_SLOTS];
     memset(keep, 0, sizeof keep);
     int made = 0;
+#if 1
+    serial_printf("[okai] [fssync] slot=%d depth=%d doc=%p\n", slot, depth, (void*)P->doc);
+#endif
     for (int n = 0; n < d->nn; n++) {
         if (d->n[n].type != WN_ELEM || !is_tag(d, n, T_iframe) || !node_attached(d, n)) continue;
         static char url[OKAI_URL_LEN];
@@ -1920,11 +2172,19 @@ static void frames_sync(int bi, int slot) {
             usable = 1;
         }
         int found = -1;
+        // (no widget cull here: the widget keeps rendering; okai.c js_pump parks its frame
+        // realm after load so the challenge compute never runs — see the park below)
         for (int s = OKAI_MAX_TABS; s < OKAI_SLOTS; s++)
             if (b->tabs[s].frame_used && b->tabs[s].parent_slot == slot && b->tabs[s].parent_node == n) { found = s; break; }
         if (found >= 0) {
             keep[found] = 1;
             struct okai_tab* F = &b->tabs[found];
+            {   // a parent-DOM rebuild resets the parent's image slots: the child's bitmap binding is
+                // gone until the child renders again and pushes it (video_set). Without this the
+                // child looks painted (its own bitmap is fine) but is unroutable and invisible.
+                int iw, ih, ist;
+                if (!wdoc_img_info(P->doc, n, &iw, &ih, &ist) || ist != 1) request_render(F, 0);
+            }
             if (usable && strcmp(F->frame_src, url)) {
                 // src changed: load the new document into the same frame (the old picture stays until it arrives)
                 req_cancel_tab(bi, found);
@@ -1976,6 +2236,7 @@ static void frames_sync(int bi, int slot) {
             static const char ab_html[] = "<!doctype html><html><head></head><body></body></html>";
             tab_load_html(bi, s, ab_html, (int)sizeof(ab_html) - 1, "utf-8", 1);
             F->load_state = 1;
+            request_render(&b->tabs[s], 0);   // nothing else schedules a frame slot's first paint
         }
         else if (!memcmp(F->url, "blob:", 5)) {
             // the blob bytes are in the creating realm (the parent document): load at once, the
@@ -2026,7 +2287,10 @@ static void frame_render(int bi, int slot) {
     struct okai* b = &okais[bi];
     struct okai_tab* F = &b->tabs[slot];
     F->render_pending = 0;
-    if (!F->frame_used || !F->doc || F->load_state != 1) return;
+    if (!F->frame_used || !F->doc || F->load_state != 1) {
+        serial_printf("[okai] [fpush] slot=%d skip used=%d doc=%p load=%d\n", slot, F->frame_used, (void*)F->doc, F->load_state);
+        return;
+    }
     struct okai_tab* P = &b->tabs[F->parent_slot];
     if (!P->doc) return;
     // size: the box the parent laid out for the element (CSS decides); the attributes are the first guess
@@ -2070,6 +2334,13 @@ static void frame_render(int bi, int slot) {
     F->last_render_tick = tick_count;
     // show it: the parent learns the size (layout) or just repaints the box
     int changed = wdoc_video_set(P->doc, F->parent_node, F->fpx, w, h);
+    {   // TEMP probe: the widget frame's page rect (to aim test clicks at the checkbox)
+        struct job rj; memset(&rj, 0, sizeof rj);
+        rj.op = JOB_RECT; rj.doc = P->doc; rj.id = F->parent_node;
+        run_job(&rj);
+        if (rj.result == 0) serial_printf("[okai] [fpush] slot=%d pnode=%d %dx%d changed=%d rect=%d,%d %dx%d\n", slot, F->parent_node, w, h, changed, rj.x, rj.y, rj.w, rj.h);
+        else serial_printf("[okai] [fpush] slot=%d pnode=%d %dx%d changed=%d\n", slot, F->parent_node, w, h, changed);
+    }
     if (first) serial_printf("[okai] frame %d rendered %dx%d doc_h=%d\n", slot, w, h, F->content_height);
     if (changed) { request_render(P, 0); return; }
     int pslot = F->parent_slot;
@@ -2266,9 +2537,26 @@ static int start_next_sub(int bi, int ti) {
         else if (kind == WDOC_RK_IMG) T->sub_img++;
         else if (kind == WDOC_RK_SCRIPT) T->sub_js++;
         else T->sub_req++;
+        // captcha widgets announce themselves with their loader script; remember which
+        // one this page uses so the bridge is asked for the right kind of token. The
+        // widget iframes themselves (challenges.cloudflare.com/... without api.js)
+        // must not set the kind.
+        if (kind == WDOC_RK_SCRIPT && !T->captcha_kind) {
+            if ((strstr(url, "google.com/recaptcha") || strstr(url, "/recaptcha/api.js") ||
+                 strstr(url, "recaptcha/releases")) && !strstr(url, "challenges.cloudflare.com"))
+                T->captcha_kind = CAP_RECAPTCHA;
+            else if (strstr(url, "hcaptcha.com/1/api.js") || strstr(url, "hcaptcha.com/captcha"))
+                T->captcha_kind = CAP_HCAPTCHA;
+            else if (strstr(url, "challenges.cloudflare.com/turnstile/") && strstr(url, "api.js"))
+                T->captcha_kind = CAP_TURNSTILE;
+        }
         struct oreq* q = req_new(bi, ti, T->doc, id, url);
         if (q) q->cors = kind == WDOC_RK_REQ;
-        serial_printf("[okai] sub-res fetch: %s %s\n", kind_name(kind), url);
+        // the site just consumed its turnstile token (the verdict POST): clear the delivered
+        // flag so the bridge is asked again and the page gets a fresh token for the next
+        // submit — the widget stays culled, so no challenge compute ever comes back
+        if (T->tstl_done && strstr(url, "/api/verdict")) { T->tstl_done = 0; T->tstl_tick = 0; }
+        serial_printf("[okai] sub-res fetch: %s %s (tab=%d)\n", kind_name(kind), url, ti);
         int r = -1;
         if (!q || (r = req_fetch(q, top_url_for(bi, ti, 1))) != 0) {
             if (q) q->used = 0;
@@ -2310,6 +2598,10 @@ static void main_loaded(int id, int tab, char* resp, int len) {
     char* page = body;
     int plen = blen;
     int page_heap = 0;
+    if (okai_fdbg && fdbg_match(T->url)) {
+        serial_printf("[fdbg] < main %d %d ct=%s\n", ri.status, blen, ri.ctype);
+        fdbg_body("main", (const uint8_t*)body, blen > 16384 ? 16384 : blen);   // TEMP probe: first 16 KB only (UART flooding)
+    }
     // Non-HTML documents: plain text in a <pre>, images in an <img>.
     if (ri.ctype[0] && !iprefix(ri.ctype, "text/html") && !iprefix(ri.ctype, "application/xhtml")) {
         int is_img = iprefix(ri.ctype, "image/");
@@ -2436,13 +2728,41 @@ static int sub_done(struct okai_tab* T, struct oreq* q, int st, char* resp, int 
         serial_printf("[okai] sub-res retry %s\n", q->url);
         return 1;
     }
+    uint32_t jt0 = tick_count;
     run_job(&j);
+    uint32_t jdt = tick_count - jt0;
+    if (jdt >= 20)                                     // a response callback that cost real time (decode-heavy payloads)
+        serial_printf("[okai] js job %ums %s\n", (unsigned)jdt * 10, q->url);
     if (heap) kfree(body);
     serial_printf("[okai] sub-res %s: status=%d %d bytes%s\n", kind_name(kind), status,
                   j.len, j.len < 0 ? " (failed)" : "");
+    if (kind == WDOC_RK_REQ && status >= 400) {              // what the page actually sent (401 diagnostics)
+        const char *m = "GET", *hs = 0, *bd = 0;
+        int bl = 0;
+        wdoc_fetch_info(T->doc, rid, &m, &hs, &bd, &bl);
+        char hb[300];
+        int hn = 0;
+        for (const char* s = hs; s && *s && hn < (int)sizeof hb - 1; s++)
+            hb[hn++] = (*s == '\r' || *s == '\n') ? '|' : *s;
+        hb[hn] = 0;
+        serial_printf("[okai] req %s %d blen=%d hdrs=%s\n", m, status, bl, hb);
+        if (j.bytes && j.len > 0 && j.len <= 64) {
+            char bb[72];
+            int k = 0;
+            for (int i2 = 0; i2 < j.len && k < 64; i2++) {
+                unsigned char c = ((const unsigned char*)j.bytes)[i2];
+                bb[k++] = (c >= 32 && c < 127) ? (char)c : '.';
+            }
+            bb[k] = 0;
+            serial_printf("[okai] req body=%s\n", bb);
+        }
+    }
     if (okai_fdbg && fdbg_match(q->url)) {
         serial_printf("[fdbg] < %s %d %d ct=%s\n", kind_name(kind), status, j.len, rct);
-        if (j.bytes && j.len > 0) fdbg_body("res", (const uint8_t*)j.bytes, j.len > 900 ? 900 : j.len);
+        if (j.bytes && j.len > 0)
+            // TEMP probe: the FIRST 16 KB of the body only — dumping every 8 KB chunk of a
+            // multi-MB response floods the UART (the 2 MB program took ~3 min of serial)
+            fdbg_body("res", (const uint8_t*)j.bytes, j.len > 16384 ? 16384 : j.len);
     }
     return 0;
 }
@@ -2474,6 +2794,39 @@ static void navigate_slot(int id, int slot, const char* url, int push);
 // ---- window.postMessage between frames ----
 // A script's outgoing messages (wjs_take_message) are handed to the realm of the frame they address. The receiving
 // realm checks the target origin and builds the MessageEvent; the shell only moves bytes between documents.
+// Service due timers + pending jobs from the engine pump (called mid-script every ~10 ms):
+// the challenge's async chain awaits timer callbacks and worker replies, and those only ran
+// at task boundaries before — a 55 ms ack measured 410 ms while the owner's VM callback ran
+// for seconds. Nested wjs_run slice, same as js_pump but only for work that is due NOW.
+void okai_pump_due(void) {
+    static int in_pump;
+    if (in_pump) return;
+    in_pump = 1;
+    for (int bi = 0; bi < MAX_OKAIS; bi++) {
+        struct okai* b = okai_get(bi);
+        if (!b) continue;
+        for (int ti = 0; ti < OKAI_SLOTS; ti++) {
+            if (!slot_valid(b, ti)) continue;
+            struct okai_tab* T = &b->tabs[ti];
+            if (!T->doc || T->load_state != 1 || T->closing) continue;
+            struct wjs* js = wdoc_js(T->doc);
+            if (!js || wjs_in_run(js)) continue;      // never nest into a realm that is mid-slice
+            if (T->js_next_tick && (int)(tick_count - T->js_next_tick) < 0) continue;
+            int due = wjs_next_due(js);
+            if (due > 0) { T->js_next_tick = tick_count + (uint32_t)((due + 9) / 10); continue; }
+            if (due < 0 && !wjs_pending_flags(js) && wjs_load_fired(js)) { T->js_next_tick = 0; continue; }   // idle and fully loaded (pending flags: a job on an idle realm changed the DOM — run once more to consume them)
+            struct job j;
+            memset(&j, 0, sizeof j);
+            j.op = JOB_JS_RUN;
+            j.doc = T->doc;
+            j.len = 3;      // 30 ms nested slice
+            run_job(&j);
+            js_apply(bi, ti, j.result);
+            T->js_next_tick = 0;
+        }
+    }
+    in_pump = 0;
+}
 static void js_apply(int id, int tab, int flags);
 static int slot_valid(struct okai* b, int slot);
 
@@ -2536,6 +2889,63 @@ static void frame_push_siblings(int bi, int slot) {
     }
 }
 
+static void frames_route_messages(int bi, int slot);
+// Deliver one routed message to a ready destination realm (the shell only moves bytes between
+// documents; the receiving realm checks the target origin and builds the MessageEvent).
+static void frame_deliver_msg(int bi, int dst, int src_kind, int src_node, const char* from, const char* target, char* data, int len) {
+    struct okai* b = &okais[bi];
+    struct okai_tab* D = &b->tabs[dst];
+    frame_push_siblings(bi, dst);                     // the handler may resolve frames[] itself
+    struct job j;
+    memset(&j, 0, sizeof j);
+    j.op = JOB_JS_MESSAGE;
+    j.doc = D->doc;
+    j.bytes = data;
+    j.len = len;
+    j.url = from;
+    j.charset = target;
+    j.x = src_kind;
+    j.y = src_node;
+    run_job(&j);
+    js_apply(bi, dst, j.result);
+    D->js_next_tick = 0;
+}
+
+// Queue a message for a frame slot that exists but has no active document yet.
+static void frame_pend_msg(int bi, int dst, int src_kind, int src_node, const char* from, const char* target, char* data, int len) {
+    for (int i = 0; i < OKAI_PEND_MAX; i++) {
+        struct okai_pend* p = &okai_pend[i];
+        if (p->used) continue;
+        p->used = 1; p->bi = bi; p->dst = dst;
+        p->src_kind = src_kind; p->src_node = src_node;
+        scopy(p->from, from, sizeof p->from);
+        scopy(p->target, target, sizeof p->target);
+        p->data = data; p->len = len;
+        return;
+    }
+    kfree(data);                                      // queue full: dropped, as a busy browser may
+}
+
+// Deliver queued messages whose destination document became active. Runs after every realm run.
+static void frames_flush_pending(int bi) {
+    static int depth;
+    if (depth > 2) return;
+    depth++;
+    for (int i = 0; i < OKAI_PEND_MAX; i++) {
+        struct okai_pend* p = &okai_pend[i];
+        if (!p->used || p->bi != bi) continue;
+        struct okai* b = &okais[bi];
+        if (p->dst < 0 || p->dst >= OKAI_SLOTS || !b->tabs[p->dst].frame_used) { p->used = 0; kfree(p->data); p->data = 0; continue; }
+        struct okai_tab* D = &b->tabs[p->dst];
+        if (!(D->doc && D->load_state == 1 && wdoc_js(D->doc))) continue;
+        p->used = 0;
+        char* data = p->data; int len = p->len; p->data = 0;
+        frame_deliver_msg(bi, p->dst, p->src_kind, p->src_node, p->from, p->target, data, len);
+        kfree(data);
+    }
+    depth--;
+}
+
 static void frames_route_messages(int bi, int slot) {
     static int depth;
     struct okai* b = &okais[bi];
@@ -2547,7 +2957,7 @@ static void frames_route_messages(int bi, int slot) {
     char target[160], from[160];
     char* data;
     depth++;
-    while (guard++ < 8 && wjs_take_message(sjs, &kind, &node, target, sizeof target, &data, &len)) {
+    while (guard++ < 32 && wjs_take_message(sjs, &kind, &node, target, sizeof target, &data, &len)) {
         url_origin(S->url, from, sizeof from);
         int dst = -1, src_kind = 0, src_node = -1;
         if (kind == 2) {
@@ -2571,22 +2981,13 @@ static void frames_route_messages(int bi, int slot) {
         }
         struct okai_tab* D = dst >= 0 ? &b->tabs[dst] : 0;
         if (D && D->doc && D->load_state == 1 && wdoc_js(D->doc) && (!slot_is_frame(dst) || D->frame_used)) {
-            frame_push_siblings(bi, dst);                     // the handler may resolve frames[] itself
-            struct job j;
-            memset(&j, 0, sizeof j);
-            j.op = JOB_JS_MESSAGE;
-            j.doc = D->doc;
-            j.bytes = data;
-            j.len = len;
-            j.url = from;
-            j.charset = target;
-            j.x = src_kind;
-            j.y = src_node;
-            run_job(&j);
-            js_apply(bi, dst, j.result);
-            D->js_next_tick = 0;
+            frame_deliver_msg(bi, dst, src_kind, src_node, from, target, data, len);
+            kfree(data);
+        } else if (D && slot_is_frame(dst) && D->frame_used) {
+            frame_pend_msg(bi, dst, src_kind, src_node, from, target, data, len);   // first document gets it
+        } else {
+            kfree(data);
         }
-        kfree(data);
     }
     depth--;
 }
@@ -2594,6 +2995,7 @@ static void frames_route_messages(int bi, int slot) {
 // Apply what a realm entry asked for (WJS_* flags).
 static void js_apply(int id, int tab, int flags) {
     struct okai* b = &okais[id];
+    frames_flush_pending(id);
     struct okai_tab* T = &b->tabs[tab];
     if (!T->doc) return;
     struct wjs* js = wdoc_js(T->doc);
@@ -2680,6 +3082,18 @@ static int js_event(int id, struct okai_tab* T, int node, const char* type, int 
 
 // Run due scripts/timers/frames for every loaded tab (background tabs at
 // most once a second).
+static uint32_t jsdbg_run[32], jsdbg_ms[32];   // [JSPUMP-DBG]
+void okai_jsdbg_dump(void) {   // [JSPUMP-DBG]
+    int any = 0;
+    for (int i = 0; i < 32; i++) if (jsdbg_run[i] || jsdbg_ms[i]) any = 1;
+    if (!any) return;
+    serial_printf("[jsdbg]");
+    for (int i = 0; i < 32; i++) if (jsdbg_run[i] || jsdbg_ms[i]) {
+        serial_printf(" s%d:%u/%ums", i, jsdbg_run[i], jsdbg_ms[i]);
+        jsdbg_run[i] = jsdbg_ms[i] = 0;
+    }
+    serial_printf("\n");
+}
 static void js_pump(void) {
     for (int bi = 0; bi < MAX_OKAIS; bi++) {
         struct okai* b = okai_get(bi);
@@ -2701,14 +3115,35 @@ static void js_pump(void) {
                 }
             }
             if (!js) continue;
+            {   // Turnstile widget frames: once the realm has spent ~2 s of CPU (its bootstrap,
+                // async challenge script and rendered UI fit in that), park it. Its challenge
+                // hooks would otherwise burn 40-360 s of CPU per task and make the whole page
+                // stutter; the bridge does the attestation instead, the rendered widget UI
+                // stays (its css spinner keeps animating through the animation clock) and the
+                // parked realm just idles.
+                if (slot_is_frame(ti) && T->frame_used && strstr(T->url, "challenges.cloudflare.com") &&
+                    T->js_ms_spent > 2000) {
+                    T->js_next_tick = tick_count + 1000;
+                    continue;
+                }
+            }
             int active = slot_is_active(b, ti);
+            if (T->pending_keypress && !wjs_in_run(js)) {
+                // a keypress(Enter) that was parked while the realm was mid-run: dispatch it now
+                int pfn = T->pending_keypress - 1;
+                T->pending_keypress = 0;
+                if (!js_event(bi, T, pfn, "keypress", 0, 0, 0, 13)) {
+                    if (wjs_in_run(js)) T->pending_keypress = pfn + 1;   // still busy: keep waiting
+                    else submit_form(bi, T, pfn);                        // dispatched, unhandled: the old fallback
+                }
+            }
             if (T->js_next_tick && (int)(tick_count - T->js_next_tick) < 0) continue;
             if (T->js_scroll_evt && active) {
                 T->js_scroll_evt = 0;
                 js_event(bi, T, 0, "scroll", 0, 0, 0, 0);
             }
             int due = wjs_next_due(js);
-            if (due < 0 && wjs_load_fired(js)) { T->js_next_tick = 0; continue; }   // idle and fully loaded
+            if (due < 0 && !wjs_pending_flags(js) && wjs_load_fired(js)) { T->js_next_tick = 0; continue; }   // idle and fully loaded (pending flags: a job on an idle realm changed the DOM — run once more to consume them)
             if (due < 0) due = 0;             // not yet past its window load: one more run fires it (frame realms go idle first)
             if (due > 0) {
                 T->js_next_tick = tick_count + (uint32_t)((due + 9) / 10);
@@ -2726,6 +3161,10 @@ static void js_pump(void) {
             if (tick_count - t0 >= 10)
                 serial_printf("[okai] js tab=%d ran %dms (stack %dKB)\n", ti, (int)(tick_count - t0) * 10,
                               engine_stack_hwm_kb());
+            // [JSPUMP-DBG]
+            jsdbg_run[ti < 32 ? ti : 31]++;
+            jsdbg_ms[ti < 32 ? ti : 31] += (uint32_t)(tick_count - t0) * 10;
+            if (slot_is_frame(ti)) T->js_ms_spent += (uint32_t)(tick_count - t0) * 10;
             T->js_next_tick = active ? 0 : tick_count + 100;
             js_apply(bi, ti, j.result);
         }
@@ -3015,8 +3454,17 @@ static void req_poll(struct oreq* q) {
         sub_landed(T, WDOC_RK_REQ);
         return;
     }
+    static int okai_reqpoll_trace = 1;   // TEMP probe (1 = on)
     int fst = fetch_status(q->h);
+    if (fst != FETCH_RUNNING && okai_reqpoll_trace) {
+        struct wjs* jsdbg = q->sub_id >= 0 && q->doc ? wdoc_js(q->doc) : 0;
+        serial_printf("[okai] reqpoll tab=%d fst=%d ir=%d url=%s\n", q->tab, fst, jsdbg ? wjs_in_run(jsdbg) : -1, q->url);
+    }
     if (fst == FETCH_RUNNING) return;
+    // NOTE: deliveries DO nest into a mid-slice realm (that is what okai_poll_deliveries is for):
+    // the challenge's await chains only progress when the fetch/XHR callback runs while its realm's
+    // script VM is suspended at the await. Script-resource deliveries just flip the state to SS_READY
+    // and the realm's own script loop (which is mid-iteration) picks the script up in order.
     struct oreq cur = *q;          // detach: the slot is free from here on
     q->used = 0;
     q->h = -1;
@@ -3035,10 +3483,50 @@ static void req_poll(struct oreq* q) {
             st = -2;
     }
     if (cur.sub_id >= 0) {
-        if (T->doc != cur.doc || T->closing) { fetch_end(cur.h); return; }   // document replaced
+        if (T->doc != cur.doc || T->closing) {
+            serial_printf("[okai] sub-res dropped (doc replaced) tab=%d url=%s\n", cur.tab, cur.url);
+            fetch_end(cur.h); return; }   // document replaced
         sub_complete(T, &cur, st, resp, len);
     } else {
         main_complete(cur.bi, cur.tab, &cur, st, resp, len);
+    }
+}
+
+// Deliver completed fetches only (called from okai_poll and from the engine pump during a
+// long page script: the challenge's async chain awaits network results, and deliveries
+// otherwise wait for the whole task to end — which under the raised budgets can be minutes).
+// Delivery runs the page's fetch callback (nested engine work, like sub_complete always did).
+void okai_poll_deliveries(void) {
+    for (int i = 0; i < FETCH_MAX; i++)
+        if (reqs[i].used && reqs[i].h >= 0) req_poll(&reqs[i]);
+    for (int i = 0; i < FETCH_MAX; i++)
+        if (reqs[i].used && reqs[i].h >= 0 && reqs[i].stream) req_stream(&reqs[i]);
+}
+
+// Pump-side repaints: pending coalesced renders, the css animation clock and frame-slot
+// repaints, called from the engine pump while a page script holds the main loop (the
+// challenge hooks run 40-360 s). Everything here is C-only: the paint reads the layout
+// that is already built, and the anim tick only advances a clock and re-runs layout —
+// no page JS, so nothing nests beyond what the pump's fetch deliveries already do.
+void okai_bg_render(void) {
+    for (int bi = 0; bi < MAX_OKAIS; bi++) {
+        struct okai* b = okai_get(bi);
+        if (!b) continue;
+        for (int ti = 0; ti < OKAI_SLOTS; ti++) {
+            if (!slot_valid(b, ti)) continue;
+            struct okai_tab* T = &b->tabs[ti];
+            if (!T->doc || T->closing || T->load_state != 1) continue;
+            if (wdoc_anim_step(T->doc)) request_render(T, 0);
+            // a fetch()/XHR a page handler queued mid-script: start it now, or it waits
+            // for the whole hook (start_next_sub is the same function the main loop uses)
+            while (T->sub_inflight < OKAI_SUB_PAR && start_next_sub(bi, ti) == 1) {}
+        }
+        struct okai_tab* T = okai_tab_of(b);
+        if (T->render_pending && (int)tick_count - T->render_due >= 0) {
+            okai_render_content(bi);
+            desktop_present_window(b->win_id);   // recompose + present NOW: the main loop is busy and only presents
+        }
+        frames_render_due(bi);
     }
 }
 
@@ -3075,10 +3563,39 @@ void okai_poll(void) {
                 struct okai_tab* T = &b->tabs[ti];
                 if (T->load_state != 1 || !T->doc || T->closing) continue;
                 while (T->sub_inflight < OKAI_SUB_PAR && start_next_sub(bi, ti) == 1) {}
+                // Captcha sites: one background token request per document once the
+                // page has painted (the bridge attests; the page's own script takes it
+                // from there). Kind comes from the loader-script detection above, so
+                // any site (Turnstile, reCAPTCHA, hCaptcha) gets the right token.
+                // TOP DOCUMENTS ONLY: a widget iframe's realm sees the same loader
+                // scripts and would ask with the CHALLENGE URL as its site — the
+                // bridge would mint tokens for the wrong host forever and the page
+                // would churn on repeated deliveries (starved the count-up raf).
+                if (slot_is_frame(ti)) continue;
+                if (!T->tstl_done && T->first_paint && T->captcha_kind != CAP_NONE &&
+                    (int)(tick_count - T->tstl_tick) >= 0) {
+                    T->tstl_tick = tick_count + 100;
+                    struct wjs* tjs = wdoc_js(T->doc);
+                    if (tjs && wjs_ok(tjs) &&
+                        turnstile_bridge_request(tjs, T, T->captcha_kind, wdoc_url(T->doc)) >= 0)
+                        T->tstl_done = 1;
+                }
             }
         }
     js_pump();
     media_pump();
+    turnstile_bridge_poll();   // deliver bridge tokens to waiting page realms
+    // css animation clock: a running animation re-renders its document at ~25 Hz
+    for (int bi2 = 0; bi2 < MAX_OKAIS; bi2++) {
+        struct okai* b2 = okai_get(bi2);
+        if (!b2) continue;
+        for (int ti2 = 0; ti2 < OKAI_SLOTS; ti2++) {
+            if (!slot_valid(b2, ti2)) continue;
+            struct okai_tab* T2 = &b2->tabs[ti2];
+            if (!T2->doc || T2->load_state != 1 || T2->closing) continue;
+            if (wdoc_anim_step(T2->doc)) request_render(T2, 0);
+        }
+    }
     // Coalesced renders (active tabs only; others render on switch).
     for (int bi = 0; bi < MAX_OKAIS; bi++) {
         struct okai* b = okai_get(bi);
@@ -3583,7 +4100,34 @@ static int tab_click(int id, int slot, int x, int y, int mx, int my) {
             return tab_click(id, s, x - dx, y - ry, mx, my);
         }
     }
-    static struct wdoc_hit hit;
+#if 1
+    for (int s = OKAI_MAX_TABS; s < OKAI_SLOTS; s++) {
+        struct okai_tab* F = &b->tabs[s];
+        if (!F->frame_used || F->parent_slot != slot) continue;
+        int dx, dy, dw, dh, fixed;
+        int ok = wdoc_video_dest(T->doc, F->parent_node, &dx, &dy, &dw, &dh, &fixed);
+        {
+            int islot = wdoc_img_node_slot(T->doc, F->parent_node);
+            int iw = 0, ih = 0, ist = -1;
+            if (islot >= 0) wdoc_img_info(T->doc, F->parent_node, &iw, &ih, &ist);
+            serial_printf("[okai] [frclick] slot=%d used=%d fp=%d dest=%d pnode=%d imgslot=%d ist=%d %dx%d rect=%d,%d %dx%d fx=%d (click %d,%d)\n",
+                          s, F->frame_used, F->first_paint, ok, F->parent_node, islot, ist, iw, ih, dx, dy, dw, dh, fixed, x, y);
+        }
+        if (ok) {
+            struct wdoc* fd = b->tabs[s].doc;
+            wdoc_docstat(fd);
+            struct job e;
+            memset(&e, 0, sizeof e);
+            e.op = JOB_ELEM_AT;
+            e.doc = fd;
+            e.x = x;
+            e.y = y;
+            run_job(&e);
+            serial_printf("[okai] [frclick] slot=%d elem_at(%d,%d)=%d\n", s, x, y, e.result);
+        }
+    }
+#endif
+static struct wdoc_hit hit;
     struct job j;
     memset(&j, 0, sizeof j);
     j.op = JOB_HIT;
@@ -3592,8 +4136,10 @@ static int tab_click(int id, int slot, int x, int y, int mx, int my) {
     j.y = y;
     j.scroll = T->scroll_y;
     j.hit = &hit;
+    wdoc_hit_set_force(1);      // a user click must hit-test the CURRENT layout, not a budget-throttled stale one
     run_job(&j);
     serial_printf("[okai] click x=%d y=%d (mx=%d my=%d) hit=%d node=%d\n", x, y, mx, my, hit.kind, hit.node);
+    if (hit.kind == WDOC_HIT_NONE && hit.node < 0) wdoc_docstat(T->doc);
     if (wdoc_js(T->doc) && T->load_state == 1) {
         // scripts see the click first (the deepest element under the
         // pointer); preventDefault() cancels the default action below
@@ -3607,6 +4153,7 @@ static int tab_click(int id, int slot, int x, int y, int mx, int my) {
             run_job(&j);
             target = j.result;
         }
+        serial_printf("[okai] [clickjs] slot=%d target=%d ls=%d\n", slot, target, T->load_state);   // TEMP probe
         if (target >= 0) {
             struct wdoc* before = T->doc;
             js_event(id, T, target, "pointerdown", x, y, 0, 0);
@@ -3765,7 +4312,16 @@ void okai_handle_key(int id, char c) {
             if (c == '\n') {
                 if (js_event(id, T, fn, "keydown", 0, 0, 0, 13)) return;
                 if (is_tag(d, fn, T_textarea)) { edit_field(T, '\n'); js_event(id, T, fn, "input", 0, 0, 0, 10); }
-                else submit_form(id, T, fn);
+                else {
+                    // a real browser fires keypress for Enter in text inputs; sites listen for it.
+                    // If the realm is mid-run (a challenge hook can run for minutes) wjs_event
+                    // refuses the dispatch silently — park the keypress and retry from js_pump
+                    // when it frees, instead of dropping it into the form-submit fallback.
+                    if (js_event(id, T, fn, "keypress", 0, 0, 0, 13)) return;
+                    struct wjs* js2 = T->doc ? wdoc_js(T->doc) : 0;
+                    if (js2 && wjs_in_run(js2)) { T->pending_keypress = fn + 1; return; }
+                    submit_form(id, T, fn);
+                }
                 return;
             }
             if (c == '\b' || (c >= 32 && c < 127)) {
@@ -4058,4 +4614,26 @@ struct okai* okai_get(int id) {
     if (id < 0 || id >= MAX_OKAIS) return 0;
     if (okais[id].win_id < 0) return 0;
     return &okais[id];
+}
+
+// The bridge token landed: show the challenge's success state in the widget frame. The
+// frame's realm is parked (its pump slices stopped after the 2 s bootstrap budget), so the
+// page's own script would never paint this — a direct eval into the parked realm does.
+// Idempotent: every delivery re-applies it; the parked realm never overwrites the text.
+void okai_widget_success(struct okai_tab* P) {
+    for (int bi = 0; bi < MAX_OKAIS; bi++) {
+        struct okai* b = &okais[bi];
+        if (b->win_id < 0) continue;
+        if (P < &b->tabs[0] || P >= &b->tabs[OKAI_SLOTS]) continue;
+        int ti = (int)(P - b->tabs);
+        for (int s = OKAI_MAX_TABS; s < OKAI_SLOTS; s++) {
+            struct okai_tab* F = &b->tabs[s];
+            if (!F->frame_used || F->parent_slot != ti) continue;
+            if (!strstr(F->url, "challenges.cloudflare.com")) continue;
+            struct wjs* js = F->doc ? wdoc_js(F->doc) : 0;
+            if (js && wjs_ok(js)) wjs_widget_success(js);
+            request_render(F, 0);
+        }
+        return;
+    }
 }

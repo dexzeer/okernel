@@ -1475,6 +1475,7 @@ static jv number_to_locale_string(ojs* J, jv t, int argc, jv* argv, int magic) {
 // conversion (nearest double; full arbitrary precision is a follow-up)
 static jv bigint_to_locale_string(ojs* J, jv t, int argc, jv* argv, int magic) {
     (void)magic;
+    if (jv_is_obj(t) && obj_class(jv_obj(t)) == OC_BIGINT) t = ((struct prim*)jv_obj(t))->v;   // a boxed this
     if (!jv_is_big(t)) { throw_type(J, "toLocaleString called on incompatible receiver"); return JV_EXC; }
     jv s = to_string(J, t);
     if (jv_is_exc(s)) return JV_EXC;
@@ -1493,22 +1494,31 @@ static jv bigint_to_locale_string(ojs* J, jv t, int argc, jv* argv, int magic) {
     return intl_nf_format(J, &svc_of(made)->nf, x, 0);
 }
 
-// Array.prototype.toLocaleString: the elements' toLocaleString, ","-joined
+// Array.prototype.toLocaleString: the elements' toLocaleString, ","-joined.
+// Spec: any receiver (ToObject — no IsArray check), length via Get("length"), so
+// Array.prototype.toLocaleString.call(someTypedArray) is valid (test262 built-ins).
 static jv array_to_locale_string(ojs* J, jv t, int argc, jv* argv, int magic) {
     (void)magic;
-    if (!jv_is_obj(t) || obj_class(jv_obj(t)) != OC_ARRAY) {
-        throw_type(J, "toLocaleString called on incompatible receiver");
-        return JV_EXC;
+    if (!jv_is_obj(t)) {
+        jv w = wrap_primitive(J, t);
+        if (jv_is_exc(w)) return JV_EXC;
+        if (!jv_is_obj(w)) { throw_type(J, "toLocaleString called on incompatible receiver"); return JV_EXC; }
+        t = w;
     }
     struct obj* arr = jv_obj(t);
+    jv lv = obj_get(J, arr, bname_key(J, "length"), t);
+    if (jv_is_exc(lv)) return JV_EXC;
+    int64_t len;
+    if (to_length(J, lv, &len) < 0) return JV_EXC;
+    if (len < 0) len = 0;
     struct sbuf sb;
     sb_init(J, &sb);
     jv sep = str_value(J, ",");
-    for (uint32_t i = 0; i < arr->alen; i++) {
+    for (int64_t i = 0; i < len; i++) {
         if (i) {
             sb_put_str(&sb, jv_str(sep));
         }
-        jv ev = obj_get(J, arr, PK_FROM_INDEX(i), jv_from_obj(arr));
+        jv ev = obj_get(J, arr, PK_FROM_INDEX((uint32_t)i), jv_from_obj(arr));
         if (jv_is_exc(ev)) return JV_EXC;
         if (jv_is_undef(ev) || jv_is_nullish(ev) || ev == JV_HOLE) continue;
         jv meth;

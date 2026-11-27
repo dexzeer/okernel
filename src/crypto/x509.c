@@ -513,7 +513,11 @@ int x509_parse(const uint8_t* der, uint32_t der_len, x509_cert* out) {
                 while (nn < names.content_len) {
                     uint8_t tg = names.content[nn];
                     if (tg == 0x87) {
-                        // iPAddress: 4 (v4) or 16 (v6) raw bytes. Keep v4.
+                        // iPAddress: 4 (v4) or 16 (v6) raw bytes. Only v4 is
+                        // kept: this stack has no IPv6 transport, and both
+                        // tls_canon_host and x509_hostname_match reject IPv6
+                        // literals outright. A 16-byte value is skipped (not
+                        // an error) so dual-stack certificates still parse.
                         der_node ip;
                         if (der_expect(names.content, names.content_len,
                                        &nn, 0x87, &ip) != 0) return -1;
@@ -925,6 +929,13 @@ int x509_hostname_match(const x509_cert* cert, const char* host) {
     // than compared byte-wise against attacker-influenced SANs.
     for (uint32_t i = 0; host[i]; i++)
         if ((unsigned char)host[i] >= 128) return -1;
+    // IPv6 literals are rejected up front rather than compared against
+    // dNSName SANs: the network stack is IPv4-only and tls_canon_host
+    // already refuses them, so a ':' can never be a dialable name here
+    // (16-byte iPAddress SANs are skipped by the parser for the same
+    // reason).
+    for (uint32_t i = 0; host[i]; i++)
+        if (host[i] == ':') return -1;
     // Strip one trailing dot (FQDN form). Decrement hl too: every length
     // below (sl == hl, wildcard rest arithmetic) must use the STRIPPED
     // length, or FQDN-form hosts never match.

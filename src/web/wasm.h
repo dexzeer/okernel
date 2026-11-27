@@ -3,7 +3,8 @@
 
 // WebAssembly core: binary decoder + validator + compiler to an internal code stream, and an interpreter.
 // Written from the WebAssembly 2.0 core specification (MVP + sign extension, non-trapping float-to-int, multi-value,
-// bulk memory, reference types, multiple tables). No SIMD, threads/atomics, exceptions, tail calls, GC, memory64.
+// bulk memory, reference types, multiple tables) plus the SIMD proposal (v128 values, see wasm.c). No threads/atomics,
+// exceptions, tail calls, GC, memory64.
 //
 // The core knows nothing about JavaScript: imports are resolved by the embedder (struct wasm_store holds every function,
 // table, memory and global a module may touch), host functions are called through `host`, and linear memory belongs to
@@ -12,7 +13,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-enum { WT_I32 = 0x7F, WT_I64 = 0x7E, WT_F32 = 0x7D, WT_F64 = 0x7C, WT_FUNCREF = 0x70, WT_EXTERNREF = 0x6F };
+enum { WT_I32 = 0x7F, WT_I64 = 0x7E, WT_F32 = 0x7D, WT_F64 = 0x7C, WT_V128 = 0x7B, WT_FUNCREF = 0x70, WT_EXTERNREF = 0x6F };
 enum { WK_FUNC = 0, WK_TABLE = 1, WK_MEM = 2, WK_GLOBAL = 3 };
 
 typedef union { uint32_t u32; int32_t s32; uint64_t u64; int64_t s64; float f32; double f64; void* ref; } wval;
@@ -30,12 +31,23 @@ struct wasm_code {
     uint32_t* code; uint32_t ncode;
     uint32_t nparams, nresults, nlocals;     // nlocals excludes the parameters
     uint32_t max_stack;                      // operand slots needed above the locals
+    void* jit; uint32_t jit_n;               // native code from wasm_jit.c (0 = interpreter)
 };
+
+// context for the wasm baseline JIT (wasm_jit.c): live across generated-code execution
+struct wjit_ctx {
+    uint32_t fuel;                           // backward-branch budget, reset by poll
+    int (*poll)(void* ctx);                  // runs the embedder's time-budget callback
+    void* st;                                // struct wasm_store*
+};
+int wasm_jit_compile(struct wasm_code* code);
+void wasm_jit_free(struct wasm_code* code);
+int wjit_run(uint8_t* code, wval* opbase, struct wjit_ctx* ctx);
 
 struct wasm_limits { uint32_t min, max; int has_max; };
 struct wasm_tabtype { uint8_t type; struct wasm_limits lim; };
 
-struct wasm_const { uint8_t kind; uint64_t v; };      // kind: 0 i32, 1 i64, 2 f32, 3 f64, 4 global.get, 5 ref.null, 6 ref.func
+struct wasm_const { uint8_t kind; uint64_t v; uint64_t v2; };      // kind: 0 i32, 1 i64, 2 f32, 3 f64, 4 global.get, 5 ref.null, 6 ref.func, 7 v128 (v/v2 = the two 8-byte halves)
 
 struct wasm_import { char* module; char* name; uint8_t kind; uint32_t type;      // func: type index
                      struct wasm_tabtype table; struct wasm_limits mem; uint8_t gtype, gmut; };
@@ -74,7 +86,7 @@ struct wasm_fn {          // a function in the store: defined by an instance, or
 };
 struct wasm_mem { uint8_t* data; uint32_t len; uint32_t pages; uint32_t max_pages; int has_max; void* user; };
 struct wasm_tab { void** el; uint32_t n; uint32_t max; int has_max; uint8_t type; void* user; };
-struct wasm_glob { wval v; uint8_t type, mut; void* user; };
+struct wasm_glob { wval v; wval v2; uint8_t type, mut; void* user; };   // v2: upper half of a v128 global (0 otherwise)
 
 struct wasm_inst {
     struct wasm_module* mod;

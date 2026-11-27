@@ -1120,6 +1120,7 @@ uint8_t* wcv_png(const struct wcv* c, uint32_t* len) {
 // text
 
 static void fill_wfont(const struct wcv_font* f, struct wfont* w) {
+    w->webfont = 0;      // canvas fonts never use an @font-face face; leave nothing uninitialized
     w->family = (uint8_t)(f->family < 0 || f->family > 2 ? 0 : f->family);
     w->bold = (uint8_t)(f->bold != 0);
     w->italic = (uint8_t)(f->italic != 0);

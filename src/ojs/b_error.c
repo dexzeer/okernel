@@ -211,8 +211,7 @@ void ojs_frame_site(ojs* J, struct ojs_frame* f, char* out, int cap) {
 int ojs_where(ojs* J, char* out, int cap) {
     struct ojs_frame* f = J->frame;
     while (f && !f->t) f = f->prev;
-    if (!f || cap < 8) return 0;
-    struct ftempl* t = f->t;
+    if (!f || cap < 8) return 0;    struct ftempl* t = f->t;
     int line = 0, col = 0;
     if (t_has_source(t)) t_line_col(J, t, pos_of(t, (uint32_t)(f->pc - t->code)), &line, &col);
     struct sbuf b;
@@ -233,6 +232,48 @@ int ojs_where(ojs* J, char* out, int cap) {
     for (uint32_t i = 0; i < str_len(st) && k < cap - 1; i++) { uint32_t c = str_at(st, i); out[k++] = c < 128 ? (char)c : '?'; }
     out[k] = 0;
     return k;
+}
+
+// interrupt-hook safe: never allocates, always prints the frame chain's innermost
+// function name + bytecode pc offset (0xffffffff when the pc is outside the template,
+// which happens mid-JIT'd-run). For the long-task trajectory probes.
+void ojs_where_raw(ojs* J, char* out, int cap) {
+    if (cap < 8) { if (cap > 0) out[0] = 0; return; }
+    struct ojs_frame* f = J->frame;
+    while (f && !f->t) f = f->prev;
+    if (!f) { ojs_snprintf(out, cap, "<noframe>"); return; }
+    struct ftempl* t = f->t;
+    const char* nm = "<anon>";
+    char nb[32];
+    if (t->name && str_len(t->name)) {
+        uint32_t n = str_len(t->name);
+        if (n > 24) n = 24;
+        for (uint32_t i = 0; i < n; i++) nb[i] = (char)(str_at(t->name, (int)i) < 128 ? str_at(t->name, (int)i) : '?');
+        nb[n] = 0; nm = nb;
+    }
+    uint32_t pc = 0xffffffff;
+    if (t->code && f->pc >= t->code && f->pc < t->code + t->code_len) pc = (uint32_t)(f->pc - t->code);
+    uint32_t cl = t->code_len;
+    ojs_snprintf(out, cap, "%s pc=%u/%u namehash=%u", nm, pc, cl, (uint32_t)(((uintptr_t)t) >> 4) * 2654435761u);
+}
+
+// host profiling: the source text of the innermost running function
+// (*tkey = identity of the function template so the caller can dedup dumps)
+int ojs_where_src(ojs* J, void** tkey, char* out, int cap) {
+    struct ojs_frame* f = J->frame;
+    while (f && !f->t) f = f->prev;
+    if (!f || cap < 4) return 0;
+    struct ftempl* t = f->t;
+    if (tkey) *tkey = (void*)t;
+    if (!t->source) return 0;                      // srctext-only templates: skip (they were big anyway)
+    uint32_t a = t->src_start, b = t->src_end;
+    struct str* s = t->source;
+    if (!s || b <= a || b > str_len(s)) return 0;
+    uint32_t n = b - a;
+    if (n > (uint32_t)cap - 1) n = (uint32_t)cap - 1;
+    for (uint32_t i = 0; i < n; i++) { uint32_t c = str_at(s, a + i); out[i] = c < 128 ? (char)c : '?'; }
+    out[n] = 0;
+    return (int)n;
 }
 
 jv throw_not_callable(ojs* J, jv v, int ctor) {
@@ -353,6 +394,24 @@ static jv format_stack(ojs* J, struct errobj* e) {
             char buf[32];
             ojs_snprintf(buf, sizeof buf, ":%d:%d", line, col);
             sb_puts(&b, buf);
+#if defined(KERNEL) && KERNEL
+            // TEMP probe: print the source text around the top frames of the first stacks —
+            // locates a challenge-side failure (its own assertion/TypeError) without a host copy
+            static int snips;
+            if (snips < 6 && t->source && str_len(t->source) > 2000) {
+                uint32_t pos = pos_of(t, off);
+                if (pos > 70 && pos + 70 < str_len(t->source)) {
+                    snips++;
+                    extern void serial_printf(const char* fmt, ...);
+                    serial_printf("[srcsnip] off=%u pos=%u: ", off, pos);
+                    for (int32_t i = -70; i < 70; i++) {
+                        uint32_t c = str_at(t->source, pos + i);
+                        serial_printf("%c", (c >= 32 && c < 127) ? (char)c : '.');
+                    }
+                    serial_printf("\n");
+                }
+            }
+#endif
         }
         if (named) sb_putc(&b, ')');
     }

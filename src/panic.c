@@ -26,6 +26,7 @@
 #include "string.h"
 
 extern uint32_t tick_count;
+extern uint64_t tick_count64;
 extern const uint8_t font8x16[95][64];
 extern const uint8_t _ksyms_start[], _ksyms_end[];
 extern const uint8_t _kernel_start[], _rodata_start[];
@@ -179,9 +180,9 @@ static void draw(int secs, int halted) {
     for (int i = 0; i < ntrace && y < H - 200; i++, y += 32) {
         uint32_t off;
         const char* fn = sym_lookup(trace[i], &off);
-        char a[16], o[16];
+        char a[17], o[16];
         int k = 0;
-        for (int b = 28; b >= 0; b -= 4) a[k++] = "0123456789abcdef"[(trace[i] >> b) & 15];
+        for (int b = 60; b >= 0; b -= 4) a[k++] = "0123456789abcdef"[(trace[i] >> b) & 15];
         a[k] = 0;
         int x = str_at(m, y, a, DIM, 1) + 32;
         if (fn) {
@@ -215,20 +216,21 @@ static void draw(int secs, int halted) {
 // ---- disk ----
 
 // The crash record (crash.h) on the log partition; "" or what went wrong.
+// Terse by owner rule: the screen must not editorialize (no "not saved:" prose).
 static const char* save_record(void) {
     const struct part* p = part_role(PART_LOG);
-    if (!p || p->count < CRASH_PART_SECTORS) return "not saved: no log partition";
+    if (!p || p->count < CRASH_PART_SECTORS) return "";
     klog_panic_flush();
     static struct crash_hdr h;
     uint32_t base = p->start + CRASH_FIRST;
-    if (ata_read(base, (uint8_t*)&h)) return "not saved: read error";
+    if (ata_read(base, (uint8_t*)&h)) return "";
     if (memcmp(h.magic, CRASH_MAGIC, 16)) { memset(&h, 0, sizeof h); memcpy(h.magic, CRASH_MAGIC, 16); }
     h.count++;
     uint32_t slot = base + 1 + ((h.count - 1) % CRASH_SLOTS) * CRASH_SLOT_SECTORS;
     memcpy(rec.magic, CRASH_MAGIC, 16);
     rec.seq = h.count;
     rec.boot = klog_boot();
-    rec.uptime_ms = tick_count * 10;
+    rec.uptime_s = (uint32_t)(tick_count64 / 100);
     rec.text_len = (uint32_t)rlen;
     memcpy(rec.title, title, sizeof rec.title);
     rec.title[63] = 0;
@@ -238,12 +240,12 @@ static const char* save_record(void) {
     if (n > SERIAL_RING) n = SERIAL_RING;
     for (uint32_t i = 0; i < n; i++) ser[i] = serial_ring[(total - n + i) % SERIAL_RING];
     rec.ser_len = n;
-    if (ata_write(slot, (const uint8_t*)&rec)) return "not saved: write error";
+    if (ata_write(slot, (const uint8_t*)&rec)) return "";
     for (uint32_t s = 0; s < CRASH_TEXT_SECTORS; s++)
-        if (ata_write(slot + 1 + s, (const uint8_t*)rep + s * 512)) return "not saved: write error";
+        if (ata_write(slot + 1 + s, (const uint8_t*)rep + s * 512)) return "";
     for (uint32_t s = 0; s < (n + 511) / 512; s++)
-        if (ata_write(slot + 1 + CRASH_TEXT_SECTORS + s, (const uint8_t*)ser + s * 512)) return "not saved: write error";
-    if (ata_write(base, (const uint8_t*)&h)) return "not saved: write error";
+        if (ata_write(slot + 1 + CRASH_TEXT_SECTORS + s, (const uint8_t*)ser + s * 512)) return "";
+    if (ata_write(base, (uint8_t*)&h)) return "";
     serial_printf("[panic] saved as crash record #%u\n", h.count);
     return "";
 }
@@ -273,7 +275,7 @@ __attribute__((noreturn)) static void finish(uint32_t vec) {
     serial_printf("[panic] grubenv next_entry=recovery: %s\n", env ? "set" : "no boot partition");
     int n = 0;
     for (const char* a = saved; *a && n < 60; a++) status[n++] = *a;
-    if (!env) { const char* a = n ? ", no boot menu" : "no boot menu: restarts the desktop"; while (*a && n < 90) status[n++] = *a++; }
+    if (!env) serial_printf("[panic] boot menu not set: a restart boots the desktop\n");
     status[n] = 0;
     uint32_t mhz = cpufreq_tsc_mhz();
     uint64_t per_s = (uint64_t)(mhz ? mhz : 2000) * 1000000u;
@@ -344,7 +346,7 @@ void panic_exception(int vec, struct trapframe* f) {
     uint32_t off;
     const char* fn = sym_lookup(rip, &off);
     rprintf("%s, vector %d, error %x, %s, cpu %d, pid %d, up %us\n", exc_name(vec), vec, err,
-            user ? "user" : "kernel", smp_cpu_index ? smp_cpu_index() : 0, pid, tick_count / 100);
+            user ? "user" : "kernel", smp_cpu_index ? smp_cpu_index() : 0, pid, (uint32_t)(tick_count64 / 100));
     if (fn) rprintf("at %016lx %s+0x%x\n", rip, fn, off);
     else rprintf("at %016lx\n", rip);
     if (vec == 14)
@@ -372,7 +374,7 @@ void kpanic(const char* fmt, ...) {
     uintptr_t rip = (uintptr_t)__builtin_return_address(0), rsp;
     __asm__ volatile("mov %%rsp, %0" : "=r"(rsp));
     rec.rip = rip;
-    rprintf("panic: %s\ncpu %d, up %us\n", cause, smp_cpu_index ? smp_cpu_index() : 0, tick_count / 100);
+    rprintf("panic: %s\ncpu %d, up %us\n", cause, smp_cpu_index ? smp_cpu_index() : 0, (uint32_t)(tick_count64 / 100));
     stack_trace(rsp, rip);
     serial_printf("[panic] %s\n%s", title, rep);
     setup_screen();

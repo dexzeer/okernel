@@ -29,7 +29,7 @@ struct crash_rec {
     uint32_t boot;                      // klog boot counter of the boot that crashed (0 = unknown)
     uint32_t vec, err, cs, eflags;
     uint64_t rip, cr2;
-    uint32_t uptime_ms;
+    uint32_t uptime_s;                  // seconds since boot: the 64-bit tick / 100 (32 bits of seconds is 136 years)
     uint32_t text_len, ser_len;
     char title[64];
     uint32_t pad[(512 - 16 - 4 * 9 - 16 - 64) / 4];

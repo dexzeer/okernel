@@ -1011,6 +1011,16 @@ static int parse_efuse(const uint8_t* m) {
     return 0;
 }
 
+// Station MACID 0 rewrite — the same registers rtw_start programs; the
+// firmware takes every TX source address and unicast filter from MACID 0.
+// Used by MAC randomization between connections. Refuses before the adapter
+// is running (the registers belong to the init sequence until then).
+void rtw_set_station_mac(const uint8_t mac[6]) {
+    if (R.state != 2) return;
+    for (int i = 0; i < 6; i++) rtw_w8(R_MACID + (uint32_t)i, mac[i]);
+    memcpy(R.mac, mac, 6);
+}
+
 int rtw_start(void) {
     struct xhci_wl_info wi;
     memset(&R, 0, sizeof R);

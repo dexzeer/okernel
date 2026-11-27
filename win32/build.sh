@@ -40,7 +40,9 @@ WEB="src/web/wdom.c src/web/html5.c src/web/charset.c src/web/css_values.c \
      src/web/lay_dl.c src/web/paint.c src/web/svg.c src/web/wdoc.c src/web/image.c \
      src/web/pscan.c src/web/wjs.c src/web/wjs_dom.c src/web/wjs_media.c \
      src/web/wjs_canvas.c src/web/wjs_crypto.c src/web/wjs_wasm.c src/web/wasm.c \
-     src/web/wcanvas.c src/web/wjs_sys.c src/web/wcookie.c src/cjk.c src/web/bidi.c src/web/cstyles.c src/ablock.c"
+     src/web/wcanvas.c src/web/wjs_sys.c src/web/wcookie.c src/cjk.c src/web/bidi.c src/web/cstyles.c src/ablock.c \
+     src/web/wjs_gl.c src/web/wgl.c src/web/wgl_sl.c src/web/wgl_ir.c \
+     src/web/wgl_exec.c src/web/wgl_tex.c src/web/wgl_rast.c"
 
 MEDIA="src/media/meng.c src/media/webm.c src/media/opus_dec.c src/media/opus_packet.c \
        src/media/celt.c src/media/celt_tables.c src/media/ec.c src/media/vp9.c \
@@ -64,7 +66,8 @@ OJS="src/ojs/gc.c src/ojs/str.c src/ojs/obj.c src/ojs/util.c src/ojs/conv.c src/
      src/ojs/b_error.c src/ojs/b_iter.c src/ojs/b_array.c src/ojs/b_string.c src/ojs/b_number.c \
      src/ojs/b_global.c src/ojs/b_promise.c src/ojs/generator.c src/ojs/b_map.c src/ojs/b_proxy.c \
      src/ojs/b_typed.c src/ojs/bigint.c src/ojs/b_json.c src/ojs/b_date.c src/ojs/re.c \
-     src/ojs/b_regexp.c src/ojs/module.c src/ojs/api.c src/ojs/srctext.c"
+     src/ojs/b_regexp.c src/ojs/module.c src/ojs/api.c src/ojs/srctext.c \
+     src/ojs/intl.c src/ojs/intl_data.c src/ojs/b_intl.c"
 
 SHELL="src/okai.c src/okai_ui.c"
 PLAT="win32/win_main.c win32/win_gfx.c win32/win_window.c win32/win_sys.c win32/win_net.c \

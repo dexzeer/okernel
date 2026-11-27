@@ -1,7 +1,6 @@
 // Layout core: boxes, block flow, margins, floats, positioning, finalize.
 #include "lay_int.h"
 
-static int lay_wm_of(const struct lbox* b);
 static int lay_pwm_of(struct wlayout* L, const struct lbox* b);
 static int lay_orth_swap(struct wlayout* L, const struct lbox* b);
 
@@ -102,7 +101,7 @@ int lay_is_bfc(struct wlayout* L, int bi) {
     if (b->kind == LB_REPLACED) return 1;
     if (b->parent >= 0) {
         int pfc = L->b[b->parent].fc;
-        if (pfc == FC_FLEX || pfc == FC_GRID) return 1;
+        if (pfc == FC_FLEX || pfc == FC_GRID || pfc == FC_LANES) return 1;
     }
     return b->parent < 0 || b->parent == L->root;
 }
@@ -289,6 +288,23 @@ static int32_t pct_height_basis(struct wlayout* L, int bi) {
         c = p;
     }
     return -1;
+}
+
+// definite aspect ratio of a replaced box (w/h * 1000): CSS aspect-ratio,
+// intrinsic w/h, or the loaded SVG image ratio
+int32_t lay_replaced_ratio(struct wlayout* L, int bi) {
+    struct lbox* b = &L->b[bi];
+    if (b->st->aspect_ratio > 0) return b->st->aspect_ratio;
+    if (b->rk == RK_IMG && b->img >= 0 && L->imgs && L->imgs->info) {
+        int dw, dh; int32_t rt = 0;
+        if (L->imgs->info(L->imgs->ctx, b->img, &dw, &dh, &rt)) {
+            // the image loader answered: its ratio is authoritative (0 = none,
+            // e.g. an intrinsic size completed by the default object size)
+            return rt > 0 ? (int32_t)w_div64((int64_t)rt * 1000, 65536) : 0;
+        }
+    }
+    if (b->iw > 0 && b->ih > 0) return w_muldiv(b->iw, 1000, b->ih);
+    return 0;
 }
 
 static void replaced_size(struct wlayout* L, int bi, int32_t cbw, int32_t* cw, int32_t* ch) {
@@ -527,6 +543,7 @@ static void intrinsic_impl(struct wlayout* L, int bi, int32_t* mn, int32_t* mx, 
         int32_t cmn = 0, cmx = 0;
         if (b->fc == FC_FLEX) lay_flex_intrinsic(L, bi, &cmn, &cmx);
         else if (b->fc == FC_GRID) lay_grid_intrinsic(L, bi, &cmn, &cmx);
+        else if (b->fc == FC_LANES) lay_lanes_intrinsic(L, bi, &cmn, &cmx);
         else if (b->fc == FC_TABLE) { lay_table_intrinsic(L, bi, &cmn, &cmx); cmn -= extra; cmx -= extra; }
         else if (b->flags & BF_IFC) lay_ifc_intrinsic(L, bi, &cmn, &cmx);
         else {
@@ -611,7 +628,7 @@ void lay_abs_register(struct wlayout* L, int bi) {
     L->b[cb].abs_head = bi;
 }
 
-static void lay_abs_children(struct wlayout* L, int cbi);
+void lay_abs_children(struct wlayout* L, int cbi);
 
 static void lay_one_abs(struct wlayout* L, int ai, int cbi) {
     struct lbox* cb = &L->b[cbi];
@@ -781,7 +798,7 @@ void lay_abs_inline(struct wlayout* L, int root) {
     }
 }
 
-static void lay_abs_children(struct wlayout* L, int cbi) {
+void lay_abs_children(struct wlayout* L, int cbi) {
     // Laying out an absolute box can register more boxes with the same containing block: a fixed (or root-anchored) box
     // nested inside an absolutely positioned one reaches the ICB only now, long after the first list was taken. A
     // few rounds pick those up (YouTube's <ytd-app> is position:absolute and its masthead is fixed inside it).
@@ -1067,7 +1084,10 @@ static const struct wstyle* wm_style(struct wlayout* L, const struct wstyle* ps,
     return s;
 }
 
-static int lay_wm_of(const struct lbox* b) { return b->pst ? (b->pst->wmode | (b->pst->wmode != WM_HTB && b->pst->direction_rtl ? 4 : 0)) : 0; }
+int lay_wm_of(const struct lbox* b) {
+    if (b->wmf) return b->wmf - 1;       // stored +1: 0 means "no override"
+    return b->pst ? (b->pst->wmode | (b->pst->wmode != WM_HTB && b->pst->direction_rtl ? 4 : 0)) : 0;
+}
 static int lay_orth_swap(struct wlayout* L, const struct lbox* b) { return wm_frame(lay_wm_of(b)).swap != wm_frame(lay_pwm_of(L, b)).swap; }
 static int lay_pwm_of(struct wlayout* L, const struct lbox* b) { return b->parent >= 0 ? lay_wm_of(&L->b[b->parent]) : 0; }
 
@@ -1225,8 +1245,9 @@ void lay_box(struct wlayout* L, int bi, int32_t avail, int32_t forced_w, int32_t
     b->st = b->st_in;
     b->_pad |= 1;                       // laying out: its own intrinsic sizes are in its own frame now
     L->wm_orth++;
-    if (Fo.swap != Fp.swap && fw < 0 && b->st->width.t == WL_AUTO && b->kind == LB_BLOCK && !(b->flags & BF_ABS)) {
-        // an orthogonal flow's automatic inline size is fit-content (not the whole available extent)
+    if (Fo.swap != Fp.swap && fw < 0 && bi != L->b[L->root].first && b->st->width.t == WL_AUTO && b->kind == LB_BLOCK && !(b->flags & BF_ABS)) {
+        // an orthogonal flow's automatic inline size is fit-content (not the whole available extent);
+        // the root element is the exception: its principal-box inline size fills the ICB
         lb_resolve_box_sides(L, bi, av);
         b = &L->b[bi];
         fw = lay_shrink_width(L, bi, av - b->m[1] - b->m[3]);
@@ -1410,6 +1431,7 @@ static void lay_box_impl(struct wlayout* L, int bi, int32_t avail, int32_t force
     switch (b->fc) {
     case FC_FLEX: lay_flex(L, bi, content_w, &content_h); break;
     case FC_GRID: lay_grid(L, bi, content_w, &content_h); break;
+    case FC_LANES: lay_lanes(L, bi, content_w, &content_h); break;
     default:
         if (b->flags & BF_IFC) lay_ifc(L, bi, content_w, &content_h);
         else lay_flow(L, bi, content_w, &content_h);
@@ -1551,6 +1573,10 @@ static void finalize(struct wlayout* L) {
             }
             if (s->translate_x.px || s->translate_x.pct) x += wl_resolve(s->translate_x, b->w, 0);
             if (s->translate_y.px || s->translate_y.pct) y += wl_resolve(s->translate_y, b->h, 0);
+            {   // css animation overlay: an animated translateY
+                int32_t aang, ady, aal;
+                if (css_anim_get(L->ss, b->node, &aang, &ady, &aal) && ady) y += ady;
+            }
         }
         b->ax = px + x;
         b->ay = py + y;
@@ -1658,6 +1684,18 @@ struct wlayout* wlay_run(struct wdom* d, struct wstyleset* ss, int vw, int vh,
     for (int i = 0; i <= d->nn; i++) L->node_box[i] = -1;
     L->node_box_n = d->nn + 1;
     if (lay_build_tree(L) < 0) return L;
+    // css-writing-modes-3 8: in an HTML document the writing-mode (and direction) of the
+    // first <body> child element is the document's principal writing mode: the root
+    // element's USED frame becomes it (its own computed value is left untouched, so its
+    // other descendants still inherit that). A vertical mode only: a horizontal body
+    // leaves the root's own frame in place.
+    {
+        int hbox = L->b[L->root].first;
+        int bnode = d->body;
+        const struct wstyle* bs = bnode >= 0 && bnode < d->nn ? css_style_of(L->ss, bnode) : 0;
+        if (hbox >= 0 && bs)
+            L->b[hbox].wmf = (uint8_t)(bs->wmode + 1 + (bs->wmode != 0 && bs->direction_rtl ? 4 : 0));
+    }
     lay_assign_views(L);
     // replaced: intrinsic image sizes
     for (int i = 0; i < L->nb; i++) {
@@ -1696,8 +1734,22 @@ struct wlayout* wlay_run(struct wdom* d, struct wstyleset* ss, int vw, int vh,
         hb->pay = hb->m[0];
         lay_box(L, html, PX(vw), -1, -1);
         hb = &L->b[html];
-        hb->x = hb->m[3];
-        hb->y = hb->m[0];
+        if (wm_frame(lay_wm_of(hb)).swap) {
+            // a vertical principal frame: convert the root element's margin box from its
+            // frame to physical — it hangs from the block-start (right) edge of the ICB
+            struct wmf id = { 0, 0, 0 };
+            struct wmr r2;
+            r2.x = 0; r2.y = 0;
+            r2.w = hb->h + hb->m[0] + hb->m[2];      // logical inline = physical height
+            r2.h = hb->w + hb->m[1] + hb->m[3];      // logical block = physical width
+            r2.cw = PX(vh); r2.ch = PX(vw);
+            wm_conv(&r2, wm_frame(lay_wm_of(hb)), id);
+            hb->x = r2.x + hb->m[3];
+            hb->y = r2.y + hb->m[0];
+        } else {
+            hb->x = hb->m[3];
+            hb->y = hb->m[0];
+        }
         hb->lparent = L->root;
         ch = hb->y + hb->h + hb->m[2];
     }

@@ -15,6 +15,7 @@
 int rtw_usb_id_match(uint16_t vid, uint16_t pid);
 int rtw_start(void);
 void rtw_poll(void);
+void rtw_set_station_mac(const uint8_t mac[6]);         // rewrite MACID 0 between connections (MAC randomization)
 void rtw_command(const char* args, char* buf, int cap);
 
 // For the network stack: the adapter as a network interface.

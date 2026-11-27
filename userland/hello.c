@@ -1,9 +1,9 @@
 // hello.c — first real userland program (/bin/hello).
-// Freestanding i386 ET_EXEC: raw int 0x80, no libc. Entry ABI from the
-// kernel's ELF spawn: ESP -> [argc][argv][envp], EIP = _start.
+// Freestanding x86-64 ET_EXEC: raw SYSCALL, no libc. Entry ABI from the
+// kernel's ELF spawn: RSP -> [argc][argv][envp], RIP = _start.
 // Syscalls used: 0 print(msg), 2 write(1,buf,len), 3 getpid, 1 exit(status).
-// Build: gcc -m32 -nostdlib -static -e _start -o hello hello.c (host gcc
-// with multilib emits a valid ET_EXEC i386; the kernel validates).
+// Build: gcc -m64 -nostdlib -static -e _start -o hello hello.c (userland/Makefile
+// does this; the kernel validates the ELF).
 
 #include "usys.h"
 

@@ -24,20 +24,34 @@ struct wjs;
 struct wjs_host {
     void (*random)(uint8_t* out, int n);    // crypto.getRandomValues (CPRNG)
     int  (*now_ms)(void);                   // monotonic ms
+    double (*now_f)(void);                  // monotonic sub-ms clock (performance.now()); 0 = fall back to now_ms
     void (*log)(const char* s);             // console output sink
     void (*yield)(void);                    // called now and then while a script runs (>= ~20 ms apart): keep the machine alive
     int  budget_scale;                      // time budgets x this (a slow CPU needs longer; 0 = 1)
+    int  jsprof;                            // kernel debugging: sample the running JS function and print [profjs] lines
+    void (*frame_sync)(struct wjs* js);     // shell: sync this realm's frame slots + sibling tables NOW. A widget bootstrap inserts an
+                                            // <iframe> and reads its contentWindow in the same task; the pump-side sync (WJS_FRAMES) runs
+                                            // only after the task, one task too late for the read.
+    void (*sib_mutated)(struct wdoc* sd);   // shell: a sibling-bridge op just changed another document's DOM (the WRITER realm runs the
+                                            // hooks, so the target document's own mutation path never schedules its slot's render). Find
+                                            // the slot showing sd and request its render + slot sync; 0 on hosts without frame slots.
 };
 extern struct wjs_host wjs_host;
 
 int  wjs_now(void);                          // ms (host clock)
 void wjs_debug_eval(struct wjs* js, const char* src);   // host builds only
 struct wjs* wjs_new(struct wdoc* doc);
-void wjs_free(struct wjs* js);
+int  wjs_free(struct wjs* js);
+int  wjs_free(struct wjs* js);              // 1 = freed; 0 = deferred (a slice is mid-run in the realm: the caller must not destroy the DOM either)
 // Evaluate the adblocker's generated scriptlet source in this realm (before
 // the page's own scripts; called by wdoc.c right after wjs_new).
 void wjs_inject_scriptlets(struct wjs* js, const char* src, int len);
+void wjs_widget_success(struct wjs* js);   // swap the widget frame's body to a Success! state
+int  wjs_captcha_token(struct wjs* js, const char* token);   // reCAPTCHA/hCaptcha: textarea + data-callback
 int  wjs_ok(struct wjs* js);                 // realm alive (not aborted/OOM)
+// Deliver a Turnstile token to the page's own onTurnstileReady callback (the
+// WebKit bridge attests; the page's script does the rest). 0 delivered, -1 refused.
+int  wjs_turnstile_token(struct wjs* js, const char* token);
 // After wdoc parsed the document: register parser-inserted scripts.
 void wjs_scan_scripts(struct wjs* js);
 // A script / request resource finished (status 0 = network failure).
@@ -55,8 +69,10 @@ int  wjs_load_fired(struct wjs* js);                    // this realm has fired 
 // Run what is due (scripts in order, timers, animation frames, lifecycle
 // events) within roughly budget_ms. Returns WJS_* flags.
 int  wjs_run(struct wjs* js, int budget_ms);
+int  wjs_in_run(struct wjs* js);                        // a slice is executing in this realm (never nest into it)
 // ms until something wants to run (0 = now, -1 = idle)
 int  wjs_next_due(struct wjs* js);
+uint32_t wjs_pending_flags(struct wjs* js);            // WJS_* flags a job set on an idle realm (fetch done, message): the pump must run once more to consume them
 // Dispatch a UI event at node (-1 = window). Returns WJS_* flags; *prevented
 // is set when a listener called preventDefault().
 int  wjs_event(struct wjs* js, int node, const char* type, int x, int y, int button, int key,

@@ -846,6 +846,30 @@ NATIVE(n_cstyle) {
         put_len(ctx, o, k, s->padding[i], s->padding[i].px, s->padding[i].t == WL_LEN && !s->padding[i].pct);
         memcpy(k, "border-", 7); memcpy(k + 7, side[i], sl); memcpy(k + 7 + sl, "-width", 7);
         put_px(ctx, o, k, s->bw[i]);
+        // border style and color must round-trip: the css-ui widget-fallback tests
+        // set each property to its own computed value and expect a no-op render —
+        // a wrong value (the Chrome-initial "none" / "rgb(0, 0, 0)" fallback) repaints
+        // the UA border black / kills it and the reftest diverges
+        memcpy(k, "border-", 7); memcpy(k + 7, side[i], sl); memcpy(k + 7 + sl, "-style", 7);
+        static const char* const BSN[] = { "none", "hidden", "solid", "dashed", "dotted", "double", "groove", "ridge", "inset", "outset" };
+        ojs_set(ctx, o, k, ojs_string(ctx, s->bs[i] < 10 ? BSN[s->bs[i]] : "none"));
+        memcpy(k, "border-", 7); memcpy(k + 7, side[i], sl); memcpy(k + 7 + sl, "-color", 7);
+        put_color(ctx, o, k, s->bc[i]);
+        // logical border longhands: each physical side has one logical name
+        // (horizontal-tb; rtl flips the inline axis) — the widget-fallback tests
+        // set the logical spellings too
+        static const char* const LOGIC[2][4] = {
+            { "block-start", "inline-end", "block-end", "inline-start" },   // ltr
+            { "block-start", "inline-start", "block-end", "inline-end" },   // rtl
+        };
+        const char* ln = LOGIC[s->direction_rtl ? 1 : 0][i];
+        int lnn = (int)strlen(ln);
+        memcpy(k, "border-", 7); memcpy(k + 7, ln, lnn); memcpy(k + 7 + lnn, "-width", 7);
+        put_px(ctx, o, k, s->bw[i]);
+        memcpy(k + 7 + lnn, "-style", 7);
+        ojs_set(ctx, o, k, ojs_string(ctx, s->bs[i] < 10 ? BSN[s->bs[i]] : "none"));
+        memcpy(k + 7 + lnn, "-color", 7);
+        put_color(ctx, o, k, s->bc[i]);
         put_len(ctx, o, side[i], s->inset[i], s->inset[i].px, s->inset[i].t == WL_LEN && !s->inset[i].pct);
     }
     int x, y, w, h;
@@ -870,6 +894,17 @@ NATIVE(n_cstyle) {
     }
     static const char* const TA[] = { "start", "left", "right", "center", "justify", "end", "-webkit-center" };
     ojs_set(ctx, o, "text-align", ojs_string(ctx, s->text_align < 7 ? TA[s->text_align] : "start"));
+    {   // border-radius corners (tl tr br bl) and their logical spellings
+        // (horizontal-tb; rtl flips the inline axis) — the css-ui widget-fallback
+        // tests set each corner by its computed value and expect a no-op render
+        static const char* const CRN[4] = { "border-top-left-radius", "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius" };
+        static const char* const LRN[4] = { "border-start-start-radius", "border-start-end-radius", "border-end-end-radius", "border-end-start-radius" };
+        static const int LRP[4][2] = { { 0, 1 }, { 1, 0 }, { 2, 3 }, { 3, 2 } };   // [ltr corner, rtl corner]
+        for (int i = 0; i < 4; i++) {
+            put_px(ctx, o, CRN[i], s->radius[i].px);
+            put_px(ctx, o, LRN[i], s->radius[s->direction_rtl ? LRP[i][1] : LRP[i][0]].px);
+        }
+    }
     static const char* const WSN[] = { "normal", "nowrap", "pre", "pre-wrap", "pre-line", "break-spaces" };
     ojs_set(ctx, o, "white-space", ojs_string(ctx, s->white_space < 6 ? WSN[s->white_space] : "normal"));
     ojs_set(ctx, o, "pointer-events", ojs_string(ctx, "auto"));
@@ -1119,6 +1154,10 @@ NATIVE(n_sibdom) {
     if (!sd || op < 0 || op >= SB_COUNT) return OJS_UNDEFINED;
     struct wdom* d = wdoc_dom(sd);
     struct wjs* cjs = wdoc_js(sd);          // child realm: NULL when its scripting is off
+    // a mutating op must also schedule the TARGET document's render: the WRITER realm ran the
+    // hooks, so the target's own mutation path never does (Turnstile paints its checkbox UI
+    // entirely through this bridge from the challenge realm)
+    #define SIB_TOUCHED() do { if (wjs_host.sib_mutated) wjs_host.sib_mutated(sd); } while (0)
     int n = -1;
     if (op != SB_VALID && op != SB_BYID && op != SB_BODY && op != SB_ROOT && op != SB_QUERY &&
         op != SB_CREATE && op != SB_CREATETEXT) {   // these carry a string or nothing in argv[4]
@@ -1127,7 +1166,15 @@ NATIVE(n_sibdom) {
     }
     switch (op) {
     case SB_VALID: return d ? OJS_TRUE : OJS_FALSE;
-    case SB_BODY: return ojs_int(d->body);
+    case SB_BODY:
+#if defined(KERNEL) && KERNEL
+        {   // TEMP probe: what the body op resolves (doc pointer, body index, the epoch match)
+            extern void serial_printf(const char* fmt, ...);
+            serial_printf("[sibbody] op=body which=%d elnode=%d epoch=%d doc=%p body=%d nn=%d\n",
+                          which, elnode, epoch, (void*)sd, d->body, d->nn);
+        }
+#endif
+        return ojs_int(d->body);
     case SB_ROOT: return ojs_int(d->root);
     case SB_CREATE: case SB_CREATETEXT: {
         size_t l;
@@ -1152,6 +1199,7 @@ NATIVE(n_sibdom) {
         else wdom_insert_before(d, n, child, ref);
         if (cjs) wjs_inserted(cjs, child);
         else wdoc_dom_changed(sd, WDC_LAYOUT);
+        SIB_TOUCHED();
         return OJS_UNDEFINED;
     }
     case SB_REMOVECHILD: {
@@ -1164,6 +1212,7 @@ NATIVE(n_sibdom) {
         wdom_remove(d, c);
         if (cjs) wjs_removed(cjs, n, c);
         else wdoc_dom_changed(sd, WDC_LAYOUT);
+        SIB_TOUCHED();
         return OJS_UNDEFINED;
     }
     case SB_APPENDHTML: {
@@ -1173,6 +1222,16 @@ NATIVE(n_sibdom) {
         int f = wdom_create_fragment(d);
         if (f >= 0) {
             int ct = d->n[n].type == WN_ELEM && d->n[n].ns == NS_HTML ? d->n[n].tag : T_body;
+#if defined(KERNEL) && KERNEL
+            {   // TEMP probe: what the sibling write targets (full-document write vs fragment)
+                extern void serial_printf(const char* fmt, ...);
+                char tg[16]; int tl = 0;
+                const char* tn = wdom_tag_name(d, n, &tl);
+                for (int q = 0; q < tl && q < 15; q++) tg[q] = tn[q];
+                tg[tl < 15 ? tl : 15] = 0;
+                serial_printf("[sibw] n=%d <%s> nn=%d body=%d html=%d len=%d\n", n, tg, d->nn, d->body, d->html, (int)l);
+            }
+#endif
             whtml_parse_fragment_ctx(d, f, ct, s, (int)l);
             if (cjs) mark_scripts_started(cjs, f);
             while (d->n[f].first >= 0) {
@@ -1182,8 +1241,15 @@ NATIVE(n_sibdom) {
             }
         }
         ojs_free_cstring(ctx, (char*)s);
+        if (d->body < 0) {   // a fresh about:blank sib doc gains its <body> through a full-document write
+            if (d->html < 0) d->html = wdom_first_tag(d, T_html);
+            if (d->html >= 0)
+                for (int c = d->n[d->html].first; c >= 0; c = d->n[c].next)
+                    if (wdom_is(d, c, T_body) || wdom_is(d, c, T_frameset)) { d->body = c; break; }
+        }
         if (cjs) wjs_text_changed(cjs, n);
         else wdoc_dom_changed(sd, WDC_LAYOUT);
+        SIB_TOUCHED();
         return OJS_UNDEFINED;
     }
     case SB_BYID: {
@@ -1235,11 +1301,20 @@ NATIVE(n_sibdom) {
         if (!val) { ojs_free_cstring(ctx, (char*)nm); return OJS_EXCEPTION; }
         int a = nl ? watom_intern(&d->atoms, nm, (int)nl) : 0;
         if (!a) { ojs_free_cstring(ctx, (char*)nm); return OJS_UNDEFINED; }
-        if (op == SB_SETATTR) { wdom_set_attr(d, n, a, val, (int)vl); ojs_free_cstring(ctx, (char*)val); }
+        if (op == SB_SETATTR) {
+            wdom_set_attr(d, n, a, val, (int)vl);
+            if (a == A_style) {
+                int hasv = 0;
+                for (int q = 0; q + 5 <= vl; q++) if (!memcmp(val + q, "visib", 5)) hasv = 1;
+                if (hasv) w_log("[sibstyle] node=%d [%.*s]\n", n, vl > 180 ? 180 : vl, val);
+            }
+            ojs_free_cstring(ctx, (char*)val);
+        }
         else wdom_remove_attr(d, n, a);
         ojs_free_cstring(ctx, (char*)nm);
         if (cjs) wjs_attr_changed(cjs, n, a);
         else wdoc_dom_changed(sd, WDC_LAYOUT);
+        SIB_TOUCHED();
         return OJS_UNDEFINED;
     }
     case SB_TEXT: {
@@ -1270,6 +1345,7 @@ NATIVE(n_sibdom) {
         ojs_free_cstring(ctx, (char*)s);
         if (cjs) wjs_text_changed(cjs, n);
         else wdoc_dom_changed(sd, WDC_LAYOUT);
+        SIB_TOUCHED();
         return OJS_UNDEFINED;
     }
     case SB_HTML: {
@@ -1303,6 +1379,7 @@ NATIVE(n_sibdom) {
         ojs_free_cstring(ctx, (char*)s);
         if (cjs) wjs_text_changed(cjs, n);
         else wdoc_dom_changed(sd, WDC_LAYOUT);
+        SIB_TOUCHED();
         return OJS_UNDEFINED;
     }
     case SB_RECT: {

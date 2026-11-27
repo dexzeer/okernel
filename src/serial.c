@@ -20,6 +20,9 @@ static int serial_transmit_empty(void) {
 // FIFO is free, so one status read covers 16 characters. Every port access
 // is an emulated I/O exit — this halves the cost of serial logging.
 static int tx_room = 0;
+uint64_t uart_wait_cyc;   // TEMP probe: cycles spent waiting for the transmit FIFO (reported by the [pump]/stallstat path)
+uint32_t uart_chars;
+static uint64_t uart_tsc(void) { uint32_t lo, hi; __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi)); return ((uint64_t)hi << 32) | lo; }
 
 // Everything that goes to the serial port is also kept in a ring: a laptop has no serial port, and klog.c copies the ring to
 // the boot stick (the stick log then shows every [okai]/[net]/[js] line a serial console would).
@@ -39,11 +42,13 @@ void serial_putchar(char c) {
     }
     if (uart_absent) return;
     if (tx_room == 0) {
+        uint64_t t0 = uart_tsc();
         while (!serial_transmit_empty());
+        uart_wait_cyc += uart_tsc() - t0;
         tx_room = 16;
     }
     outb(0x3F8, c);
-    tx_room--;
+    uart_chars++;
 }
 
 void serial_puts(const char* str) {

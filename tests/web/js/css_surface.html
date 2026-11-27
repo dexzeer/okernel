@@ -1,0 +1,43 @@
+<!doctype html>
+<html><head><title>css_surface</title></head>
+<body style="color: red; width: 50%">
+<div id="t"></div>
+<script>
+// CSSStyleDeclaration must expose Chrome's full supported-property surface: computed
+// styles enumerate every supported property (indexed names + own enumerable keys),
+// inline styles expose unset supported properties as '' and unknown names as
+// undefined. Fingerprinting widgets (Turnstile's VM) walk exactly this surface.
+let fails = 0;
+function check(name, ok) { if (!ok) fails++; console.log((ok ? 'PASS ' : 'FAIL ') + name); }
+const gcs = getComputedStyle(document.body);
+check('computed length is the supported-property count', gcs.length === 477);
+check('indexed names are kebab-case in Chrome order', gcs[0] === 'accent-color' &&
+      gcs[1] === 'align-content' && gcs[476] === '-webkit-writing-mode');
+check('item(i) matches the indexed form', gcs.item(2) === gcs[2] && gcs.item(477) === '');
+check('computed values come from the cascade', gcs.color === 'rgb(255, 0, 0)');
+check('unset computed properties carry Chrome initial values',
+      gcs.getPropertyValue('accent-color') === 'auto' && gcs.zIndex === 'auto');
+check('own keys list every supported spelling', Object.keys(gcs).length === 1214 &&
+      Object.keys(gcs).indexOf('color') >= 0 && Object.keys(gcs).indexOf('zIndex') >= 0);
+check('in tests match the supported surface', 'color' in gcs && 'zIndex' in gcs &&
+      !('nosuchprop' in gcs));
+check('unknown computed properties read undefined', gcs.nosuchprop === undefined);
+check('out-of-range indices read undefined', gcs[477] === undefined);
+check('computed cssText is empty, as in Chrome', gcs.cssText === '');
+check('inherited members reach the prototype', gcs.constructor === CSSStyleDeclaration &&
+      typeof gcs.toString === 'function' && typeof gcs.hasOwnProperty === 'function');
+check('in sees prototype members', 'constructor' in gcs && 'toString' in gcs);
+check('instanceof CSSStyleDeclaration', gcs instanceof CSSStyleDeclaration);
+const is = document.getElementById('t').style;
+check('inline length counts only declarations', is.length === 0);
+is.setProperty('width', '100px');
+check('declared inline properties enumerate in order', is.length === 1 && is[0] === 'width');
+check('unset inline properties read empty', is.color === '' && is.getPropertyValue('display') === '');
+check('unknown inline properties read undefined', is.nosuchprop === undefined &&
+      !('nosuchprop' in is));
+check('inline own keys are the supported surface', Object.keys(is).length === 737 &&
+      Object.keys(is).indexOf('width') >= 0);
+check('inline values survive a re-read', is.width === '100px');
+console.log('RESULT ' + (fails ? 'FAIL ' + fails : 'ALLPASS'));
+</script>
+</body></html>

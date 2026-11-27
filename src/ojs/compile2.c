@@ -1508,6 +1508,9 @@ static struct ftempl* finish_template(struct cfunc* c) {
     ojs_sys_free(c->chash);
     ojs_sys_free(c->upv);
     ojs_sys_free(c->lines);
+    // the linear maxsp can under-count what the CFG really reaches: run the flow analysis
+    // (jit.c) once at birth and grow stack_size when a reachable path needs more room
+    jit_fix_stack(t);
     fi->tmpl = t;
     return t;
 }

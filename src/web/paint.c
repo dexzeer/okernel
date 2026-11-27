@@ -99,6 +99,57 @@ static void paint_border(struct wsurf* s, int x, int y, int w, int h, const stru
     }
     int has_r = b->r[0] | b->r[1] | b->r[2] | b->r[3];
     if (has_r) {
+        // circle/ellipse border (border-radius: 50%): per-side arc sweeps with the animated
+        // shift (a css rotate animation on a ring). The old path drew the WHOLE ring in the
+        // top color — per-side colors were collapsed.
+        int circle = b->r[0] == b->r[1] && b->r[1] == b->r[2] && b->r[2] == b->r[3];
+        if (circle && (b->arc_shift || c[0] != c[1] || c[1] != c[2] || c[2] != c[3])) {
+            pr_init();
+            wr_reset(&PR);
+            int32_t ro = SUB(b->r[0]);
+            int32_t bwv = SUB((b->w[0] ? b->w[0] : b->w[1] ? b->w[1] : b->w[2] ? b->w[2] : b->w[3]));
+            int32_t ri = ro - bwv;
+            if (ri < 0) ri = 0;
+            int32_t cx = sub_x + SUB(sub_w) / 2, cy = sub_y + SUB(sub_h) / 2;
+            // sub-precision: the outer radius in 1/64 px — the radii are already LU
+            int32_t rof = SUB(b->r[0]) * LU / LU, rif = ri;
+            (void)rof;
+            // side sweep boundaries: top [-135,-45) right [-45,45) bottom [45,135) left [135,225)
+            // (degrees, 0 = +x, clockwise on screen); the shift rotates them all
+            int32_t shift = b->arc_shift;
+            int32_t base[5] = { -135000, -45000, 45000, 135000, 225000 };
+            uint32_t col[4] = { c[0], c[1], c[2], c[3] };
+            int32_t bwr = LU_ROUND((int64_t)bwv * LU / 1);   // ring band width in px
+            (void)bwr;
+            for (int i = 0; i < 4; i++) {
+                if (!col[i] || (col[i] >> 24) == 0) continue;
+                int32_t a0 = base[i] + shift, a1 = base[i + 1] + shift;
+                // annulus sector: outer arc a0..a1, radial line, inner arc back, close
+                wr_reset(&PR);
+                int32_t steps = (a1 - a0) / 4000;
+                if (steps < 6) steps = 6;
+                if (steps > 64) steps = 64;
+                int first = 1;
+                for (int k = 0; k <= steps; k++) {
+                    int32_t ang = a0 + (int32_t)((int64_t)(a1 - a0) * k / steps);
+                    int32_t d = ((ang / 1000 % 360) + 360) % 360;
+                    int32_t sx = cx + (int32_t)((int64_t)sin_deg[(d + 90) % 360] * ro / 65536);
+                    int32_t sy = cy + (int32_t)((int64_t)sin_deg[d] * ro / 65536);
+                    if (first) { wr_move(&PR, sx, sy); first = 0; } else wr_line(&PR, sx, sy);
+                }
+                for (int k = steps; k >= 0; k--) {
+                    int32_t ang = a0 + (int32_t)((int64_t)(a1 - a0) * k / steps);
+                    int32_t d = ((ang / 1000 % 360) + 360) % 360;
+                    int32_t sx = cx + (int32_t)((int64_t)sin_deg[(d + 90) % 360] * ri / 65536);
+                    int32_t sy = cy + (int32_t)((int64_t)sin_deg[d] * ri / 65536);
+                    wr_line(&PR, sx, sy);
+                }
+                wr_close(&PR);
+                struct fillctx f = { s, col[i] };
+                wr_fill(&PR, s->cx0, s->cy0, s->cx1, s->cy1, 0, span_fill, &f);
+            }
+            return;
+        }
         // ring = outer rrect minus inner rrect (even-odd), in the top color
         pr_init();
         wr_reset(&PR);
@@ -214,13 +265,35 @@ static void paint_gradient(struct wsurf* s, const struct wgrad* g, int x, int y,
     if (!g || g->nstops < 1 || w <= 0 || h <= 0) return;
     int32_t pos[CSS_MAX_STOPS];
     // resolve stop positions to 0..65536 along the gradient line
-    int32_t deg = (g->angle / 1000) % 360;
-    if (deg < 0) deg += 360;
-    int32_t sn = sin_deg[deg], cs = sin_deg[(deg + 90) % 360];
-    // gradient line length (px * 65536)
-    // gradient line length in px * 65536 (fits int32 for boxes < 16000px)
+    int corner = g->angle <= -1000000 ? (-g->angle - 1000000) : -1;
+    int32_t deg, sn, cs;
     int32_t ww = w > 16000 ? 16000 : w, hh = h > 16000 ? 16000 : h;
-    int32_t glen = (int32_t)(((int64_t)ww * (sn < 0 ? -sn : sn) + (int64_t)hh * (cs < 0 ? -cs : cs)) >> 2) ;
+    int32_t glen;
+    if (corner >= 0) {
+        // CSS Images 3: a corner keyword points the gradient at that box corner;
+        // the line length = the box diagonal (|w*sin| + |h*cos| of the resolved angle)
+        int64_t D2 = (int64_t)ww * ww + (int64_t)hh * hh;
+        int32_t D = 1;
+        {
+            uint64_t v = (uint64_t)D2, r = 0, bit = 1ull << 62;
+            while (bit > v) bit >>= 2;
+            while (bit) { if (v >= r + bit) { v -= r + bit; r = (r >> 1) + bit; } else r >>= 1; bit >>= 2; }
+            D = (int32_t)r;
+        }
+        if (D < 1) D = 1;
+        deg = -1;   // never vertical/horizontal
+        // css-images-3 corner case (verified against Chrome): the direction is
+        // (±h, ±w)/D — the line is perpendicular to the center-to-corner
+        // diagonal; length = w*sin + h*cos = 2*w*h/D
+        sn = (int32_t)((corner & 2 ? -(int64_t)hh : (int64_t)hh) * 65536 / D);
+        cs = (int32_t)((corner & 1 ? -(int64_t)ww : (int64_t)ww) * 65536 / D);
+        glen = (int32_t)W_MIN((int64_t)2 * ww * hh / D, 1 << 29) * 16384;
+    } else {
+        deg = (g->angle / 1000) % 360;
+        if (deg < 0) deg += 360;
+        sn = sin_deg[deg]; cs = sin_deg[(deg + 90) % 360];
+        glen = (int32_t)(((int64_t)ww * (sn < 0 ? -sn : sn) + (int64_t)hh * (cs < 0 ? -cs : cs)) >> 2) ;
+    }
     // (>> 2 keeps headroom: glen is px * 16384)
     int32_t rad_half = (ww > hh ? ww : hh) * 7 / 10 * 2; // radial radius in half-pixels
     if (rad_half <= 0) rad_half = 1;
@@ -279,8 +352,8 @@ static void paint_gradient(struct wsurf* s, const struct wgrad* g, int x, int y,
                 t = w_div64(dx * 32768 * (deg == 90 ? 1 : -1), w > 0 ? w : 1) + 32768;
             } else {
                 int64_t proj = dx * sn - dy * cs; // half-pixels * 65536 (sin scale)
-                // t = proj / (2 * len_px) with len_px = glen / 16384
-                t = w_div64(proj * 8192, glen) + 32768;
+                // t = proj / len_px: proj is in px*65536 units, glen is px*16384 -> proj*16384/glen
+                t = w_div64(proj * 16384, glen) + 32768;
             }
             uint32_t c = apply_alpha(grad_color(g, pos, W_CLAMP(t, 0, 65536)), alpha);
             row[xx] = ws_blend(row[xx], c, c >> 24);

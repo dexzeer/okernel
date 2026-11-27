@@ -1457,6 +1457,34 @@ char* ablock_doc_css(const struct wdom* dom, const char* host) {
     }
     b.p[b.len] = 0;
     w_log("[ablk] hide rules for this page: %u bytes\n", b.len);
+    {   // TEMP probe (hypothesis: the re-collected sheet over-matches and hides the root):
+        // log the rule count and a big slice of an oversized sheet
+        if (b.len > 8192) {
+            int nr = 0;
+            for (unsigned k = 0; k + 14 < b.len; k++)
+                if (!memcmp(b.p + k, "{display:none", 13)) nr++;
+            for (unsigned off = 0; off < 2400 && off < b.len; off += 800) {
+                char head[820];
+                unsigned hn = b.len - off < 800 ? b.len - off : 800;
+                memcpy(head, b.p + off, hn);
+                head[hn] = 0;
+                for (unsigned q = 0; q < hn; q++) if (head[q] == '\n') head[q] = '|';
+                w_log("[ablk] TEMP rules=%d off=%u [%s]\n", nr, off, head);
+            }
+        }
+        for (unsigned k = 0; k + 4 < b.len; k++) {
+            if ((!memcmp(b.p + k, "html", 4) || !memcmp(b.p + k, "body", 4)) &&
+                (k == 0 || b.p[k - 1] == '\n' || b.p[k - 1] == ',')) {
+                char snap[96];
+                unsigned hn = b.len - k < sizeof snap - 1 ? b.len - k : sizeof snap - 1;
+                memcpy(snap, b.p + k, hn);
+                snap[hn] = 0;
+                char* nl = strchr(snap, '\n');
+                if (nl) *nl = 0;
+                w_log("[ablk] TEMP root rule: %s\n", snap);
+            }
+        }
+    }
     return b.p;                                      // engine-allocator buffer, caller frees
 }
 

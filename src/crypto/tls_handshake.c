@@ -328,16 +328,17 @@ uint32_t tls_build_client_hello(uint8_t* out, uint32_t cap,
     uint32_t ext_start = pos;
     if (!buf_has(sizeof(body), pos, 2)) return 0;
     pos += 2;
-    // Extensions: match openssl's order for max server compat. Some servers
-    // only accept this specific subset; ordering matters for a few.
-    if (tls_ext_append_supported_versions(body, sizeof(body), &pos) < 0) return 0;
-    if (tls_ext_append_supported_groups(body, sizeof(body), &pos) < 0) return 0;
-    if (tls_ext_append_signature_algorithms(body, sizeof(body), &pos) < 0) return 0;
-    if (tls_ext_append_key_share_x25519(body, sizeof(body), &pos, x25519_pub) < 0) return 0;
+    // Extensions: Chrome's order. SNI must lead (a DPI/zapret desync that keys off hello
+    // layout finds a browser-shaped hello; our previous openssl-ish order put the SNI late,
+    // and the challenge's TLS flow stalled at ClientHello under the ISP's SNI blocking).
     if (tls_ext_append_sni(body, sizeof(body), &pos, hostname) < 0) return 0;
+    if (tls_ext_append_supported_groups(body, sizeof(body), &pos) < 0) return 0;
     if (tls_ext_append_alpn_http11(body, sizeof(body), &pos) < 0) return 0;
     if (tls_ext_append_status_request(body, sizeof(body), &pos) < 0) return 0;
+    if (tls_ext_append_signature_algorithms(body, sizeof(body), &pos) < 0) return 0;
+    if (tls_ext_append_key_share_x25519(body, sizeof(body), &pos, x25519_pub) < 0) return 0;
     if (tls_ext_append_psk_key_exchange_modes(body, sizeof(body), &pos) < 0) return 0;
+    if (tls_ext_append_supported_versions(body, sizeof(body), &pos) < 0) return 0;
     if (tls_ext_append_tls12(body, sizeof(body), &pos) < 0) return 0;
     // Patch extensions length
     if (put_u16_ck(body + ext_start, pos - ext_start - 2) < 0) return 0;

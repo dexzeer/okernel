@@ -45,7 +45,7 @@ const TYPES = {
     '.mka': 'audio/x-matroska', '.mp3': 'audio/mpeg', '.ogg': 'audio/ogg', '.oga': 'audio/ogg', '.opus': 'audio/ogg',
     '.wav': 'audio/wav', '.flac': 'audio/flac', '.aac': 'audio/aac', '.mov': 'video/quicktime', '.avi': 'video/x-msvideo',
     '.wmv': 'video/x-ms-wmv', '.flv': 'video/x-flv', '.ts': 'video/mp2t', '.mpg': 'video/mpeg', '.mpeg': 'video/mpeg', '.ogv': 'video/ogg',
-    '.3gp': 'video/3gpp', '.txt': 'text/plain; charset=utf-8', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png',
+    '.3gp': 'video/3gpp', '.txt': 'text/plain; charset=utf-8', '.html': 'text/html; charset=utf-8', '.htm': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png',
     '.gif': 'image/gif'
 };
 const LIKELY = new Set(['.webm', '.mp4', '.m4v', '.m4a']);        // containers okai plays (if the codecs inside are VP9/H.264/Opus/AAC)

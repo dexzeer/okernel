@@ -13,6 +13,7 @@
 
 #include "fetch.h"
 #include "network.h"
+#include "../bw.h"            // the wall: scheme/host verdicts before anything leaves
 #include "../memory.h"
 #include "../string.h"
 #include "../serial.h"
@@ -26,7 +27,7 @@ extern uint32_t tick_count;   // 100 Hz
 #define CONN_MAX       12         // pooled connections (sockets: TCP_MAX_SOCKS)
 #define CONN_PER_HOST  6          // like browsers
 #define RESP_INIT      (64 * 1024)
-#define RESP_MAX       (8 * 1024 * 1024)
+#define RESP_MAX       (64 * 1024 * 1024)   // 8 MB was under modern uncompressed bundles (YouTube's 10.9 MB main app over plain HTTP failed twice)
 #define RESP_HEADROOM  (TLS_RECORD_MAX_PAYLOAD + 64)
 #define IDLE_TICKS     3000       // keep-alive: close after 30s unused
 #include "../prof.h"
@@ -54,6 +55,7 @@ struct fconn {
     struct h2* h2;                // CN_H2: the HTTP/2 session (many requests at once)
     uint8_t* h2_in;               // ...bytes decrypted from the peer, handed to h2_input after every TLS record
     uint8_t* h2_send;             // ...the chunk of h2 output the TLS layer is sending
+    int tls_noted;                // the wall already recorded this host's verified handshake
 };
 
 struct fslot {
@@ -429,6 +431,9 @@ static void slot_finish(struct fslot* s, struct fconn* c, int keep) {
         if (s->h2sid || message_state(s->resp, s->resp_len, &ka2) == 1) fcache_store(&s->key, s->resp, s->resp_len, tick_count, s->prefetch);
     }
     if (keep && c->st == CN_RUN && !tcp_failed(c->sock) && tcp_state(c->sock) == TCP_STATE_ESTABLISHED) {
+        // keep came from message_state()==1, i.e. the response was framed
+        // complete: record it so tls_state_reuse() itself insists on it.
+        if (c->https && c->tls) tls_state_mark_complete(c->tls);
         c->st = CN_IDLE;
         c->slot = -1;
         c->t0 = tick_count;
@@ -529,6 +534,12 @@ static void conn_run(struct fconn* c) {
             PROF_BEGIN(PZ_TLS);
             int r = tls_state_step(c->tls, &c->io);
             PROF_END(PZ_TLS);
+#ifdef BW_ENABLED
+            if (c->tls->phase == TLS_PH_RECV_BODY && !c->tls_noted) {   // a verified handshake completed
+                c->tls_noted = 1;
+                bw_note_tls(c->host);
+            }
+#endif
             if (c->tls->phase == TLS_PH_RECV_BODY && c->tls->offer_h2 && r != TLS_STEP_ERR) {
                 if (c->tls->alpn_h2) { h2_attach(c, s); return; }
                 origin_set(c->host, c->port, 2);                                // the server answered http/1.1
@@ -825,6 +836,20 @@ static int begin_request(const char* host, const char* path, uint16_t port, int 
     memset(s, 0, sizeof *s);
     s->prefetch = prefetch;
     s->nav = o && o->accept_html;
+#ifdef BW_ENABLED
+    {   // the wall: verdict over scheme/host/kind before anything leaves — a
+        // blocked request becomes a natural FETCH_FAILED (no cache lookups, no wire)
+        if (bw_fetch_verdict(host, https, s->nav)) {
+            int k = 0;
+            for (const char* p = host; *p && k < 60; p++) s->what[k++] = *p;
+            s->what[k] = 0;
+            s->https = https ? 1 : 0;
+            s->conn = -1;
+            s->st = SL_FAIL;
+            return h;
+        }
+    }
+#endif
     if (cacheable) {
         s->key = key;
         s->cacheable = 1;
@@ -882,7 +907,15 @@ static int begin_request(const char* host, const char* path, uint16_t port, int 
         pb[k] = 0;
         put(s->req, &n, cap, pb);
     }
-    put(s->req, &n, cap, "\r\nUser-Agent: " OKAI_USER_AGENT "\r\n");
+    // Google Fonts serves WOFF2 to modern UAs and plain TTF to old ones; our font stack
+    // reads TTF/WOFF1 only (WOFF2 is a Brotli container). Ask for the TTF variant: the
+    // AppleWebKit/534 UA gets format('truetype') links from the css2 endpoint. The main
+    // UA stays Chrome-shaped everywhere else (attestation fidelity).
+    if (host && strstr(host, "fonts.googleapis.com"))
+        put(s->req, &n, cap, "\r\nUser-Agent: Mozilla/5.0 (Linux; U; Android 4.0.3) AppleWebKit/534.30");
+    else
+        put(s->req, &n, cap, "\r\nUser-Agent: " OKAI_USER_AGENT "");
+    put(s->req, &n, cap, "\r\n");
     put(s->req, &n, cap, "Accept-Language: " OKAI_ACCEPT_LANGUAGE "\r\n");
     if (!(o && o->own_accept)) put(s->req, &n, cap, o && o->accept_html ? NET_ACCEPT_HTML : "Accept: */*\r\n");
     if (o && o->gzip) put(s->req, &n, cap, "Accept-Encoding: gzip\r\n");

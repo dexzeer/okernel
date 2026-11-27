@@ -59,7 +59,11 @@ ojs* ojs_new(void) {
     ojs_add_root_range(J, J->natf, 12);         // the synthetic native-frame templates
     J->natf_frames = (struct ojs_frame*)ojs_sys_malloc(12 * sizeof(struct ojs_frame));
     if (!J->natf_frames) { ojs_free(J); return 0; }
-    memset(J->natf_frames, 0, 12 * sizeof(struct ojs_frame));
+    memset(J->natf_frames, 0, sizeof(struct ojs_frame) * 12);
+#if defined(KERNEL) && KERNEL
+    { extern int serial_printf(const char* fmt, ...); extern unsigned long tick_count;
+      serial_printf("[realm] new J=%p heap=%p tick=%lu\n", (void*)J, (void*)J->heap, tick_count); }
+#endif
     J->gc_disabled = 0;
     return J;
 }
@@ -69,6 +73,10 @@ struct weak_list { void** v; int n, cap; void** it; int nit, capit; };
 
 void ojs_free(ojs* J) {
     if (!J) return;
+#if defined(KERNEL) && KERNEL
+    { extern int serial_printf(const char* fmt, ...); extern unsigned long tick_count;
+      serial_printf("[realm] free J=%p heap=%p tick=%lu\n", (void*)J, (void*)J->heap, tick_count); }
+#endif
     while (J->jobs_head) {
         struct job* n = J->jobs_head->next;
         ojs_sys_free(J->jobs_head);
@@ -78,7 +86,7 @@ void ojs_free(ojs* J) {
     if (J->natf_frames) { ojs_sys_free(J->natf_frames); J->natf_frames = 0; }
     while (J->vchunks) {
         struct vstack_chunk* p = J->vchunks->prev;
-        ojs_sys_free(J->vchunks);
+        ojs_dbg_free(J->vchunks);
         J->vchunks = p;
     }
     for (struct root_range* r = J->roots; r;) {
@@ -337,13 +345,46 @@ static int host_number(ojs_cfunc fn) {
     return host_nfn++;
 }
 
+#ifdef OJS_NATIVE_PROF
+unsigned long long ojs_native_count[512];
+unsigned long long ojs_native_time[512];
+char ojs_native_names[512][24];
+int ojs_native_name_n;
+int ojs_native_prof_on;
+#endif
+
 static jv host_trampoline(ojs* J, jv this_v, int argc, jv* argv, int magic) {
+#ifdef OJS_NATIVE_PROF
+    extern unsigned long long ojs_native_count[];
+    extern unsigned long long ojs_native_time[];
+    extern char ojs_native_names[][24];
+    extern int ojs_native_name_n;
+    extern int ojs_native_prof_on;
+    if (magic >= 0 && magic < 512) {
+        ojs_native_count[magic]++;
+        if (ojs_native_name_n <= magic) ojs_native_name_n = magic + 1;
+        if (ojs_native_prof_on) {
+            unsigned long long t0 = __builtin_ia32_rdtsc();
+            jv r = host_fn[magic](J, this_v, argc, argv);
+            ojs_native_time[magic] += __builtin_ia32_rdtsc() - t0;
+            return r;
+        }
+    }
+#endif
     return host_fn[magic](J, this_v, argc, argv);
 }
 
 ojsv ojs_function(ojs* J, ojs_cfunc fn, const char* name, int length) {
     int num = host_number(fn);
     if (num < 0) return JV_EXC;
+#ifdef OJS_NATIVE_PROF
+    if (num < 512 && num >= ojs_native_name_n && name) {
+        unsigned i2 = 0;
+        while (i2 < 23 && name[i2]) { ojs_native_names[num][i2] = name[i2]; i2++; }
+        ojs_native_names[num][i2] = 0;
+        ojs_native_name_n = num + 1;
+    }
+#endif
     struct obj* f = new_native(J, host_trampoline, name, length, num);
     return f ? jv_from_obj(f) : JV_EXC;
 }
@@ -538,6 +579,26 @@ char* ojs_describe(ojs* J, ojsv v) {
     if (jv_is_obj(vv) && (jv_obj(vv)->flags & OF_IS_ERROR)) {
         s = get_v_str(J, vv, "stack");
         if (!jv_is_str(s)) s = JV_UNDEFINED;
+        if (J->has_exc) take_exc(J);   // the accessor threw (hostile prototype patching) — discard and fall back
+    }
+    // native errors only: a page-patched Error.prototype or throwing stack accessor must not
+    // block the kernel's diagnostics. A plain-object error class (test262's Test262Error...) has
+    // no own "name" anywhere — the generic toString describe below names it correctly.
+    if (jv_is_undef(s) && jv_is_obj(vv) && (jv_obj(vv)->flags & OF_IS_ERROR)) {
+        struct pdesc d;
+        jv nm = JV_UNDEFINED, msg = JV_UNDEFINED;
+        for (struct obj* p = jv_obj(vv); p; p = p->proto) {
+            if (jv_is_undef(nm) && ord_get_own(J, p, A(name), &d) > 0 && (d.has & PD_VALUE)) nm = d.value;
+            if (jv_is_undef(msg) && ord_get_own(J, p, A(message), &d) > 0 && (d.has & PD_VALUE)) msg = d.value;
+        }
+        struct str* ns = jv_is_str(nm) ? str_flat(J, nm) : 0;
+        struct str* ms = jv_is_str(msg) ? str_flat(J, msg) : 0;
+        struct sbuf b;
+        sb_init(J, &b);
+        if (ns) sb_put_str(&b, ns); else sb_puts(&b, "Error");
+        if (ms && str_len(ms)) { sb_puts(&b, ": "); sb_put_str(&b, ms); }
+        s = sb_done(&b);
+        if (jv_is_exc(s)) s = JV_UNDEFINED;
     }
     if (jv_is_undef(s)) {
         jv symbol_descriptive_string(ojs* J, jv s);
@@ -551,10 +612,37 @@ char* ojs_describe(ojs* J, ojsv v) {
         ojs_remove_root(J, &s);
     }
     if (!r) {
-        take_exc(J);
-        const char* fb = "<unprintable value>";
-        r = (char*)ojs_sys_malloc(strlen(fb) + 1);
-        if (r) memcpy(r, fb, strlen(fb) + 1);
+        jv inner = take_exc(J);   // TEMP probe: describe threw — report the exception it threw (it names the real problem)
+        static int depth;
+        if (!jv_is_undef(inner) && depth < 2) {
+            depth++;
+            r = ojs_describe(J, inner);   // recursive: the inner exception is usually an Error with a stack
+            depth--;
+            extern int serial_printf(const char* fmt, ...);
+            if (!r) serial_printf("[dbgdesc] inner recurse also failed\n");
+        }
+        else if (jv_is_undef(inner)) {
+            extern int serial_printf(const char* fmt, ...);
+            serial_printf("[dbgdesc] no inner exc (iserr=%d)\n",
+                (jv_is_obj(vv) && (jv_obj(vv)->flags & OF_IS_ERROR)) ? 1 : 0);
+        }
+#if defined(KERNEL) && KERNEL
+        if (!r && jv_is_str(s)) {   // the string exists but flattening/utf8 failed — how big is it?
+            extern int serial_printf(const char* fmt, ...);
+            serial_printf("[dbgdesc] str flat failed len~%d\n", (int)jstr_len(s));
+        }
+#endif
+        if (!r) {
+            const char* fb = "<unprintable value>";
+            r = (char*)ojs_sys_malloc(strlen(fb) + 1);
+            if (r) memcpy(r, fb, strlen(fb) + 1);
+#if defined(KERNEL) && KERNEL
+            // TEMP probe: WHY was this undescribable? tag word + inner exception name, no allocation
+            extern int serial_printf(const char* fmt, ...);
+            serial_printf("[dbgdesc] fallback vv=%016llx tag=%04x lo=%08x\n",
+                          (unsigned long long)vv, (unsigned)JV_TAG(vv), (unsigned)JV_LO(vv));
+#endif
+        }
     }
     J->exc = saved;
     J->has_exc = had;

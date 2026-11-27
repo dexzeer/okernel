@@ -3,8 +3,137 @@
 #include "../cjk.h"
 #include "wcase.h"
 #include "bidi.h"
+#include "ascript.h"
+
+// ---- Indic pre-base vowel signs ------------------------------------------
+// The i-type vowel signs render to the LEFT of their base; the arena holds
+// logical order, so a token containing one gets a reordered copy written to
+// the arena end (same total advance: matras are zero-advance).
+static int is_prebase_matra(uint32_t cp) {
+    return cp == 0x93F || cp == 0x9BF || cp == 0xBBF || cp == 0xABF || cp == 0xD3F ||
+           cp == 0x9C7 || cp == 0x9C8 || cp == 0xBC7 || cp == 0xBC8 || cp == 0xAC7 ||
+           cp == 0xAC8 || cp == 0xD47 || cp == 0xD48;
+}
+static int is_indic_sign(uint32_t cp) {
+    return (cp >= 0x900 && cp <= 0x903) || (cp >= 0x93A && cp <= 0x94F) ||
+           (cp >= 0x951 && cp <= 0x957) || cp == 0x962 || cp == 0x963 ||
+           (cp >= 0x981 && cp <= 0x983) || cp == 0x9BC || (cp >= 0x9BE && cp <= 0x9C4) ||
+           cp == 0x9CD || cp == 0x9D7 || cp == 0x9E2 || cp == 0x9E3 ||
+           (cp >= 0xA81 && cp <= 0xA83) || (cp >= 0xABC && cp <= 0xAC5) ||
+           (cp >= 0xACB && cp <= 0xACD) || (cp >= 0xBBE && cp <= 0xBCD) || cp == 0xBD7 ||
+           (cp >= 0xD3E && cp <= 0xD4D) || cp == 0xD57 || cp == 0xD62 || cp == 0xD63;
+}
+// Reorder cps[0..n): move each pre-base matra before the run of signs that
+// precedes it. Returns 1 when the order changed.
+static int reorder_prebase(uint32_t* cps, int n) {
+    int changed = 0;
+    for (int i = 0; i < n; i++) {
+        if (!is_prebase_matra(cps[i])) continue;
+        int j = i;
+        while (j > 0 && is_indic_sign(cps[j - 1])) j--;
+        if (j == i) continue;
+        uint32_t m = cps[i];
+        for (int z = i; z > j; z--) cps[z] = cps[z - 1];
+        cps[j] = m;
+        changed = 1;
+    }
+    return changed;
+}
+// If the token holds a pre-base matra, append a reordered copy of it to the
+// layout arena and retarget t0/tl. Returns the refreshed arena pointer.
+// If the token holds Arabic joining characters, append a copy with the
+// contextual presentation forms substituted (tools/gen_arabic.py tables) so
+// measurement and painting agree. Presentation forms of the source text are
+// left untouched (they are not in the 0600..06FF table).
+static const char* arabic_token_fix(struct wlayout* L, uint32_t* t0, uint32_t* tl) {
+    static uint32_t cps[2048];
+    int n = 0;
+    uint32_t p = *t0, e = *t0 + *tl;
+    while (p < e && n < 2048) {
+        uint32_t cp; int nn = w_utf8_dec(L->text.p + p, (int)(e - p), &cp);
+        if (!nn) break;
+        cps[n++] = cp;
+        p += (uint32_t)nn;
+    }
+    if (n <= 0 || n >= 2048 || p < e) return L->text.p;
+    int any = 0;
+    for (int i = 0; i < n && !any; i++) any = arabic_join_type(cps[i]) != 0;
+    if (!any) return L->text.p;
+    int changed = 0;
+    for (int i = 0; i < n; i++) {
+        int jt_self = arabic_join_type(cps[i]);
+        if (!jt_self) continue;
+        int pl = 0, nr = 0;
+        for (int z = i - 1; z >= 0 && !pl; z--) {
+            int jt = arabic_join_type(cps[z]);
+            if (jt == 4) {                      // ZWJ forces joining on that side
+                if (cps[z] == 0x200D) pl = 1;
+                continue;                       // combining marks stay transparent
+            }
+            pl = (jt == 1 || jt == 2 || jt == 6);
+            break;
+        }
+        for (int z = i + 1; z < n && !nr; z++) {
+            int jt = arabic_join_type(cps[z]);
+            if (jt == 4) {
+                if (cps[z] == 0x200D) nr = 1;
+                continue;
+            }
+            nr = (jt == 1 || jt == 5 || jt == 6);
+            break;
+        }
+        if (!(jt_self == 1 || jt_self == 2)) pl = 0;    // this letter never joins its right
+        if (!(jt_self == 1 || jt_self == 5)) nr = 0;    // ... or its left
+        uint32_t f = arabic_form(cps[i], pl, nr);
+        if (f != cps[i]) { cps[i] = f; changed = 1; }
+    }
+    if (!changed) return L->text.p;
+    uint32_t off = (uint32_t)L->text.len;
+    for (int i = 0; i < n; i++) {
+        char u[4];
+        wbuf_put(&L->text, u, (uint32_t)w_utf8_enc(cps[i], u));
+    }
+    *t0 = off;
+    *tl = (uint32_t)L->text.len - off;
+    return L->text.p;
+}
+
+static const char* indic_token_fix(struct wlayout* L, uint32_t* t0, uint32_t* tl) {
+    static uint32_t cps[2048];
+    int n = 0;
+    uint32_t p = *t0, e = *t0 + *tl;
+    while (p < e && n < 2048) {
+        uint32_t cp; int nn = w_utf8_dec(L->text.p + p, (int)(e - p), &cp);
+        if (!nn) break;
+        cps[n++] = cp;
+        p += (uint32_t)nn;
+    }
+    if (n <= 0 || n >= 2048 || p < e) return L->text.p;   // too long: leave as-is
+    int any = 0;
+    for (int i = 0; i < n && !any; i++) any = is_prebase_matra(cps[i]);
+    if (!any) return L->text.p;
+    if (!reorder_prebase(cps, n)) return L->text.p;
+    uint32_t off = (uint32_t)L->text.len;
+    for (int i = 0; i < n; i++) {
+        char u[4];
+        wbuf_put(&L->text, u, (uint32_t)w_utf8_enc(cps[i], u));
+    }
+    *t0 = off;
+    *tl = (uint32_t)L->text.len - off;
+    return L->text.p;
+}
 
 enum { IT_TEXT, IT_OPEN, IT_CLOSE, IT_ATOMIC, IT_BR, IT_WBR, IT_FLOAT, IT_ABS, IT_RT };
+
+// An atomic inline whose own writing-mode frame is swapped against the line's
+// (e.g. an <img>, which is always horizontal-tb, inside a vertical-rl flow): its
+// logical inline advance is its physical height and its logical cross extent its
+// physical width — the box itself was already transformed to physical coordinates.
+static int orth_atomic(struct wlayout* L, int root, const struct lbox* ab) {
+    int f1 = ab->pst ? ab->pst->wmode : 0;
+    int f2 = L->b[root].pst ? L->b[root].pst->wmode : 0;
+    return ((f1 == WM_VRL || f1 == WM_VLR || f1 == WM_SLR) != (f2 == WM_VRL || f2 == WM_VLR || f2 == WM_SLR));
+}
 
 struct iitem {
     uint8_t kind;
@@ -51,6 +180,80 @@ static int it_push(void) {
     return nit++;
 }
 
+// Cross-item Arabic shaping: after all IT_TEXT items of the format context
+// exist, walk their codepoints in logical order as ONE sequence (joining
+// crosses element boundaries — a ZWJ in a span joins the letters around it),
+// substitute contextual forms, and append a copy per changed item. The pieces
+// and every measurement then see the same text.
+static void cross_item_arabic(struct wlayout* L, int nit) {
+    static struct { int it; uint32_t cp; } seq[16384];
+    static uint32_t newcp[16384];
+    int n = 0;
+    for (int i = 0; i < nit && n < 16384; i++) {
+        struct iitem* it = &IT[i];
+        if (it->kind != IT_TEXT || !it->tl) continue;
+        for (uint32_t q = it->t0; q < it->t0 + it->tl && n < 16384; ) {
+            uint32_t cp; int nn = w_utf8_dec(L->text.p + q, (int)(it->t0 + it->tl - q), &cp);
+            if (!nn) break;
+            seq[n].it = i;
+            seq[n].cp = cp;
+            n++;
+            q += (uint32_t)nn;
+        }
+    }
+    if (n <= 0 || n >= 16384) return;      // huge run: leave unsubstituted
+    for (int k = 0; k < n; k++) newcp[k] = seq[k].cp;
+    int changed = 0;
+    for (int k = 0; k < n; k++) {
+        int jt_self = arabic_join_type(newcp[k]);
+        if (!jt_self) continue;
+        int pl = 0, nr = 0;
+        for (int z = k - 1; z >= 0 && !pl; z--) {
+            int jt = arabic_join_type(seq[z].cp);
+            if (jt == 4) {
+                if (seq[z].cp == 0x200D) pl = 1;    // ZWJ forces joining on that side
+                continue;                           // combining marks stay transparent
+            }
+            pl = (jt == 1 || jt == 2 || jt == 6);
+            break;
+        }
+        for (int z = k + 1; z < n && !nr; z++) {
+            int jt = arabic_join_type(seq[z].cp);
+            if (jt == 4) {
+                if (seq[z].cp == 0x200D) nr = 1;
+                continue;
+            }
+            nr = (jt == 1 || jt == 5 || jt == 6);
+            break;
+        }
+        if (!(jt_self == 1 || jt_self == 2)) pl = 0;    // this letter never joins its right
+        if (!(jt_self == 1 || jt_self == 5)) nr = 0;    // ... or its left
+        uint32_t f = arabic_form(newcp[k], pl, nr);
+        if (f != newcp[k]) { newcp[k] = f; changed = 1; }
+    }
+    if (!changed) return;
+    // append the substituted codepoints per item (contiguous per item)
+    int i = -1;
+    uint32_t off = 0, t0 = 0;
+    for (int k = 0; k <= n; k++) {
+        if (k == n || seq[k].it != i) {
+            if (i >= 0 && IT[i].kind == IT_TEXT) {
+                IT[i].t0 = t0;
+                IT[i].tl = off - t0;
+            }
+            if (k == n) break;
+            i = seq[k].it;
+            off = t0 = (uint32_t)L->text.len;
+        }
+        if (k < n) {
+            char u[4];
+            wbuf_put(&L->text, u, (uint32_t)w_utf8_enc(newcp[k], u));
+            off = (uint32_t)L->text.len;
+        }
+    }
+}
+
+
 static int pc_push(void) {
     if (npc >= cappc) {
         int nc = cappc ? cappc * 2 : 256;
@@ -79,6 +282,71 @@ static int add_frag(struct wlayout* L) {
 
 static uint32_t to_upper(uint32_t c) { return c < 0x80 ? ((c >= 'a' && c <= 'z') ? c - 32 : c) : wcase_upper(c); }
 static uint32_t to_lower(uint32_t c) { return c < 0x80 ? ((c >= 'A' && c <= 'Z') ? c + 32 : c) : wcase_lower(c); }
+// titlecase (used by capitalize): the uppercase digraph pairs have distinct
+// titlecase forms; everything else titlecases like uppercase
+static uint32_t to_title(uint32_t c) {
+    switch (c) {
+    case 0x01C4: case 0x01C5: case 0x01C6: return 0x01C5;   // DŽ
+    case 0x01C7: case 0x01C8: case 0x01C9: return 0x01C8;   // LJ
+    case 0x01CA: case 0x01CB: case 0x01CC: return 0x01CB;   // NJ
+    case 0x01F1: case 0x01F2: case 0x01F3: return 0x01F2;   // DZ
+    }
+    return to_upper(c);
+}
+// text-transform: full-size-kana — small kana become their full-size forms
+static uint32_t full_size_kana(uint32_t c) {
+    switch (c) {
+    case 0x3041: return 0x3042;  // ぁ→あ
+    case 0x3043: return 0x3044;  // ぃ
+    case 0x3045: return 0x3046;  // ぅ
+    case 0x3047: return 0x3048;  // ぇ
+    case 0x3049: return 0x304A;  // ぉ
+    case 0x3063: return 0x3064;  // っ
+    case 0x3083: return 0x3084;  // ゃ
+    case 0x3085: return 0x3086;  // ゅ
+    case 0x3087: return 0x3088;  // ょ
+    case 0x308E: return 0x308F;  // ゎ
+    case 0x3095: return 0x304B;  // ゕ→か
+    case 0x3096: return 0x3051;  // ゖ→け
+    case 0x30A1: return 0x30A2;  // ァ
+    case 0x30A3: return 0x30A4;  // ィ
+    case 0x30A5: return 0x30A6;  // ゥ
+    case 0x30A7: return 0x30A8;  // ェ
+    case 0x30A9: return 0x30AA;  // ォ
+    case 0x30C3: return 0x30C4;  // ッ
+    case 0x30E3: return 0x30E4;  // ャ
+    case 0x30E5: return 0x30E6;  // ュ
+    case 0x30E7: return 0x30E8;  // ョ
+    case 0x30EE: return 0x30EF;  // ヮ
+    // half-width small katakana → full-size half-width forms
+    case 0xFF67: return 0xFF71;  // ｧ→ｱ
+    case 0xFF68: return 0xFF72;  // ｨ→ｲ
+    case 0xFF69: return 0xFF73;  // ｩ→ｳ
+    case 0xFF6A: return 0xFF74;  // ｪ→ｴ
+    case 0xFF6B: return 0xFF75;  // ｫ→ｵ
+    case 0xFF6C: return 0xFF94;  // ｯ→ﾂ
+    case 0xFF6D: return 0xFF95;  // ｬ→ﾔ
+    case 0xFF6E: return 0xFF96;  // ｭ→ﾕ
+    case 0xFF6F: return 0xFF97;  // ｮ→ﾖ
+    case 0x30F5: return 0x30AB;  // ヵ
+    case 0x30F6: return 0x30B1;  // ヶ
+    case 0x31F0: case 0x31F1: case 0x31F2: case 0x31F3: case 0x31F4: case 0x31F5:
+    case 0x31F6: case 0x31F7: case 0x31F8: case 0x31F9: case 0x31FA: case 0x31FB:
+    case 0x31FC: case 0x31FD: case 0x31FE: case 0x31FF:   // katakana phonetic extensions (small) → the full-size forms
+        return c == 0x31F0 ? 0x30AF : c == 0x31F1 ? 0x30B7 : c == 0x31F2 ? 0x30B9 :
+               c == 0x31F3 ? 0x30C8 : c == 0x31F4 ? 0x30CC : c == 0x31F5 ? 0x30CF :
+               c == 0x31F6 ? 0x30D2 : c == 0x31F7 ? 0x30D5 : c == 0x31F8 ? 0x30D8 :
+               c == 0x31F9 ? 0x30DB : c == 0x31FA ? 0x30E0 : c == 0x31FB ? 0x30E9 :
+               c == 0x31FC ? 0x30EA : c == 0x31FD ? 0x30EB : c == 0x31FE ? 0x30EC : 0x30ED;
+    }
+    return c;
+}
+// text-transform: full-width — ASCII → fullwidth forms, NBSP → ideographic space
+static uint32_t full_width(uint32_t c) {
+    if (c >= 0x21 && c <= 0x7E) return c + 0xFEE0;
+    if (c == 0xA0) return 0x3000;
+    return c;
+}
 
 static int is_letter_cp(uint32_t c) {
     return (c < 0x80) ? w_isalnum((int)c) : (c >= 0xC0 && c != 0xD7 && c != 0xF7);
@@ -86,7 +354,7 @@ static int is_letter_cp(uint32_t c) {
 
 // ---- text processing ---------------------------------------------------------------
 
-struct tstate { int last_space; int line_start; int cap_next; };
+struct tstate { int last_space; int line_start; int cap_next; int newline_pending; };
 
 static void put_cp(struct wbuf* b, uint32_t cp) {
     char u[4];
@@ -146,9 +414,12 @@ static void process_text(struct wlayout* L, int tb, const struct wstyle* st, int
     uint32_t seg_start = (uint32_t)L->text.len;
     #define FLUSH() do { \
         uint32_t e_ = (uint32_t)L->text.len; \
-        if (e_ > seg_start) { int k_ = it_push(); if (k_ >= 0) { \
-            IT[k_].kind = IT_TEXT; IT[k_].box = tb; IT[k_].t0 = seg_start; IT[k_].tl = e_ - seg_start; \
-            IT[k_].st = st; IT[k_].shift = shift; IT[k_].ibox = ibox; } } \
+        if (e_ > seg_start) { \
+            uint32_t f0_ = seg_start, fl_ = e_ - seg_start; \
+            indic_token_fix(L, &f0_, &fl_);           /* Indic pre-base matras */ \
+            int k_ = it_push(); if (k_ >= 0) { \
+                IT[k_].kind = IT_TEXT; IT[k_].box = tb; IT[k_].t0 = f0_; IT[k_].tl = fl_; \
+                IT[k_].st = st; IT[k_].shift = shift; IT[k_].ibox = ibox; } } \
         seg_start = (uint32_t)L->text.len; } while (0)
     int col = 0;
     for (int i = 0; i < rl;) {
@@ -156,6 +427,7 @@ static void process_text(struct wlayout* L, int tb, const struct wstyle* st, int
         int n = w_utf8_dec(raw + i, rl - i, &cp);
         i += n;
         if (cp == '\r') continue;
+        if (cp == '\n' && !keep_nl) { ts->newline_pending = 1; continue; }   // phase-1 bookkeeping for the tab-before-newline rule
         if (cp == '\n' && keep_nl) {
             FLUSH();
             int k = it_push();
@@ -167,6 +439,7 @@ static void process_text(struct wlayout* L, int tb, const struct wstyle* st, int
         }
         if (cp == ' ' || cp == '\t' || cp == '\n') {
             if (keep_spaces) {
+                if (cp == '\t' && !keep_nl && ts->newline_pending) continue;   // CSS2 16.6.1 phase 1: a tab immediately before a removed linefeed is removed
                 if (cp == '\t') {
                     // tab-size: a number of space widths, or a length turned into that many spaces
                     int tabn = 8;
@@ -189,6 +462,7 @@ static void process_text(struct wlayout* L, int tb, const struct wstyle* st, int
                 continue;
             }
             if (ts->last_space || ts->line_start) continue;
+            if (cp == '\t' && ts->newline_pending) continue;   // CSS2 16.6.1 phase 1: tab before a linefeed is removed (newline was collapsed already)
             if (cp == '\n' && seg_break_removed(L, raw, i, rl)) continue;       // CSS Text 3: no space between two East Asian wide characters
             wbuf_putc(&L->text, ' ');
             ts->last_space = 1;
@@ -216,9 +490,11 @@ static void process_text(struct wlayout* L, int tb, const struct wstyle* st, int
         }
         else if (tt == TT_LOWER) cp = to_lower(cp);
         else if (tt == TT_CAPITALIZE) {
-            if (ts->cap_next && is_letter_cp(cp)) cp = to_upper(cp);
+            if (ts->cap_next && is_letter_cp(cp)) cp = to_title(cp);
             ts->cap_next = !is_letter_cp(cp) && cp != '\'' && cp != 0x2019;
         }
+        else if (tt == TT_FULLWIDTH) cp = full_width(cp);
+        else if (tt == TT_FSKANA) cp = full_size_kana(cp);
         if (cp == 0) continue;
         put_cp(&L->text, cp);
         col++;
@@ -582,7 +858,7 @@ static void text_metrics(const struct wstyle* s, int32_t* above, int32_t* below)
     struct wfmetrics m;
     lb_font_metrics(s, &m);
     int32_t ad = m.ascent + m.descent;
-    int32_t lh = s->line_height > 0 ? s->line_height : ad + m.line_gap;
+    int32_t lh = s->lh_normal ? ad + m.line_gap : s->line_height;   // an explicit 0 collapses the line
     int32_t half = (lh - ad) / 2;
     *above = m.ascent + half;
     *below = lh - *above;
@@ -747,9 +1023,11 @@ static void emit_line_bidi(struct ifc* c, int n, int32_t x, int32_t base, int32_
         struct iitem* it = &IT[p->item];
         if (p->kind == P_ATOMIC) {
             struct lbox* ab = &L->b[it->box];
-            int32_t mh = ab->h + ab->m[0] + ab->m[2];
-            int32_t bl2 = ab->baseline >= 0 ? ab->m[0] + ab->baseline : mh;
-            if (ab->kind == LB_BLOCK && (ab->st->overflow_y != OV_VISIBLE || ab->baseline < 0)) bl2 = mh;
+            int orth = orth_atomic(L, c->root, ab);
+            int32_t mh = orth ? ab->w + ab->m[1] + ab->m[3] : ab->h + ab->m[0] + ab->m[2];
+            int32_t adv = orth ? ab->h + ab->m[0] + ab->m[2] : mh;
+            int32_t bl2 = ab->baseline >= 0 ? ab->m[0] + ab->baseline : adv;
+            if (ab->kind == LB_BLOCK && (ab->st->overflow_y != OV_VISIBLE || ab->baseline < 0)) bl2 = adv;
             int va = ab->st->vertical_align;
             int32_t top;
             if (va == VA_TOP) top = c->y;
@@ -763,8 +1041,8 @@ static void emit_line_bidi(struct ifc* c, int n, int32_t x, int32_t base, int32_
                 if (va == VA_LEN || va == VA_SUB || va == VA_SUPER) sh += va_shift(ab->st, c->rst);
                 top = base + sh - bl2;
             }
-            ab->x = L->b[c->root].b[3] + L->b[c->root].p[3] + px + ab->m[3];
-            ab->y = L->b[c->root].b[0] + L->b[c->root].p[0] + top + ab->m[0];
+            ab->x = L->b[c->root].b[3] + L->b[c->root].p[3] + px + (orth ? ab->m[0] : ab->m[3]);
+            ab->y = L->b[c->root].b[0] + L->b[c->root].p[0] + top + (orth ? ab->m[1] : ab->m[0]);
             ab->lparent = c->root;
             int f2 = add_frag(L);
             if (f2 >= 0) {
@@ -790,6 +1068,9 @@ static void emit_line_bidi(struct ifc* c, int n, int32_t x, int32_t base, int32_
         for (int q = k; q < k2; q++) {
             int e = border[q];
             uint32_t cp = bcp[e];
+            // Arabic contextual forms were substituted at piece level (the
+            // pieces point at the substituted copies); presentation forms are
+            // not in the joining table, so nothing re-substitutes here
             if (rtl) { uint32_t m2 = bdi_mirror(cp); if (m2) cp = m2; }
             if (cp == ' ') spaces++;
             char u[4]; int ul = w_utf8_enc(cp, u);
@@ -924,9 +1205,11 @@ static void finish_line(struct ifc* c, int n, int forced) {
             if (it->shift + b > below) below = it->shift + b;
         } else if (PC[i].kind == P_ATOMIC) {
             struct lbox* ab = &L->b[it->box];
-            int32_t mh = ab->h + ab->m[0] + ab->m[2];
-            int32_t bl = ab->baseline >= 0 ? ab->m[0] + ab->baseline : mh;
-            if (ab->kind == LB_BLOCK && (ab->st->overflow_y != OV_VISIBLE || ab->baseline < 0)) bl = mh;
+            int orth = orth_atomic(L, c->root, ab);
+            int32_t mh = orth ? ab->w + ab->m[1] + ab->m[3] : ab->h + ab->m[0] + ab->m[2];
+            int32_t adv = orth ? ab->h + ab->m[0] + ab->m[2] : mh;
+            int32_t bl = ab->baseline >= 0 ? ab->m[0] + ab->baseline : adv;
+            if (ab->kind == LB_BLOCK && (ab->st->overflow_y != OV_VISIBLE || ab->baseline < 0)) bl = adv;
             int va = ab->st->vertical_align;
             if (va == VA_TOP || va == VA_BOTTOM) { if (mh > atop_extra) atop_extra = mh; continue; }
             int32_t sh = it->shift;
@@ -1560,7 +1843,7 @@ static void lay_ifc_run(struct wlayout* L, int bi, int32_t content_w, int32_t* h
         // flex/grid containers have no first line to inherit from
         int child = bi, p = L->b[bi].parent;
         while (p >= 0 && L->b[p].first == child) {
-            if (L->b[p].fc == FC_FLEX || L->b[p].fc == FC_GRID) break;
+            if (L->b[p].fc == FC_FLEX || L->b[p].fc == FC_GRID || L->b[p].fc == FC_LANES) break;
             int nd = L->b[p].node;
             if (nd >= 0) {
                 const struct wstyle* s2 = css_pseudo_of(L->ss, nd, 4);
@@ -1654,6 +1937,9 @@ static void lay_ifc_run(struct wlayout* L, int bi, int32_t content_w, int32_t* h
             q += (uint32_t)nn;
         }
     }
+    // Arabic contextual forms (crossing element boundaries) + Indic matras:
+    // one pass over the items before any piece is measured or emitted
+    cross_item_arabic(L, nit);
     for (int i = 0; i < nit; i++) {
         struct iitem* it = &IT[i];
         switch (it->kind) {
@@ -1661,6 +1947,7 @@ static void lay_ifc_run(struct wlayout* L, int bi, int32_t content_w, int32_t* h
             const char* text = L->text.p;
             uint32_t p = it->t0, e = it->t0 + it->tl;
             struct tok t;
+            (void)text;
             // ::first-line styles the first line: measure pieces of the not-yet-
             // broken first line with the override style (paint uses it anyway)
             const struct wstyle* ist = it->st;
@@ -1669,6 +1956,8 @@ static void lay_ifc_run(struct wlayout* L, int bi, int32_t content_w, int32_t* h
             int ow = ist->overflow_wrap || ist->word_break == WB_BREAK_ALL;
             while (next_tok(L->text.p, p, e, ist, &t)) {
                 text = L->text.p;
+                // Arabic contextual forms and Indic pre-base matras were
+                // already applied at process_text FLUSH time
                 struct piece pc;
                 memset(&pc, 0, sizeof pc);
                 pc.item = i;
@@ -1740,7 +2029,7 @@ static void lay_ifc_run(struct wlayout* L, int bi, int32_t content_w, int32_t* h
             memset(&pc, 0, sizeof pc);
             pc.kind = P_ATOMIC;
             pc.item = i;
-            pc.w = ab->w + ab->m[1] + ab->m[3];
+            pc.w = orth_atomic(L, c.root, ab) ? ab->h + ab->m[0] + ab->m[2] : ab->w + ab->m[1] + ab->m[3];
             int wrap = wraps(c.rst);
             int wb = wrap, wa = wrap;     // soft wrap opportunity before / after: not next to a no-break character
             if (atomic_nobrk(it_edge_cp(L, IT, nit, i, -1))) wb = 0;
@@ -1843,6 +2132,9 @@ void lay_ifc_intrinsic(struct wlayout* L, int bi, int32_t* mn, int32_t* mx) {
     struct tstate ts = { 0, 1, 1 };
     uint32_t text_mark = (uint32_t)L->text.len;
     flatten(L, bi, L->b[bi].st, 0, -1, &ts, 0, 0);
+    // same Arabic/Indic shaping pass as the layout path: table column widths
+    // must measure the substituted text or painted glyphs overflow the cells
+    cross_item_arabic(L, nit);
     int n_items = nit;
     struct iitem* items = (struct iitem*)w_malloc((n_items + 1) * sizeof(struct iitem));
     if (!items) { *mn = *mx = 0; return; }

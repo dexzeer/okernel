@@ -737,19 +737,20 @@ static const struct kw KW_DISPLAY[] = {
     {"ruby-base", D_INLINE}, {"block flow", D_BLOCK}, {"inline flow", D_INLINE},
     {"inline flow-root", D_INLINE_BLOCK}, {"block flex", D_FLEX}, {"inline flex", D_INLINE_FLEX},
     {"block grid", D_GRID}, {"inline grid", D_INLINE_GRID}, {"block flow-root", D_FLOW_ROOT},
-    {"list-item block", D_LIST_ITEM}, {"block list-item", D_LIST_ITEM}, {0, 0}
+    {"list-item block", D_LIST_ITEM}, {"block list-item", D_LIST_ITEM},
+    {"grid-lanes", D_LANES}, {"inline grid-lanes", D_INLINE_LANES}, {"block grid-lanes", D_LANES}, {0, 0}
 };
 static const struct kw KW_POSITION[] = {
     {"static", POS_STATIC}, {"relative", POS_RELATIVE}, {"absolute", POS_ABSOLUTE},
     {"fixed", POS_FIXED}, {"sticky", POS_STICKY}, {"-webkit-sticky", POS_STICKY}, {0, 0}
 };
 static const struct kw KW_FLOAT[] = {
-    {"none", FL_NONE}, {"left", FL_LEFT}, {"right", FL_RIGHT}, {"inline-start", FL_LEFT},
-    {"inline-end", FL_RIGHT}, {0, 0}
+    {"none", FL_NONE}, {"left", FL_LEFT}, {"right", FL_RIGHT}, {"inline-start", FL_LSTART},
+    {"inline-end", FL_LEND}, {0, 0}
 };
 static const struct kw KW_CLEAR[] = {
     {"none", CLR_NONE}, {"left", CLR_LEFT}, {"right", CLR_RIGHT}, {"both", CLR_BOTH},
-    {"inline-start", CLR_LEFT}, {"inline-end", CLR_RIGHT}, {"all", CLR_BOTH}, {0, 0}
+    {"inline-start", CLR_LSTART}, {"inline-end", CLR_LEND}, {"all", CLR_BOTH}, {0, 0}
 };
 static const struct kw KW_BOXSIZ[] = { {"content-box", BX_CONTENT}, {"border-box", BX_BORDER}, {0, 0} };
 static const struct kw KW_VIS[] = { {"visible", 0}, {"hidden", 1}, {"collapse", 2}, {0, 0} };
@@ -775,7 +776,8 @@ static const struct kw KW_TALAST[] = {
 };
 static const struct kw KW_TTRANS[] = {
     {"none", TT_NONE}, {"uppercase", TT_UPPER}, {"lowercase", TT_LOWER},
-    {"capitalize", TT_CAPITALIZE}, {"full-width", TT_NONE}, {0, 0}
+    {"capitalize", TT_CAPITALIZE}, {"full-width", TT_FULLWIDTH},
+    {"full-size-kana", TT_FSKANA}, {0, 0}
 };
 static const struct kw KW_WS[] = {
     {"normal", WS_NORMAL}, {"nowrap", WS_NOWRAP}, {"pre", WS_PRE}, {"pre-wrap", WS_PRE_WRAP},
@@ -827,7 +829,8 @@ static const struct kw KW_ALIGN[] = {
     {"space-evenly", AL_SPACE_EVENLY}, {"auto", AL_AUTO}, {"left", AL_LEFT}, {"right", AL_RIGHT},
     {"safe center", AL_CENTER}, {"unsafe center", AL_CENTER}, {"safe end", AL_WM_END},
     {"safe flex-end", AL_END}, {"legacy", AL_NORMAL}, {"legacy center", AL_CENTER},
-    {"anchor-center", AL_CENTER}, {"start safe", AL_WM_START}, {0, 0}
+    {"anchor-center", AL_CENTER}, {"start safe", AL_WM_START},
+    {"flow-start", AL_FLOW_START}, {"flow-end", AL_FLOW_END}, {0, 0}
 };
 static const struct kw KW_FSTYLE[] = { {"normal", 0}, {"italic", 1}, {"oblique", 1}, {0, 0} };
 static const struct kw KW_FVAR[] = { {"normal", 0}, {"small-caps", 1}, {"none", 0}, {0, 0} };
@@ -1048,6 +1051,21 @@ static void box4(struct dctx* c, const int props[4], const char* s, int len, int
     if (!n) return;
     if (cv_next(s, len, &pos, &cs, &cl)) return; // too many components
     int idx[4][4] = { {0, 0, 0, 0}, {0, 1, 0, 1}, {0, 1, 2, 1}, {0, 1, 2, 3} };
+    // one bad component drops the whole shorthand (css-syntax: invalid shorthand
+    // declarations are dropped entirely — the per-side leniency made the
+    // @supports trial parse accept "margin: 0 and padding: 0")
+    for (int k = 0; k < 4; k++) {
+        int j = idx[n - 1][k];
+        if (kind == 0) {
+            struct cdecl d; memset(&d, 0, sizeof d);
+            if (!parse_len(v[j], vl[j], flags, &d)) return;
+        } else if (kind == 1) {
+            if (kw_lookup(t, v[j], vl[j]) < 0) return;
+        } else {
+            uint32_t cc; int cur;
+            if (!cv_color(v[j], vl[j], &cc, &cur)) return;
+        }
+    }
     for (int k = 0; k < 4; k++) {
         int j = idx[n - 1][k];
         if (kind == 0) emit_len(c, props[k], v[j], vl[j], flags);
@@ -1063,6 +1081,60 @@ static const int P_BW4[4] = { P_BTW, P_BRW, P_BBW, P_BLW };
 static const int P_BS4[4] = { P_BTS, P_BRS, P_BBS, P_BLS };
 static const int P_BC4[4] = { P_BTC, P_BRC, P_BBC, P_BLC };
 static const int P_RAD4[4] = { P_RTL, P_RTR, P_RBR, P_RBL };
+static const int P_CLIP4[4] = { P_CLIP_TOP, P_CLIP_RIGHT, P_CLIP_BOTTOM, P_CLIP_LEFT };
+
+// css2.1 clip: rect(<top>, <right>, <bottom>, <left>) — commas and/or whitespace in any mix
+// (the legacy space-separated syntax and the mixed "rect(0,0 0,0)" forms all split the same
+// way); each side is 'auto' or a signed length with a unit, bare 0 allowed, bare nonzero
+// number is not. Unsupported shapes (circle(...), ...), missing/extra sides: invalid -> auto.
+static void clip_emit_side(struct dctx* c, int k, const char* s, int l, int bare) {
+    cv_trim(&s, &l);
+    if (!l) return;
+    struct cdecl d; memset(&d, 0, sizeof d);
+    d.prop = (uint16_t)(P_CLIP_TOP + k); d.important = (uint8_t)c->important;
+    d.raw = c->raw; d.rawlen = c->rawlen;
+    if (w_ieq(s, l, "auto")) { d.kind = VK_AUTO; d.a = bare; add_decl(c->sh, &d); return; }
+    int32_t m; int u;
+    cv_number(s, l, &m, &u);
+    if (u == l) {
+        if (m != 0) return;                 // a bare number other than 0 is invalid
+        d.kind = VK_LEN; d.a = 0; d.unit = U_PX;
+    } else {
+        int un = cv_unit(s + u, l - u);
+        if (un < 0 || un >= U_DEG) return;
+        d.kind = VK_LEN; d.a = m; d.unit = (uint8_t)un;
+    }
+    add_decl(c->sh, &d);
+}
+
+static void clip_parse(struct dctx* c, const char* v, int vl) {
+    const char* s = v; int l = vl; cv_trim(&s, &l);
+    if (w_ieq(s, l, "auto")) { for (int k = 0; k < 4; k++) clip_emit_side(c, k, "auto", 4, 1); return; }
+    if (!(l > 5 && w_ieq_prefix(s, l, "rect(") && s[l - 1] == ')')) return;
+    const char* in = s + 5; int il = l - 6;
+    const char* a[4]; int al[4]; int n = 0, pos = 0;
+    // the separators must be consistent: all commas or all whitespace (a comma
+    // with surrounding whitespace is still comma-separated; a MIX invalidates)
+    int saw_comma = 0, saw_space = 0;
+    for (int k = 0; k < il; k++) {
+        if (in[k] == ',') saw_comma = 1;
+        else if (w_isspace((unsigned char)in[k])) {
+            int p = k, nx = k;
+            while (p > 0 && w_isspace((unsigned char)in[p - 1])) p--;
+            while (nx + 1 < il && w_isspace((unsigned char)in[nx + 1])) nx++;
+            if ((p > 0 && in[p - 1] == ',') || (nx + 1 < il && in[nx + 1] == ',')) continue;
+            saw_space = 1;
+        }
+    }
+    if (saw_comma && saw_space) return;
+    while (pos < il && n < 4) {
+        while (pos < il && (w_isspace((unsigned char)in[pos]) || in[pos] == ',')) pos++;
+        int st = pos;
+        while (pos < il && !w_isspace((unsigned char)in[pos]) && in[pos] != ',') pos++;
+        if (pos > st) { a[n] = in + st; al[n] = pos - st; n++; }
+    }
+    for (int k = 0; k < 4; k++) clip_emit_side(c, k, a[k], al[k], 0);
+}
 
 static int is_bwidth(const char* s, int len, struct cdecl* d) {
     if (w_ieq(s, len, "thin")) { d->kind = VK_LEN; d->a = 1000; d->unit = U_PX; return 1; }
@@ -1136,7 +1208,7 @@ static void font_size(struct dctx* c, const char* s, int len) {
     cv_trim(&s, &len);
     int k = is_font_size_kw(s, len);
     if (k) { emit_kw(c, P_FONT_SIZE, k); return; }
-    emit_len(c, P_FONT_SIZE, s, len, 0);
+    emit_len(c, P_FONT_SIZE, s, len, 4);   // negatives parse (the css2.1 "minimum minus one" tests); compute clamps to 0
 }
 
 static void line_height(struct dctx* c, const char* s, int len) {
@@ -1561,7 +1633,7 @@ enum {
     H_BORDER_SIDE, H_BWIDTH, H_FONT, H_FWEIGHT, H_FSIZE, H_LHEIGHT, H_FLEX, H_GRIDPAIR,
     H_WKCLAMP, H_CIS, H_GRIDAREA, H_BG, H_DECO, H_DECOLINE, H_LIST, H_GAP, H_PLACE, H_OVERFLOW, H_RADIUS,
     H_RADIUS1, H_BSPACING, H_WS, H_LOGICAL, H_ZINDEX, H_ORDER, H_BGCOLOR, H_OUTLINE,
-    H_FLEXFLOW, H_INSET, H_LSTYPE, H_IGNORE, H_GRIDTEMPLATE, H_BIMG
+    H_FLEXFLOW, H_INSET, H_LSTYPE, H_IGNORE, H_GRIDTEMPLATE, H_BIMG, H_CLIP
 };
 
 struct propdef {
@@ -1794,6 +1866,8 @@ static const struct propdef PROPS[] = {
     {"grid-gap", H_GAP, 0, 0, 0, 0},
     {"row-gap", H_LEN, P_ROW_GAP, 0, 0, 0},
     {"column-gap", H_LEN, P_COLUMN_GAP, 0, 0, 0},
+    {"fit-tolerance", H_LEN, P_FIT_TOL, 0, 0, 0},
+    {"grid-lanes-pack", H_RAW, P_GRID_LANES_PACK, 0, 0, 0},
     {"grid-row-gap", H_LEN, P_ROW_GAP, 0, 0, 0},
     {"grid-column-gap", H_LEN, P_COLUMN_GAP, 0, 0, 0},
     {"grid-template-columns", H_RAW, P_GRID_TEMPLATE_COLUMNS, 0, 0, 0},
@@ -1802,6 +1876,7 @@ static const struct propdef PROPS[] = {
     {"grid-auto-flow", H_RAW, P_GRID_AUTO_FLOW, 0, 0, 0},
     {"grid-auto-columns", H_RAW, P_GRID_AUTO_COLUMNS, 0, 0, 0},
     {"grid-auto-rows", H_RAW, P_GRID_AUTO_ROWS, 0, 0, 0},
+    {"grid-lanes-direction", H_RAW, P_GRID_LANES_DIR, 0, 0, 0},
     {"grid-column", H_GRIDPAIR, P_GRID_COLUMN_START, P_GRID_COLUMN_END, 0, 0},
     {"grid-row", H_GRIDPAIR, P_GRID_ROW_START, P_GRID_ROW_END, 0, 0},
     {"grid-column-start", H_RAW, P_GRID_COLUMN_START, 0, 0, 0},
@@ -1822,6 +1897,11 @@ static const struct propdef PROPS[] = {
     {"transform", H_RAW, P_TRANSFORM, 0, 0, 0},
     {"-webkit-transform", H_RAW, P_TRANSFORM, 0, 0, 0},
     {"-ms-transform", H_RAW, P_TRANSFORM, 0, 0, 0},
+    {"animation", H_RAW, P_ANIM, 0, 0, 0},
+    {"animation-name", H_RAW, P_ANIM_NAME, 0, 0, 0},
+    {"animation-duration", H_RAW, P_ANIM_DUR, 0, 0, 0},
+    {"animation-delay", H_RAW, P_ANIM_DELAY, 0, 0, 0},
+    {"animation-iteration-count", H_RAW, P_ANIM_ITER, 0, 0, 0},
     {"translate", H_RAW, P_TRANSFORM, 0, 0, 0},
     {"scale", H_RAW, P_SCALE, 0, 0, 0},
     {"transform-origin", H_RAW, P_TFO, 0, 0, 0},
@@ -1845,6 +1925,7 @@ static const struct propdef PROPS[] = {
     {"-webkit-mask-box-image", H_RAW, P_MASK, 0, 0, 0},
     {"grid-template", H_GRIDTEMPLATE, 0, 0, 0, 0},
     {"grid", H_GRIDTEMPLATE, 0, 0, 0, 0},
+    {"clip", H_CLIP, P_CLIP_TOP, 0, 0, 0},
     {0, 0, 0, 0, 0, 0}
 };
 
@@ -1936,8 +2017,10 @@ static int apply_prop(struct dctx* c, const struct propdef* pd, const char* v, i
     case H_COLOR: emit_color(c, pd->prop, v, vl); break;
     case H_BGCOLOR: emit_color(c, P_BG_COLOR, v, vl); break;
     case H_NUM: emit_num(c, pd->prop, v, vl, pd->p2); break;
-    case H_RAW: emit_raw(c, pd->prop, v, vl); break;
+    case H_RAW:
+        emit_raw(c, pd->prop, v, vl); break;
     case H_BIMG: border_image_sh(c, v, vl); break;
+    case H_CLIP: clip_parse(c, v, vl); break;
     case H_CIS: {         // contain-intrinsic-size: <width> [<height>]
         const char* t1; int l1; const char* t2 = 0; int l2 = 0;
         int pos = 0;
@@ -1976,7 +2059,14 @@ static int apply_prop(struct dctx* c, const struct propdef* pd, const char* v, i
     }
     case H_ORDER: emit_num(c, P_ORDER, v, vl, 0); break;
     case H_BOX4LEN:
-        if (pd->prop == 0) box4(c, P_MARGIN4, v, vl, 0, pd->flags, 0);
+        if (pd->prop == 0) {
+            box4(c, P_MARGIN4, v, vl, 0, pd->flags, 0);
+            // the margin shorthand resets the logical longhands too (css-logical: the
+            // margin-* shorthands set the corresponding block/inline sides); without this
+            // a UA margin-block-start:1em would survive an author margin:0
+            static const int ML4[4] = { P_L_M_BS, P_L_M_IE, P_L_M_BE, P_L_M_IS };
+            box4(c, ML4, v, vl, 0, pd->flags, 0);
+        }
         else if (pd->prop == 1) box4(c, P_PADDING4, v, vl, 0, 0, 0);
         else {
             // border-width: thin/medium/thick allowed
@@ -2111,12 +2201,14 @@ static int longhands_of(const struct propdef* pd, int* out) {
     case H_GRIDTEMPLATE:
         out[n++] = P_GRID_TEMPLATE_ROWS; out[n++] = P_GRID_TEMPLATE_COLUMNS; out[n++] = P_GRID_TEMPLATE_AREAS;
         break;
+    case H_CLIP: for (int k = 0; k < 4; k++) out[n++] = P_CLIP4[k]; break;
     default: out[n++] = pd->prop; break;
     }
     return n;
 }
 
 // One declaration "name: value [!important]".
+static int decl_value_valid(const char* s, int len);
 static void parse_decl(struct wsheet* sh, const char* s, int len) {
     int colon = -1;
     for (int i = 0; i < len; i++) if (s[i] == ':') { colon = i; break; }
@@ -2141,17 +2233,10 @@ static void parse_decl(struct wsheet* sh, const char* s, int len) {
     c.important = important;
     c.raw = ref_of(sh, val, vl);
     c.rawlen = (uint32_t)vl;
-    if (nl > 2 && name[0] == '-' && name[1] == '-') {
-        struct cdecl d; memset(&d, 0, sizeof d);
-        d.prop = P_CUSTOM; d.important = (uint8_t)important; d.kind = VK_RAW;
-        d.raw = c.raw; d.rawlen = c.rawlen;
-        d.name = ref_of(sh, name, nl); d.namelen = (uint32_t)nl;
-        add_decl(sh, &d);
-        return;
-    }
     char namebuf[64];
     if (nl > 0 && nl < 63 && has_backslash(name, nl)) {
-        // escaped identifiers as property names: \63... = color
+        // escaped identifiers as property names: \63... = color (and custom
+        // property names: --\30 = "--0", --\d800 = "--<U+FFFD>")
         int u = 0;
         for (int k = 0; k < nl && u < 62; k++) {
             char ch = name[k];
@@ -2163,8 +2248,10 @@ static void parse_decl(struct wsheet* sh, const char* s, int len) {
                     while (q < 6 && k < nl && w_ishex((unsigned char)name[k])) { cp = cp * 16 + w_hexval((unsigned char)name[k]); k++; q++; }
                     k--;
                     if (k + 1 < nl && w_isspace((unsigned char)name[k + 1])) k++;
+                    // CSS Syntax: code point 0, surrogates, anything above U+10FFFF -> U+FFFD
+                    if (cp == 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) cp = 0xFFFD;
                     char uu[4];
-                    int ul = w_utf8_enc(cp ? cp : 0xFFFD, uu);
+                    int ul = w_utf8_enc(cp, uu);
                     for (int t = 0; t < ul && u < 62; t++) namebuf[u++] = uu[t];
                 } else namebuf[u++] = name[k];
             } else namebuf[u++] = ch;
@@ -2173,10 +2260,30 @@ static void parse_decl(struct wsheet* sh, const char* s, int len) {
         name = namebuf;
         nl = u;
     }
+    if (nl > 2 && name[0] == '-' && name[1] == '-') {
+        struct cdecl d; memset(&d, 0, sizeof d);
+        d.prop = P_CUSTOM; d.important = (uint8_t)important; d.kind = VK_RAW;
+        d.raw = c.raw; d.rawlen = c.rawlen;
+        d.name = ref_of(sh, name, nl); d.namelen = (uint32_t)nl;
+        add_decl(sh, &d);
+        return;
+    }
     const struct propdef* pd = prop_find(name, nl);
     if (!pd) return;
     int gk = global_kw(val, vl);
     if (gk || has_var(val, vl)) {
+        // a var()-containing value is validated at parse time: an unquoted top-level
+        // ';' inside a var() fallback, a '!' there, or a double !important make the
+        // declaration invalid HERE (css-variables 07/08/30/32/34) — not at
+        // computed-value time (that only covers failed references)
+        if (!gk && !decl_value_valid(val, vl)) return;
+        if (!gk && vl >= 10 && w_ieq_n(val + vl - 10, "!important", 10)) {
+            // decl_value_valid already accepted one trailing !important; a second
+            // one means the raw value had two — invalid
+            int t = vl - 10;
+            while (t > 0 && w_isspace((unsigned char)val[t - 1])) t--;
+            if (t >= 10 && w_ieq_n(val + t - 10, "!important", 10)) return;
+        }
         int lh[16];
         int n = longhands_of(pd, lh);
         for (int k = 0; k < n; k++) {
@@ -2289,18 +2396,96 @@ static int nest_selector(const char* parent, int plen, const char* sel, int sl, 
 
 static int supports_cond(struct pctx* pc, const char* s, int len);
 
+// a declaration value is syntactically valid: no unquoted ';' at the value's own
+// top level (or directly inside a var() — the fallback's top level), no unmatched
+// brackets, and a '!' only as the single trailing !important (css-variables's
+// variable-supports tests probe exactly these failure forms: var(--b,;) /
+// var(--b,!) / var(--b,!important) / double !important; ';' inside other nested
+// groups — [;] or var(--a,(;)) — is fine)
+static int decl_value_valid(const char* s, int len) {
+    int depth = 0, bang = 0, bang_at = -1;
+    uint8_t pstack[32];
+    for (int i = 0; i < len; i++) {
+        char c = s[i];
+        if (c == '"' || c == '\'') { char q = c; i++; while (i < len && s[i] != q) { if (s[i] == '\\') i++; i++; } continue; }
+        if (c == '/' && i + 1 < len && s[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < len && !(s[i] == '*' && s[i + 1] == '/')) i++;
+            i++;
+            continue;
+        }
+        if (c == '(') {
+            // is the identifier right before this paren "var"?
+            int j = i;
+            while (j > 0 && (w_isalpha((unsigned char)s[j - 1]) || s[j - 1] == '-')) j--;
+            int isvar = (i - j == 3) && w_ieq_n(s + j, "var", 3);
+            if (depth < 32) pstack[depth] = (uint8_t)isvar;
+            depth++;
+            continue;
+        }
+        if (c == '[' || c == '{') { if (depth < 32) pstack[depth] = 0; depth++; continue; }
+        if (c == ')' || c == ']' || c == '}') { if (depth <= 0) return 0; depth--; continue; }
+        if (c == ';') {
+            if (depth == 0) return 0;
+            if (depth <= 32 && pstack[depth - 1]) return 0;      // var() fallback top level
+            continue;
+        }
+        if (c == '!') {
+            if (depth == 0) { bang++; bang_at = i; }
+            else if (depth <= 32 && pstack[depth - 1]) return 0; // '!' directly in a var() fallback
+        }
+    }
+    // EOF closes an unterminated group implicitly (css-variables 25/29/33/35):
+    // depth > 0 at the end of the value is still a valid declaration
+    if (bang == 0) return 1;
+    if (bang == 1 && len - bang_at >= 10 && w_ieq_n(s + bang_at, "!important", 10)) {
+        int tail = bang_at;
+        while (tail > 0 && w_isspace((unsigned char)s[tail - 1])) tail--;
+        return decl_value_valid(s, tail);
+    }
+    return 0;
+}
+
 static int supports_cond(struct pctx* pc, const char* s, int len) {
     cv_trim(&s, &len);
     if (len <= 0) return 0;
-    if (w_ieq_prefix(s, len, "not ")) return !supports_cond(pc, s + 4, len - 4);
+    if (w_ieq_prefix(s, len, "not ")) {
+        // grammar: the operand of 'not' must be a parenthesized group or a
+        // general enclosed — "not not (...)" and "not (a) and (b)" are invalid
+        const char* r = s + 4; int rl = len - 4;
+        cv_trim(&r, &rl);
+        if (rl <= 0) return 0;
+        if (rl > 4 && w_ieq_n(r, "not ", 4)) return 0;
+        int d0 = 0, top = 0;
+        for (int i = 0; i < rl; i++) {
+            if (r[i] == '(') d0++;
+            else if (r[i] == ')') { if (--d0 < 0) return 0; }
+            else if (!d0 && i > 0 && w_isspace((unsigned char)r[i - 1]) &&
+                     (w_ieq_prefix(r + i, rl - i, "and ") || w_ieq_prefix(r + i, rl - i, "or "))) top = 1;
+        }
+        if (top) return 0;
+        if (r[0] != '(') { int pk = 0; for (int i = 1; i < rl && !pk; i++) if (r[i] == '(') pk = 1; if (!pk) return 0; }
+        return !supports_cond(pc, r, rl);
+    }
     // split on top-level " and " / " or "
     int depth = 0;
     for (int i = 0; i < len; i++) {
         if (s[i] == '(') depth++;
         else if (s[i] == ')') depth--;
         else if (!depth && i > 0 && w_isspace((unsigned char)s[i - 1])) {
-            if (w_ieq_prefix(s + i, len - i, "and ")) return supports_cond(pc, s, i) && supports_cond(pc, s + i + 4, len - i - 4);
-            if (w_ieq_prefix(s + i, len - i, "or ")) return supports_cond(pc, s, i) || supports_cond(pc, s + i + 3, len - i - 3);
+            if (w_ieq_prefix(s + i, len - i, "and ")) {
+                // grammar: operands of and/or are in_parens productions — "(a) and not (b)" is invalid
+                const char* r = s + i + 4; int rl = len - i - 4;
+                cv_trim(&r, &rl);
+                if (rl > 4 && w_ieq_n(r, "not ", 4)) return 0;
+                return supports_cond(pc, s, i) && supports_cond(pc, r, rl);
+            }
+            if (w_ieq_prefix(s + i, len - i, "or ")) {
+                const char* r = s + i + 3; int rl = len - i - 3;
+                cv_trim(&r, &rl);
+                if (rl > 4 && w_ieq_n(r, "not ", 4)) return 0;
+                return supports_cond(pc, s, i) || supports_cond(pc, r, rl);
+            }
         }
     }
     if (w_ieq_prefix(s, len, "selector(") && s[len - 1] == ')') {
@@ -2316,11 +2501,20 @@ static int supports_cond(struct pctx* pc, const char* s, int len) {
         const char* in = s + 1; int il = len - 2;
         cv_trim(&in, &il);
         if (il && in[0] == '(') return supports_cond(pc, in, il);
+        if (il > 4 && w_ieq_prefix(in, il, "not ")) return !supports_cond(pc, in + 4, il - 4);   // a wrapped not(...): the old code fell into the colon scan below and ate "not (VAR-a" as a property name
         int colon = -1;
         for (int i = 0; i < il; i++) if (in[i] == ':') { colon = i; break; }
         if (colon < 0) return supports_cond(pc, in, il);
         const char* nm = in; int nl = colon; cv_trim(&nm, &nl);
         const char* v = in + colon + 1; int vl = il - colon - 1; cv_trim(&v, &vl);
+        if (!decl_value_valid(v, vl)) return 0;
+        // a single trailing !important is declaration syntax: the trial parse
+        // sees the value without it
+        int vt = vl;
+        if (vt >= 10 && w_ieq_n(v + vt - 10, "!important", 10)) {
+            vt -= 10;
+            while (vt > 0 && w_isspace((unsigned char)v[vt - 1])) vt--;
+        }
         if (nl > 2 && nm[0] == '-' && nm[1] == '-') return 1;
         const struct propdef* pd = prop_find(nm, nl);
         if (!pd) return 0;
@@ -2331,7 +2525,7 @@ static int supports_cond(struct pctx* pc, const char* s, int len) {
         // trial parse: does the value produce declarations?
         int nd = pc->sh->ndecl;
         int pl = pc->sh->pool.len;
-        int got = cparse_value(pc->sh, nm, nl, v, vl, 0);
+        int got = cparse_value(pc->sh, nm, nl, v, vt, 0);
         pc->sh->ndecl = nd;
         pc->sh->pool.len = pl;
         if (got > 0) return 1;
@@ -2616,7 +2810,8 @@ static void parse_counter_style(struct pctx* pc, const char* pre, int pl, const 
         // speak-as and unknown descriptors: ignored (they cannot invalidate
         // the rule unless duplicated; we keep the first of everything)
     }
-    // required descriptors per system
+    // required descriptors per system (a missing system: descriptor defaults to symbolic)
+    if (d->system == -1) d->system = CS_SYMBOLIC;
     int keep = 0;
     if (d->system == CS_NUMERIC || d->system == CS_ALPHABETIC || d->system == CS_SYMBOLIC ||
         d->system == CS_CYCLIC || d->system == CS_FIXED) {
@@ -2635,6 +2830,78 @@ static void parse_counter_style(struct pctx* pc, const char* pre, int pl, const 
         pc->sh->capdyn = nc;
     }
     pc->sh->dyns[pc->sh->ndyn++] = d;
+}
+
+// @keyframes NAME { from {...} 40% {...} to {...} }: each stop's declarations are parsed as
+// ordinary declarations (their props are the standard ids); the interpolation driver reads them.
+static void parse_keyframes(struct pctx* pc, const char* name, int nl, const char* s, int len) {
+    cv_trim(&name, &nl);
+    // drop an authoring prefix like "-webkit-" in the name itself; ignore unnamed frames
+    if (nl <= 0 || nl > 48) return;
+    {   // intern lowercase (the animation-name shorthand interns lowercase too)
+        char low[49];
+        if (nl > 48) return;
+        for (int k = 0; k < nl; k++) low[k] = (char)w_lower((unsigned char)name[k]);
+        name = low;
+    }
+    int atom = watom_intern(pc->atoms, name, nl);
+    if (atom <= 0) return;
+    int i = 0;
+    while (i < len) {
+        // next stop selector: up to '{' or end (garbage between blocks is skipped)
+        while (i < len && w_isspace((unsigned char)s[i])) i++;
+        int sel = i;
+        while (i < len && s[i] != '{' && s[i] != '}') i++;
+        if (i >= len || s[i] == '}') break;
+        int sl2 = i - sel;
+        int be = block_end(s, len, i + 1);
+        const char* body = s + i + 1;
+        int bl2 = (be < len ? be : len) - (i + 1);
+        // one selector may list several offsets: "0%,50% { ... }"
+        int p2 = 0;
+        while (p2 < sl2) {
+            int e2 = p2;
+            while (e2 < sl2 && s[sel + e2] != ',') e2++;
+            const char* st = s + sel + p2; int stl = e2 - p2;
+            cv_trim(&st, &stl);
+            p2 = e2 + 1;
+            if (stl <= 0) continue;
+            int pm;
+            if (stl == 4 && (st[0] == 'f' || st[0] == 'F') && w_lower((unsigned char)st[1]) == 'r' &&
+                w_lower((unsigned char)st[2]) == 'o' && w_lower((unsigned char)st[3]) == 'm') pm = 0;
+            else if (stl == 2 && (st[0] == 't' || st[0] == 'T') && w_lower((unsigned char)st[1]) == 'o') pm = 1000;
+            else {
+                int n = 0; long v = 0; int ok = 0;
+                while (n < stl && (st[n] >= '0' && st[n] <= '9')) { v = v * 10 + (st[n] - '0'); n++; ok = 1; }
+                if (ok && n < stl && st[n] == '%') pm = (int)v * 10;
+                else continue;   // not a stop selector
+            }
+            if (pm < 0) pm = 0;
+            if (pm > 1000) pm = 1000;
+            int df = pc->sh->ndecl;
+            // one declaration at a time so commas inside values (transform: t(a,b)) survive:
+            // parse_decl splits on ';'
+            int k = 0;
+            while (k < bl2) {
+                while (k < bl2 && (w_isspace((unsigned char)body[k]) || body[k] == ';')) k++;
+                int d3 = k;
+                while (k < bl2 && body[k] != ';') k++;
+                if (k > d3) parse_decl(pc->sh, body + d3, k - d3);
+                k++;
+            }
+            struct ckf f;
+            memset(&f, 0, sizeof f);
+            f.atom = (uint16_t)atom;
+            f.offset = (uint16_t)pm;
+            f.decl = df;
+            f.ndecl = pc->sh->ndecl - df;
+            if (f.ndecl > 0) {
+                if (pc->sh->nkf >= pc->sh->capkf) GROW(pc->sh->kfs, pc->sh->nkf, pc->sh->capkf, struct ckf, 16);
+                if (pc->sh->nkf < pc->sh->capkf) pc->sh->kfs[pc->sh->nkf++] = f;
+            }
+        }
+        i = be < len ? be + 1 : len;
+    }
 }
 
 static void parse_font_face(struct pctx* pc, const char* s, int len) {
@@ -2791,11 +3058,12 @@ static void parse_rules(struct pctx* pc, const char* s, int len, int mq) {
                 parse_rules(pc, body, bl, mq);
             } else if (w_ieq(name, nl, "font-face")) {
                 parse_font_face(pc, body, bl);
+            } else if (w_ieq(name, nl, "keyframes") || w_ieq(name, nl, "-webkit-keyframes")) {
+                parse_keyframes(pc, pre, pl, body, bl);
             } else if (w_ieq(name, nl, "counter-style")) {
                 parse_counter_style(pc, pre, pl, body, bl);
             }
-            // @keyframes, @page, @font-feature-values,
-            // @property, @starting-style...: skipped
+            // @page, @font-feature-values, @property, @starting-style...: skipped
             i = be < len ? be + 1 : len;
             continue;
         }

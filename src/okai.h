@@ -103,7 +103,19 @@ struct okai_tab {
     char frame_name[64];  // name attribute (target= and window.frames[name])
     char frame_src[OKAI_URL_LEN];  // the <iframe src> this frame was loaded for (url moves on with redirects and link clicks)
     int frame_load_notified;      // the parent realm was told this frame's document completed (the iframe load event)
+    // Turnstile bridge: one token request per document (src/verdict.c)
+    int tstl_done;        // this doc already asked the bridge for a token
+    uint32_t tstl_tick;   // retry throttle for the bridge request
+    uint32_t js_ms_spent; // frame realms: cumulative cpu ms (the widget frame parks past 2 s)
+    int pending_keypress; // focused node + 1 waiting to fire keypress(Enter) when the realm frees (0 = none)
+    unsigned char captcha_kind;   // CAP_* : which widget the page loaded (from the loader script sub-fetch)
 };
+
+// captcha kinds (okai.c sub-request detection; verdict.c asks the bridge per kind)
+#define CAP_NONE      0
+#define CAP_TURNSTILE 1
+#define CAP_RECAPTCHA 2
+#define CAP_HCAPTCHA  3
 
 struct okai {
     int win_id;
@@ -160,11 +172,15 @@ int okai_wants_cpu(void);   // 1 = CPU work (render pending, animation, script o
 int okai_ui_needs_paint(int id);
 int okai_find_by_win(int win_id);
 struct okai* okai_get(int id);
+void okai_widget_success(struct okai_tab* tab);   // the bridge token landed: show Success! in the widget frame
 // A window with requests in flight (any), or -1.
 extern int okai_fetch_owner;
 // Drive fetches (main document, then sub-resources) and coalesced renders.
 // Called once per desktop main-loop iteration.
 void okai_poll(void);
+void okai_poll_deliveries(void);   // deliver completed fetches (also from the engine pump)
+void okai_bg_render(void);         // pump-side repaints: pending renders + the css animation clock (C-only)
+void okai_pump_due(void);          // run due page timers/jobs (also from the engine pump)
 
 // Toolbar nav actions, returned by okai_check_nav_click(). The browser's
 // back/forward/reload/home buttons are drawn in okai_draw_chrome(); this is

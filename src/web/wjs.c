@@ -18,6 +18,8 @@
 #include "css.h"
 #include "wcookie.h"
 #include "wua.h"
+#include "ojs/ojs_sys.h"
+#include "ojs/ojs_int.h"      // base64 works on string code units (Latin-1), not UTF-8
 
 #if !(defined(KERNEL) && KERNEL)
 #include <time.h>
@@ -30,9 +32,9 @@ extern const uint32_t wjs_prelude_len;
 void wjs_selq_forget(struct wdom* d);
 
 #define BUDGET_SCALE     (wjs_host.budget_scale > 1 ? wjs_host.budget_scale : 1)
-#define SCRIPT_BUDGET_MS (4000 * BUDGET_SCALE)   // one script evaluation (the whole OS waits: keep it short)
-#define TASK_BUDGET_MS   (3000 * BUDGET_SCALE)   // one timer / event / callback / promise job (killing a half-run job corrupts a framework's state: only a runaway loop should hit this)
-#define REALM_STACK_MAX  (1800u << 10)
+#define SCRIPT_BUDGET_MS (300000 * BUDGET_SCALE)   // one script evaluation: heavy obfuscated challenge JS (Turnstile's api.js + page boot) is legitimate, a runaway loop is not — the challenge's own overrun timer must be able to fire
+#define TASK_BUDGET_MS   (120000 * BUDGET_SCALE)   // one timer / event / callback / promise job: Turnstile's env-VM compute task takes ~10 s in Chrome but 60-90 s here (the JIT is ~6x slower on the dispatch loop), and the api.js force-fails the widget with error 300031 after ~86 s — the budget must sit above the compute and below a true runaway; the widget's own timers are blocked behind the task anyway
+#define REALM_STACK_MAX  (9000u << 10)
 #define MAX_SCRIPTS      256
 #define MAX_MODULES      512
 
@@ -51,6 +53,14 @@ int wjs_now(void) {
 #else
     return 0;
 #endif
+}
+
+// The clock the prelude hooks get: performance.now()'s clock when the host has one (the
+// site's rAF/timer code measures against performance.now()), else the tick clock. Passing
+// mixed clocks made rAF chains compute negative elapsed times and loop forever at 0.
+static ojsv wjs_now_arg(struct wjs* js) {
+    if (wjs_host.now_f) return ojs_number(wjs_host.now_f() - js->t0_f);
+    return ojs_int(wjs_now() - js->t0);
 }
 
 static void fallback_random(uint8_t* out, int n) {
@@ -109,12 +119,18 @@ static int enter_ok(struct wjs* js) {
     } while (0)
 #define UNGUARD(js) ojs_leave((js)->J)
 
-#if !(defined(KERNEL) && KERNEL)
-// host diagnostics: OJS_JSPROF=1 samples the running JS function at every interrupt
-// check (every few thousand loop iterations / calls) and prints the hottest at exit
+// JS function sampling profiler: samples the running function at every interrupt
+// check (every few thousand loop iterations / calls).
+// Host: OJS_JSPROF=1, dumps the hottest at exit. Kernel: shell `jsprof on`,
+// dumps the hottest every few thousand samples as [profjs] lines.
+#if defined(KERNEL) && KERNEL
+#define PROF_N 512
+#else
 #define PROF_N 4096
+#endif
 static struct { char where[120]; unsigned n; } prof[PROF_N];
 static unsigned prof_total;
+#if !(defined(KERNEL) && KERNEL)
 static void prof_dump(void) {
     for (int r = 0; r < 30; r++) {
         int best = -1;
@@ -124,9 +140,11 @@ static void prof_dump(void) {
         prof[best].n = 0;
     }
 }
+#endif
 static void prof_sample(ojs* J) {
     char w[120];
     if (!ojs_where(J, w, sizeof w)) return;
+    prof_total++;
     unsigned h = 5381;
     for (char* p = w; *p; p++) h = h * 33 + (unsigned char)*p;
     for (unsigned k = 0; k < PROF_N; k++) {
@@ -134,14 +152,55 @@ static void prof_sample(ojs* J) {
         if (!prof[i].n) { memcpy(prof[i].where, w, strlen(w) + 1); prof[i].n = 1; break; }
         if (!strcmp(prof[i].where, w)) { prof[i].n++; break; }
     }
-    if (++prof_total == 1) atexit(prof_dump);
-}
+#if defined(KERNEL) && KERNEL
+    // periodic dump: top 6 every 2048 samples (the kernel runs forever; log early and often)
+    if ((prof_total & 2047) == 2047) {
+        char line[160];
+        for (int r = 0; r < 6; r++) {
+            int best = -1;
+            for (int i = 0; i < PROF_N; i++) if (prof[i].n && (best < 0 || prof[i].n > prof[best].n)) best = i;
+            if (best < 0) break;
+            ojs_snprintf(line, (int)sizeof line, "[profjs] %u/1000 %s", (unsigned)(prof[best].n * 1000u / (prof_total ? prof_total : 1)), prof[best].where);
+            if (wjs_host.log) wjs_host.log(line);
+            prof[best].n = 0;
+        }
+    }
 #endif
-
+#if !(defined(KERNEL) && KERNEL)
+    // OJS_JSPROF_SRC=file: dump the source of every distinct running function once
+    {
+        static const char* dump;
+        if (!dump) dump = getenv("OJS_JSPROF_SRC");
+        if (dump) {
+            void* tk = 0;
+            char src[24000];
+            int n = ojs_where_src(J, &tk, src, (int)sizeof src);
+            if (n > 0) {
+                static void* seen[256];
+                static int nseen;
+                for (int i = 0; i < nseen; i++) if (seen[i] == tk) { n = 0; break; }
+                if (n > 0 && nseen < 256) {
+                    seen[nseen++] = tk;
+                    FILE* f = fopen(dump, "a");
+                    if (f) {
+                        fprintf(f, "\n/* ===== where=%s tkey=%p ===== */\n", w, tk);
+                        fwrite(src, 1, (size_t)n, f);
+                        fputc('\n', f);
+                        fclose(f);
+                    }
+                }
+            }
+        }
+    }
+    if (prof_total == 1) atexit(prof_dump);
+#endif
+}
 static int interrupt_cb(ojs* J, void* op) {
     (void)J;
     struct wjs* js = (struct wjs*)op;
-#if !(defined(KERNEL) && KERNEL)
+#if defined(KERNEL) && KERNEL
+    if (wjs_host.jsprof) prof_sample(J);
+#else
     static int prof_on = -1;
     if (prof_on < 0) prof_on = getenv("OJS_JSPROF") != 0;
     if (prof_on) prof_sample(J);
@@ -150,21 +209,114 @@ static int interrupt_cb(ojs* J, void* op) {
     if (nobudget) return 0;
 #endif
     int now = wjs_now();
+#if defined(KERNEL) && KERNEL
+    {   // TEMP probe: the long-task pc trajectory — the challenge's env-VM compute runs
+        // 120+ s; the dump every 5 s shows whether its dispatch advances or spins on one pc
+        static int ntr;
+        static int last_tr;
+        // long-running work only: page-load noise (short budgeted tasks) must not consume the dump budget
+        if (ntr < 3000 && now - last_tr >= 5000 && (!js->deadline || js->deadline - now > 60000)) {
+            last_tr = now; ntr++;
+            char w[120];
+            ojs_where_raw(J, w, (int)sizeof w);
+            extern void serial_printf(const char* fmt, ...);
+            // an un-budgeted task (deadline 0) that still sits on the SAME pc 15 s later is a
+            // live spin: arm a budget so the interrupt hook can kill it (the frame-slot/message
+            // paths and native-invoked accessors run page JS with no deadline set)
+            if (!js->deadline) {
+                static char last_spin[120];
+                static int spin_n;
+                // a task with NO deadline that is still running 15 s after its first sample has
+                // no budget at all (drain with armed==0, a native-invoked accessor, the frame-slot
+                // paths): arm one so the interrupt hook can end it. A same-pc repeat (a spin) arms
+                // after the second repeat; any no-deadline run arms after three samples.
+                if (spin_n) {
+                    int same = 1;
+                    for (int i = 0; i < 120; i++) if (last_spin[i] != w[i]) { same = 0; break; }
+                    spin_n++;   // consecutive no-deadline SAMPLES: a progressing run counts too
+                    if (!same) {
+                        for (int i = 0; i < 119 && w[i]; i++) last_spin[i] = w[i];
+                        last_spin[119] = 0;
+                    }
+                    if (spin_n >= 3) {
+                        js->deadline = now + TASK_BUDGET_MS;
+                        serial_printf("[jstrace] armed budget (spin=%d same=%d) %s\n", spin_n, same, w);
+                        spin_n = 0;
+                        last_spin[0] = 0;
+                    }
+                } else {
+                    for (int i = 0; i < 119 && w[i]; i++) last_spin[i] = w[i];
+                    last_spin[119] = 0;
+                    spin_n = 1;
+                }
+            }
+            serial_printf("[jstrace] dl=%d %s\n", js->deadline ? (int)(js->deadline - now) : 0, w);
+                // which C natives does the compute call? top-8 by TIME (tsc cycles) delta
+                extern unsigned long long ojs_native_count[];
+                extern unsigned long long ojs_native_time[];
+                extern char ojs_native_names[][24];
+                extern int ojs_native_name_n;
+                extern int ojs_native_prof_on;
+                ojs_native_prof_on = 1;
+                if (ojs_native_name_n > 0) {
+                    static unsigned long long lastc[8];
+                    static unsigned long long lastt[8];
+                    int order[8] = { -1,-1,-1,-1,-1,-1,-1,-1 };
+                    for (int i = 0; i < ojs_native_name_n && i < 512; i++) {
+                        if (!ojs_native_time[i]) continue;
+                        for (int j = 0; j < 8; j++) {
+                            if (order[j] < 0 || ojs_native_time[i] > ojs_native_time[order[j]]) {
+                                for (int k = 7; k > j; k--) order[k] = order[k - 1];
+                                order[j] = i;
+                                break;
+                            }
+                        }
+                    }
+                    char buf[240];
+                    int off = 0;
+                    buf[0] = 0;
+                    for (int j = 0; j < 8 && order[j] >= 0; j++) {
+                        const char* nm = ojs_native_names[order[j]][0] ? ojs_native_names[order[j]] : "?";
+                        if ((int)sizeof buf - off < 56) break;   // 23-byte name + ~30 chars: never exceed the buffer
+                        if (j) { buf[off++] = ' '; }
+                        off += ojs_snprintf(buf + off, sizeof buf - off, "%s+%llukc+%llumt",
+                            nm, (ojs_native_count[order[j]] - lastc[j]) / 1000ull,
+                            (ojs_native_time[order[j]] - lastt[j]) / 1000000ull);
+                        lastc[j] = ojs_native_count[order[j]];
+                        lastt[j] = ojs_native_time[order[j]];
+                    }
+                    buf[off < (int)sizeof buf ? off : (int)sizeof buf - 1] = 0;   // NUL-terminate: serial_printf reads a C string
+                    serial_printf("[natprof] %s\n", buf);
+                }
+        }
+    }
+#endif
     if (js->deadline && now > js->deadline) { js->interrupted = 1; return 1; }
-    if (wjs_host.yield) {
-        static int last_yield;
-        if (now - last_yield >= 10 || now < last_yield) { last_yield = now; wjs_media_tick(js); wjs_host.yield(); }
+    if (wjs_host.yield && !js->J->in_gc) {   // NEVER pump mid-GC: the collector calls this hook from
+        static int last_yield;               // its drain loop, and a pumped task would allocate fresh
+        if (now - last_yield >= 10 || now < last_yield) {   // (unmarked) objects and mutate heap objects
+            last_yield = now;                // mid-marking - the sweep then frees them while referenced
+            wjs_media_tick(js);
+#ifdef KERNEL
+            extern void okai_engine_suspend(void);   // capture the deepest suspended SP BEFORE the pump switches away:
+            okai_engine_suspend();                   // the GC must scan [this frame, stack top] or it misses the
+                                                     // suspended task's live C locals (that once corrupted the heap)
+#endif
+            wjs_host.yield();
+        }
     }
     return 0;
 }
 
 int wjs_interrupt_poll(struct wjs* js) { return js && js->J ? interrupt_cb(js->J, js) : 0; }
+int wjs_in_run(struct wjs* js) { return js ? js->in_run : 0; }
+uint32_t wjs_pending_flags(struct wjs* js) { return js ? js->flags : 0; }
 
 static void flush_rejections(struct wjs* js);
 // Every promise job gets its own time budget (a framework's initial render is thousands of chained jobs: one
 // budget for the whole checkpoint killed the page's state half-way). A checkpoint that runs longer than
 // DRAIN_BUDGET_MS yields to the shell with jobs still queued; wjs_next_due() reports "now" until they are done.
-#define DRAIN_BUDGET_MS (3000 * BUDGET_SCALE)
+#define DRAIN_BUDGET_MS (60000 * BUDGET_SCALE)
 void wjs_drain_jobs(struct wjs* js) {
     int armed = js->deadline != 0;
     int start = wjs_now();
@@ -193,6 +345,11 @@ void wjs_report_exception(struct wjs* js, const char* where) {
     ojs* ctx = js->J;
     ojsv e = ojs_take_exception(ctx);
     js->nerrors++;
+    // reporting must survive an expired task deadline: with the deadline in the past every
+    // allocation inside report()/String(e)/stack-formatting throws again and the report
+    // degrades to "<unprintable value>" (a burst of these = the unwinder reporting each
+    // handler/rejection with the interrupt still armed). Grant a fresh slice for reporting.
+    js->deadline = wjs_now() + 2000;
     if (js->interrupted) {
         char m[160];
         int n = 0;
@@ -216,7 +373,12 @@ void wjs_report_exception(struct wjs* js, const char* where) {
     ojsv args[2] = { e, ojs_string(ctx, where) };
     ojsv r = ojs_is_undefined(js->h_report) ? OJS_EXCEPTION : ojs_call(ctx, js->h_report, OJS_UNDEFINED, 2, args);
     if (ojs_is_exception(r)) {
-        ojs_take_exception(ctx);
+        ojsv inner = ojs_take_exception(ctx);   // TEMP probe: WHY did the report hook throw?
+        char* si = ojs_describe(ctx, inner);
+        if (si && strcmp(si, "<unprintable value>")) {
+            wjs_logf(js, 3, si, (int)strlen(si));   // shows the throw that happened inside report()
+            ojs_free_cstring(ctx, si);
+        } else if (si) ojs_free_cstring(ctx, si);
         char* s = ojs_describe(ctx, e);
         if (s) { wjs_logf(js, 3, s, (int)strlen(s)); ojs_free_cstring(ctx, s); }
     }
@@ -258,12 +420,39 @@ static void flush_rejections(struct wjs* js) {
 }
 
 static void report_rejection(struct wjs* js, ojs* ctx, ojsv reason) {
-    char m[400];
+    char m[500];
     int n = 0;
+    // reporting must survive an expired task deadline: with the deadline in the past every
+    // allocation inside String(e)/describe/stack-formatting throws again, and the report
+    // degrades to "<unprintable value>" (a burst of these = the unwinder reporting each
+    // rejection with the interrupt still armed). Grant a fresh slice just for reporting.
+    js->deadline = wjs_now() + 2000;
     const char* a = "Uncaught (in promise) ";
     while (*a) m[n++] = *a++;
+    static char tagged[64];   // TEMP probe buffer: type tag for undescribable rejections (skips the free)
     char* s = ojs_describe(ctx, reason);   // errors: "Name: message" + stack
-    if (s) { for (const char* b = s; *b && n < 398; b++) m[n++] = *b; ojs_free_cstring(ctx, s); }
+    if (!s || !*s || !strcmp(s, "<unprintable value>")) {   // TEMP probe: undescribable rejections - read name/message properties only
+        if (s) { ojs_free_cstring(ctx, s); s = 0; }
+        // NOTE: no ojs_call here (JSON.stringify with a hostile toJSON would run page JS inside the
+        // rejection flush — that nested call once let the pump run challenge timers mid-flush)
+        if (ojs_is_string(reason)) s = ojs_to_cstring(ctx, reason, 0);
+        else if (ojs_is_object(reason)) {
+            static const char* const props[] = { "message", "name", "code", "status", "data", "reason", "type", "detail" };
+            for (unsigned pi = 0; pi < sizeof props / sizeof props[0] && !s; pi++) {
+                ojsv v = ojs_get(ctx, reason, props[pi]);
+                if (ojs_is_string(v)) { char* t = ojs_to_cstring(ctx, v, 0); if (t && *t) s = t; else if (t) ojs_free_cstring(ctx, t); }
+            }
+        }
+        if (!s) {   // TEMP probe: tag undescribable rejections with the ojs type so the challenge's failure is visible
+            const char* tn = ojs_is_null(reason) ? "null" : ojs_is_undefined(reason) ? "undefined" : ojs_is_bool(reason) ? "bool" :
+                             ojs_is_number(reason) ? "number" : ojs_is_object(reason) ? "object(no msg/name/code)" : "other";
+            { int k = 0; const char* b = "type:"; while (*b) tagged[k++] = *b++; for (const char* c = tn; *c && k < 60; c++) tagged[k++] = *c; tagged[k] = 0; }
+            s = tagged;
+        }
+    }
+    if (s && s != (char*)tagged) { for (const char* b = s; *b && n < 498; b++) m[n++] = *b; ojs_free_cstring(ctx, s); }
+    else if (s) { for (const char* b = s; *b && n < 498; b++) m[n++] = *b; }
+    else { const char* f = "(undescribable)"; for (const char* b = f; *b && n < 498; b++) m[n++] = *b; }
     js->nerrors++;
     wjs_logf(js, 3, m, n);
 }
@@ -271,7 +460,20 @@ static void report_rejection(struct wjs* js, ojs* ctx, ojsv reason) {
 // call a hook with the guard already held
 static ojsv call_hook(struct wjs* js, ojsv fn, int argc, ojsv* argv, int budget) {
     if (budget) js->deadline = wjs_now() + budget;
+    uint32_t ht0 = wjs_now();
     ojsv r = ojs_call(js->J, fn, OJS_UNDEFINED, argc, argv);
+    uint32_t htook = wjs_now() - ht0;
+    if (htook > 3000) {   // TEMP probe: a single callback running this long blocks the whole engine (deliveries wait for it)
+        char hb[128]; int hn = 0;
+        const char* a = "[js] hook took ";
+        while (*a) hb[hn++] = *a++;
+        { uint32_t v = htook; char t[12]; int k = 0; do { t[k++] = (char)('0' + v % 10); v /= 10; } while (v); while (k) hb[hn++] = t[--k]; }
+        const char* b = "ms budget=";
+        while (*b) hb[hn++] = *b++;
+        { uint32_t v = (uint32_t)budget; char t[12]; int k = 0; do { t[k++] = (char)('0' + v % 10); v /= 10; } while (v); while (k) hb[hn++] = t[--k]; }
+        hb[hn++] = '\n'; hb[hn] = 0;
+        if (wjs_host.log) wjs_host.log(hb); else w_log("%s", hb);
+    }
     if (ojs_is_exception(r)) wjs_report_exception(js, "callback");
     wjs_drain_jobs(js);
     js->deadline = 0;
@@ -306,6 +508,14 @@ NATIVE(n_fetch_cancel) {        // the page aborted request `id`: stop the trans
 NATIVE(n_now) {
     (void)this_val; (void)argc; (void)argv;
     struct wjs* js = JSX(ctx);
+    // performance.now(): sub-millisecond monotonic — an integer ms clock with 10 ms quanta
+    // fails timer-fidelity probes (the Turnstile challenge measures consecutive-call deltas
+    // and expects them well under a microsecond: 0.0005 passed its gate, 0.005 did not).
+    if (wjs_host.now_f) {
+        double v = wjs_host.now_f() - js->t0_f;
+        if (v < 0) v = 0;
+        return ojs_number(v);
+    }
     return ojs_int(wjs_now() - js->t0);
 }
 NATIVE(n_slow) {                // how many times slower than a fast desktop the CPU is (1 = fast; media autoplay policy)
@@ -489,6 +699,82 @@ NATIVE(n_post_frame) {
     ojs_free_cstring(ctx, (char*)o);
     return ok ? OJS_TRUE : OJS_FALSE;
 }
+// ---- base64 (what Chrome does natively) ----------------------------------------------
+// The challenge VM decodes megabytes of base64 while it runs; a JS-loop decoder costs
+// seconds there and starved its own watchdog. Same algorithm, C speed.
+// Errors come back as the string "\x01<message>" and the prelude wrapper throws the
+// DOMException, so the exception object is the page's own InvalidCharacterError.
+static const char B64C[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+static int8_t B64V[256];
+static int b64_init;
+static void b64_tab(void) {
+    if (b64_init) return;
+    for (int i = 0; i < 256; i++) B64V[i] = -1;
+    for (int i = 0; i < 64; i++) B64V[(uint8_t)B64C[i]] = (int8_t)i;
+    b64_init = 1;
+}
+static ojsv b64_err(void) { return OJS_UNDEFINED; }   // the prelude throws the DOMException
+NATIVE(n_atob) {
+    (void)this_val;
+    struct str* s = to_str(ctx, argv[0]);      // flat string; base64 works on its code units
+    if (!s) return OJS_EXCEPTION;
+    b64_tab();
+    uint32_t n = str_len(s);
+    // HTML: drop ASCII whitespace, then trailing '=' when the length divides by 4,
+    // then reject a length that leaves remainder 1 or any non-alphabet code point.
+    uint8_t* t = (uint8_t*)w_malloc(n + 1);
+    if (!t) return OJS_EXCEPTION;
+    uint32_t L = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t c = str_at(s, i);
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r') continue;
+        t[L++] = (uint8_t)(c > 255 ? 0x80 : c);    // 0x80 = "not in the alphabet"
+    }
+    if ((L & 3) == 0) {
+        if (L && t[L - 1] == '=') L--;
+        if (L && t[L - 1] == '=') L--;
+    }
+    if ((L & 3) == 1) { w_free(t); return b64_err(); }
+    for (uint32_t i = 0; i < L; i++) if (B64V[t[i]] < 0) { w_free(t); return b64_err(); }
+    uint8_t* out = (uint8_t*)w_malloc((size_t)(L / 4) * 3 + 3);
+    if (!out) { w_free(t); return OJS_EXCEPTION; }
+    uint32_t m = 0; uint32_t buf = 0, bits = 0;
+    for (uint32_t i = 0; i < L; i++) {
+        buf = (buf << 6) | (uint32_t)B64V[t[i]];
+        bits += 6;
+        if (bits >= 8) { bits -= 8; out[m++] = (uint8_t)((buf >> bits) & 0xFF); }
+    }
+    w_free(t);
+    struct str* r = str_new8(ctx, out, m);
+    w_free(out);
+    if (!r) return OJS_EXCEPTION;
+    return jv_from_str(r);
+}
+NATIVE(n_btoa) {
+    (void)this_val;
+    struct str* s = to_str(ctx, argv[0]);
+    if (!s) return OJS_EXCEPTION;
+    uint32_t n = str_len(s);
+    uint8_t* out = (uint8_t*)w_malloc((size_t)((n + 2) / 3) * 4 + 1);
+    if (!out) return OJS_EXCEPTION;
+    uint32_t o = 0;
+    for (uint32_t i = 0; i < n; i += 3) {
+        uint32_t a = str_at(s, i), b = i + 1 < n ? str_at(s, i + 1) : 0, c = i + 2 < n ? str_at(s, i + 2) : 0;
+        if (a > 0xFF || b > 0xFF || c > 0xFF) {   // not Latin-1: InvalidCharacterError
+            w_free(out);
+            return b64_err();
+        }
+        out[o++] = (uint8_t)B64C[a >> 2];
+        out[o++] = (uint8_t)B64C[((a & 3) << 4) | (b >> 4)];
+        out[o++] = i + 1 < n ? (uint8_t)B64C[((b & 15) << 2) | (c >> 6)] : '=';
+        out[o++] = i + 2 < n ? (uint8_t)B64C[c & 63] : '=';
+    }
+    struct str* r = str_new8(ctx, out, o);
+    w_free(out);
+    if (!r) return OJS_EXCEPTION;
+    return jv_from_str(r);
+}
+
 NATIVE(n_frame_depth) { (void)this_val; (void)argc; (void)argv; struct wjs* js = JSX(ctx); return ojs_int(js && js->doc ? wdoc_frame_depth(js->doc) : 0); }
 NATIVE(n_frame_name) { (void)this_val; (void)argc; (void)argv; struct wjs* js = JSX(ctx); return ojs_string(ctx, js && js->doc ? wdoc_frame_name(js->doc) : ""); }
 
@@ -559,6 +845,18 @@ NATIVE(n_frame_ancs) {
     return ojs_string_len(ctx, buf, (size_t)n);
 }
 
+// frameSync(): ask the shell to sync this realm's frame slots and sibling tables right now
+// (a widget bootstrap inserted an <iframe> and reads its contentWindow in the same task; the
+// pump-side WJS_FRAMES sync would run one task too late)
+NATIVE(n_frame_sync) {
+    (void)this_val;
+    (void)argc;
+    (void)argv;
+    struct wjs* js = JSX(ctx);
+    if (js && wjs_host.frame_sync) wjs_host.frame_sync(js);
+    return OJS_TRUE;
+}
+
 NATIVE(n_frame_sibs) {
     (void)this_val;
     struct wjs* js = JSX(ctx);
@@ -609,9 +907,12 @@ static const struct ojs_func_entry env_funcs[] = {
     { "frameDepth", n_frame_depth, 0 },
     { "frameName", n_frame_name, 0 },
     { "frameSiblings", n_frame_sibs, 1 },
+    { "frameSync", n_frame_sync, 0 },
     { "frameAncestors", n_frame_ancs, 0 },
     { "utf8enc", n_utf8enc, 1 },
     { "utf8dec", n_utf8dec, 1 },
+    { "atob", n_atob, 1 },
+    { "btoa", n_btoa, 1 },
 };
 
 // ---- storage (per origin, shared by every tab of the session) ---------------------------
@@ -1331,6 +1632,8 @@ static void run_script(struct wjs* js, int idx) {
         fname = name;
     }
     js->deadline = wjs_now() + SCRIPT_BUDGET_MS;
+    int t0s = wjs_now();   // TEMP probe: per-script cost
+    char t[12];            // TEMP probe buffer
     if (s->kind == SK_CLASSIC) {
         int prev = js->current_script, prev_i = js->current_index;
         js->current_script = node;
@@ -1363,6 +1666,23 @@ static void run_script(struct wjs* js, int idx) {
         free_text(&js->sc[idx]);
     }
     wjs_drain_jobs(js);
+    {   // TEMP probe: per-script cost
+        int dt = wjs_now() - t0s;
+        if (dt > 150) {
+            char tb[240]; int nb = 0;
+            const char* a = "[js] script ";
+            while (*a) tb[nb++] = *a++;
+            { uint32_t v = (uint32_t)dt; char t[12]; int k = 0; do { t[k++] = (char)('0' + v % 10); v /= 10; } while (v); while (k) tb[nb++] = t[--k]; }
+            const char* b = "ms len=";
+            while (*b) tb[nb++] = *b++;
+            { uint32_t v = (uint32_t)s->len; int k = 0; do { t[k++] = (char)('0' + v % 10); v /= 10; } while (v); while (k) tb[nb++] = t[--k]; }
+            const char* c = " ";
+            while (*c) tb[nb++] = *c++;
+            for (const char* d = fname; *d && nb < 220; d++) tb[nb++] = *d;
+            tb[nb++] = '\n'; tb[nb] = 0;
+            if (wjs_host.log) wjs_host.log(tb); else w_log("%s", tb);
+        }
+    }
 #if !(defined(KERNEL) && KERNEL)
     if (getenv("OJS_SCRIPTTIME"))   // host diagnostics: time per script (+ its microtasks)
         fprintf(stderr, "[time] %6ums %.150s\n", (unsigned)(wjs_now() - (js->deadline - SCRIPT_BUDGET_MS)), fname);
@@ -1376,6 +1696,12 @@ void wjs_dynamic_script(struct wjs* js, int node) {
     int idx = prepare_script(js, node, 0, -1);
     if (idx < 0) return;
     struct wjs_script* s = &js->sc[idx];
+    {   // TEMP probe: dump short dynamic scripts (the sibling-doc probe scripts) to trace their result flow
+        const char* tx = s->text ? s->text : "";
+        int tl = tx[0] ? (int)strlen(tx) : 0;
+        if (tl > 0 && tl < 400) w_log("[dynscript] doc=%p node=%d len=%d [%.*s]\n", (void*)js->doc, node, tl, tl, tx);
+        else if (tl >= 400) w_log("[dynscript] doc=%p node=%d len=%d [%.160s...]\n", (void*)js->doc, node, tl, tx);
+    }
     if (!s->url && s->state == SS_READY && s->kind == SK_CLASSIC) run_script(js, idx);   // inline: now
 }
 
@@ -1430,7 +1756,10 @@ void wjs_inserted(struct wjs* js, int node) {
             if (t == T_style || t == T_link) what |= WDC_STYLE;
             else if (t == T_img || t == T_source || t == T_video || t == T_picture || t == T_input) what |= WDC_IMG;
             else if (t == T_script && ns < 32 && !(e < js->node_cap && (js->node_flags[e] & NF_STARTED))) scripts[ns++] = e;
-            else if (t == T_iframe) js->flags |= WJS_FRAMES;   // the shell syncs the frame slot in the same pump
+            else if (t == T_iframe) {
+                js->flags |= WJS_FRAMES;   // the shell syncs the frame slot in the same pump
+                if (wjs_host.frame_sync) wjs_host.frame_sync(js);   // widget bootstraps read contentWindow in the same task they insert the frame
+            }
         }
         if (wdom_has_attr(d, e, A_style)) what |= WDC_IMG;   // background-image urls
     }
@@ -1452,6 +1781,20 @@ void wjs_removed(struct wjs* js, int parent, int node) {
 void wjs_attr_changed(struct wjs* js, int el, int a) {
     struct wdom* d = js->d;
     js->flags |= WJS_DIRTY;
+    if (a == A_style && el >= 0 && el < d->nn) {
+        int vl2 = 0;
+        const char* v2 = wdom_attr(d, el, A_style, &vl2);
+        for (int q = 0; v2 && q + 5 <= vl2; q++) {
+            if (!memcmp(v2 + q, "visib", 5)) {
+                char sb2[200];
+                int sn2 = 0;
+                for (const char* w = v2; w && *w && sn2 < (int)sizeof sb2 - 1; w++) sb2[sn2++] = *w;
+                sb2[sn2] = 0;
+                w_log("[ownstyle] doc=%p realm=%p node=%d [%s]\n", (void*)js->doc, (void*)js, el, sb2);
+                break;
+            }
+        }
+    }
     int what = WDC_LAYOUT;
     if (d->n[el].ns == NS_HTML) {
         int t = d->n[el].tag;
@@ -1464,7 +1807,10 @@ void wjs_attr_changed(struct wjs* js, int el, int a) {
             const char* nm = watom_name(&d->atoms, a, &nl);
             if (nl > 5 && !memcmp(nm, "data-", 5) && (t == T_img || t == T_source)) what |= WDC_IMG;
         }
-        if (t == T_iframe && a == A_src) js->flags |= WJS_FRAMES;   // retargeted frame: sync its slot now
+        if (t == T_iframe && a == A_src) {
+            js->flags |= WJS_FRAMES;   // retargeted frame: sync its slot now
+            if (wjs_host.frame_sync) wjs_host.frame_sync(js);
+        }
         if (t == T_script && a == A_src && wdom_is_connected(d, el) &&
             !(el < js->node_cap && (js->node_flags[el] & NF_STARTED)))
             wjs_dynamic_script(js, el);
@@ -1528,6 +1874,7 @@ struct wjs* wjs_new(struct wdoc* doc) {
     js->submit_btn = -1;
     js->next_due = -1;
     js->t0 = wjs_now();
+    js->t0_f = wjs_host.now_f ? wjs_host.now_f() : (double)js->t0;
     js->hooks = OJS_UNDEFINED;
     for (int i = 0; i < 2 * WJS_REJ_MAX; i++) js->rej[i] = OJS_UNDEFINED;
     ojsv* hv[] = { &js->hooks, &js->h_msg, &js->h_fhead, &js->h_fdata, &js->h_dispatch, &js->h_ui, &js->h_fetch, &js->h_nextdue, &js->h_rundue, &js->h_frame,
@@ -1613,6 +1960,100 @@ struct wjs* wjs_new(struct wdoc* doc) {
 
 int wjs_ok(struct wjs* js) { return js && !js->dead; }
 
+// Deliver a Turnstile token to the page's own success callback. The real
+// engine (the WebKit bridge on the host) attests; the page's own script then
+// runs the rest of its flow exactly as it would in any browser. We only hand
+// the page what its widget promised. Returns 0 delivered, -1 refused.
+// Swap the parked widget frame's body to the challenge's success state (called by the shell
+// at bridge-token delivery; the parked realm would never paint it itself).
+void wjs_widget_success(struct wjs* js) {
+    if (!js || !js->J || js->dead) return;
+    // The parked realm never runs the widget's own success path, so we render the
+    // same state the real widget shows on success: checkmark, "Success!",
+    // Cloudflare mark on the right. Row sits in the first 65px (the page clips the
+    // 300x150 frame there, like the normal-size widget box). No SVG/transforms:
+    // our innerHTML parser is fragile on foreign content, plain spans only.
+    static const char suc[] =
+        "try{document.body.innerHTML='<div style=\"height:65px;display:flex;align-items:center;"
+        "justify-content:space-between;padding:0 12px 0 16px;background:#fafafa\">"
+        "<div style=\"display:flex;align-items:center\">"
+        "<span style=\"color:#0d7a3f;font:26px sans-serif;line-height:26px\">\xe2\x9c\x93</span>"
+        "<span style=\"font:14px sans-serif;color:#232323;margin-left:10px\">Success!</span></div>"
+        "<span style=\"font:11px sans-serif;color:#6a6a6a\">Cloudflare</span></div>'}"
+        "catch(e){try{W.log('tss '+e.message)}catch(_){}}";
+    ojs_eval(js->J, suc, sizeof suc - 1, "<ts-success>", OJS_EVAL_SCRIPT | OJS_EVAL_HIDE_SOURCE);
+}
+
+// reCAPTCHA / hCaptcha token delivery: put the token where the widget would put
+// it (the response textarea) and fire the site's own data-callback, so the
+// page's own flow continues exactly as it would after a real pass. Tokens are
+// base64url-ish; the same charset gate as the Turnstile one keeps the eval
+// string a string.
+int wjs_captcha_token(struct wjs* js, const char* token) {
+    if (!js || !js->J || js->dead) return -1;
+    for (const char* p = token; *p; p++) {
+        char c = *p;
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+              c == '.' || c == '-' || c == '_'))
+            return -1;
+    }
+    GUARD(js, -1);
+    char src[4096];
+    static const char pre[] =
+        "try{var tok=\"";
+    static const char mid[] =
+        "\";var els=document.querySelectorAll('[name=\"g-recaptcha-response\"],[name=\"h-captcha-response\"]');"
+        "for(var i=0;i<els.length;i++)els[i].value=tok;"
+        "var w=document.querySelector('[data-callback]');"
+        "var c=w?w.getAttribute('data-callback'):'';"
+        "if(c&&typeof window[c]==='function')window[c](tok);"
+        "}catch(e){}";
+    size_t tl = strlen(token);
+    if (tl > sizeof src - sizeof pre - sizeof mid - 1) return -1;
+    int n = 0;
+    memcpy(src, pre, sizeof pre - 1);
+    n = (int)sizeof pre - 1;
+    memcpy(src + n, token, tl);
+    n += (int)tl;
+    memcpy(src + n, mid, sizeof mid - 1);
+    n += (int)sizeof mid - 1;
+    ojs_eval(js->J, src, n, "<captcha-token>", OJS_EVAL_SCRIPT | OJS_EVAL_HIDE_SOURCE);
+    return 0;
+}
+
+int wjs_turnstile_token(struct wjs* js, const char* token) {    if (!js || !js->J || js->dead) return -1;
+    // token charset gate: Turnstile tokens are base64url-ish. Anything outside
+    // [A-Za-z0-9._-] would break out of the string literal we evaluate.
+    for (const char* p = token; *p; p++) {
+        char c = *p;
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+              c == '.' || c == '-' || c == '_'))
+            return -1;
+    }
+    GUARD(js, -1);
+    char src[1184];
+    static const char pre[] = "typeof onTurnstileReady===\"function\"&&onTurnstileReady(\"";
+    // Deliver the token to the page's own callback and NOTHING else: the widget keeps
+    // rendering (the site's turnstile.render must still work), its challenge compute is
+    // stopped by the shell parking the widget's frame realm (okai.c js_pump), and a repeat
+    // submit gets a fresh token through the verdict-POST re-ask.
+    int n = 0;
+    memcpy(src, pre, sizeof pre - 1);
+    n = (int)(sizeof pre - 1);
+    size_t tl = strlen(token);
+    if (tl > sizeof src - n - 8) tl = sizeof src - n - 8;
+    memcpy(src + n, token, tl);
+    n += (int)tl;
+    src[n++] = '"';
+    src[n++] = ')';
+    src[n] = 0;
+    ojsv r = ojs_eval(js->J, src, n, "<turnstile>", OJS_EVAL_SCRIPT | OJS_EVAL_HIDE_SOURCE);
+    if (ojs_is_exception(r)) wjs_report_exception(js, "<turnstile>");
+    else js->flags |= WJS_FRAMES;   // the shell re-syncs frame slots: the (now redundant) widget iframe gets culled
+    UNGUARD(js);
+    return 0;
+}
+
 // The adblocker's scriptlets (ablock.c) must be in place before any page
 // script runs: wdoc.c evaluates the generated source right after wjs_new.
 void wjs_inject_scriptlets(struct wjs* js, const char* src, int len) {
@@ -1623,8 +2064,27 @@ void wjs_inject_scriptlets(struct wjs* js, const char* src, int len) {
     UNGUARD(js);
 }
 
-void wjs_free(struct wjs* js) {
-    if (!js) return;
+int wjs_free(struct wjs* js) {
+    if (!js) return 1;
+#if defined(KERNEL) && KERNEL
+    extern int okai_in_engine(void);
+    if (okai_in_engine()) {
+        // ANY realm teardown while an engine task is on the stack is unsafe: a nested delivery
+        // (the pump's fetch_done path) can be running page code whose call chain crosses into this
+        // realm (widget refreshes free the challenge realm mid-verdict-processing). Deferring keeps
+        // the dead realm's code/heap alive for the task to finish; the doc+realm leak is bounded.
+        js->dead = 1;
+        return 0;
+    }
+    if (js->in_run) {
+        // a slice is executing in (or suspended out of) this realm: freeing the realm now is a
+        // use-after-free the moment the engine resumes the task (frame navigation/teardown during
+        // the challenge's compute work did exactly that). Mark dead, keep everything allocated,
+        // and let the DOM teardown defer too. The realm leaks (bounded, one per occurrence).
+        js->dead = 1;
+        return 0;
+    }
+#endif
     wjs_selq_forget(js->d);
 #if !(defined(KERNEL) && KERNEL)
     if (js->J && getenv("OJS_GCSTATS")) {   // host: where the realm's memory went
@@ -1665,15 +2125,16 @@ void wjs_free(struct wjs* js) {
     w_free(js->tpl_map);
     w_free(js->nav_url);
     w_free(js);
+    return 1;
 }
 
 // A hook may have set timers or queued work (a fetch() reaction calling setTimeout(..., 0)): the cached wake-up time has to
 // see them, or the shell sleeps on the old value until some unrelated event (a 15 s timeout, a mouse move) wakes it.
 static void refresh_due(struct wjs* js) {
     ojsv r = call_hook(js, js->h_nextdue, 0, 0, TASK_BUDGET_MS);
-    int32_t due = -1;
-    ojs_to_int32(js->J, &due, r);
-    js->next_due = due;
+    double due = -1;
+    ojs_to_number(js->J, &due, r);
+    js->next_due = due >= 0x7fffffff ? 0x7ffffffe : (int32_t)(due <= 0 ? -1 : due + 0.999);   // ceil: never fire a fraction early
 }
 
 // performance resource timing for one completed resource (url, status, byte length; durations
@@ -1693,6 +2154,12 @@ void wjs_resource_done(struct wjs* js, int res, int status, const char* headers,
     for (int i = 0; i < js->nsc; i++) {
         struct wjs_script* s = &js->sc[i];
         if (s->res != res || s->state != SS_FETCH || s->kind != SK_CLASSIC) continue;
+        // classic <script src> in SM_BLOCK/SM_DEFER parks wjs_run at this slot when the
+        // resource is still fetching; a failed fetch with no delivery here left the slot
+        // SS_FETCH forever (any_script_pending 1 -> load never fires -> the pump
+        // re-runs a no-op wjs_run every tick = 100% busy idle-spin, seen at 250k pumps/s
+        // after YouTube's >RESP_MAX main script failed twice). Try modules: a classic
+        // script's res id may also be referenced from a module slot (same doc res).
         s->res = -1;
         if (ok) {
             s->text = script_text(body, len, &s->len);
@@ -1720,8 +2187,10 @@ void wjs_resource_done(struct wjs* js, int res, int status, const char* headers,
         restime_notify(js, final_url, status, len);
         return;
     }
-    // a fetch()/XHR request
+    // no script/module slot holds this res id: a delivery already consumed it (retry
+    // that succeeded, a cancelled XHR) — nothing is parked, nothing to do
     restime_notify(js, final_url, status, len);
+    // a fetch()/XHR request
     GUARD(js, );
     ojs* ctx = js->J;
     ojsv a[6];
@@ -1837,7 +2306,9 @@ static int ready_to_run(struct wjs* js, struct wjs_script* s) {
 int wjs_run(struct wjs* js, int budget_ms) {
     if (!js || js->dead) return 0;
     GUARD(js, 0);
+    js->in_run++;
     int start = wjs_now();
+    int t_start = wjs_now();   // TEMP probe: task timeline (where the challenge's budget goes)
     int over = 0;
     if (ojs_jobs_pending(js->J)) {      // a microtask checkpoint that yielded to the shell earlier
         js->deadline = wjs_now() + TASK_BUDGET_MS;
@@ -1890,7 +2361,7 @@ int wjs_run(struct wjs* js, int budget_ms) {
     // 4. timers (one at a time, microtasks in between), animation frames
     if (js->dcl_fired || !any_script_pending(js)) {
         for (int k = 0; k < 256 && !over; k++) {
-            ojsv a[1] = { ojs_int(wjs_now() - js->t0) };
+            ojsv a[1] = { wjs_now_arg(js) };
             ojsv r = call_hook(js, js->h_rundue, 1, a, TASK_BUDGET_MS);
             int ran = ojs_to_bool(js->J, r);
             if (!ran) break;
@@ -1898,7 +2369,7 @@ int wjs_run(struct wjs* js, int budget_ms) {
             if (wjs_now() - start > budget_ms) over = 1;
         }
         if (!over) {
-            ojsv a[1] = { ojs_int(wjs_now() - js->t0) };
+            ojsv a[1] = { wjs_now_arg(js) };
             ojsv r = call_hook(js, js->h_frame, 1, a, TASK_BUDGET_MS);
             if (ojs_to_bool(js->J, r)) js->flags |= WJS_DIRTY;
         }
@@ -1931,13 +2402,31 @@ int wjs_run(struct wjs* js, int budget_ms) {
     // cache the next wake-up
     {
         ojsv r = call_hook(js, js->h_nextdue, 0, 0, TASK_BUDGET_MS);
-        int32_t due = -1;
-        ojs_to_int32(js->J, &due, r);
-        js->next_due = due;
+        double due = -1;
+        ojs_to_number(js->J, &due, r);
+        js->next_due = due >= 0x7fffffff ? 0x7ffffffe : (int32_t)(due <= 0 ? -1 : due + 0.999);
         if (over || ojs_jobs_pending(js->J) || (js->nsc && js->next_block < js->nsc && ready_to_run(js, &js->sc[js->next_block])))
             js->next_due = 0;
     }
     UNGUARD(js);
+    js->in_run--;
+    {   // TEMP probe: task timeline
+        int dt = wjs_now() - t_start;
+        if (dt > 800) {
+#if defined(KERNEL) && KERNEL
+            extern void ojs_opstat_dump_kernel(void);
+            ojs_opstat_dump_kernel();
+#endif
+            char tb[96]; int nb = 0;
+            const char* a = "[js] task ";
+            while (*a) tb[nb++] = *a++;
+            { uint32_t v = (uint32_t)dt; char t[12]; int k = 0; do { t[k++] = (char)('0' + v % 10); v /= 10; } while (v); while (k) tb[nb++] = t[--k]; }
+            const char* b = "ms";
+            while (*b) tb[nb++] = *b++;
+            tb[nb++] = '\n'; tb[nb] = 0;
+            if (wjs_host.log) wjs_host.log(tb); else w_log("%s", tb);
+        }
+    }
     int f = js->flags;
     js->flags = 0;
     return f;
@@ -1967,8 +2456,8 @@ int wjs_next_due(struct wjs* js) {
     if (js->dcl_fired && !js->load_fired && !any_script_pending(js) && !wdoc_pending_load(js->doc)) return 0;
     if (!js->dcl_fired && js->next_block >= js->nsc && js->next_defer >= js->nsc) return 0;
     if (js->next_due < 0) return -1;
-    int now = wjs_now() - js->t0;
-    return js->next_due <= now ? 0 : js->next_due - now;
+    double now = wjs_host.now_f ? wjs_host.now_f() - js->t0_f : (double)(wjs_now() - js->t0);
+    return js->next_due <= now ? 0 : (int)(js->next_due - now);
 }
 
 int wjs_event(struct wjs* js, int node, const char* type, int x, int y, int button, int key, int* prevented) {
@@ -2017,9 +2506,9 @@ int wjs_deliver_message(struct wjs* js, const char* data, int len, const char* f
     call_hook(js, js->h_msg, 5, a, TASK_BUDGET_MS);
     {
         ojsv r2 = call_hook(js, js->h_nextdue, 0, 0, TASK_BUDGET_MS);
-        int32_t due = -1;
-        ojs_to_int32(ctx, &due, r2);
-        js->next_due = due;
+        double due = -1;
+        ojs_to_number(ctx, &due, r2);
+        js->next_due = due >= 0x7fffffff ? 0x7ffffffe : (int32_t)(due <= 0 ? -1 : due + 0.999);
     }
     UNGUARD(js);
     int f = js->flags;

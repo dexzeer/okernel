@@ -177,6 +177,11 @@ struct tls_state {
     // — see tls_response_complete). Preserved by tls_state_wipe (like
     // out/fail codes, unlike key material).
     int saw_close;
+    // HTTP layer's proof that the response on this session was framed
+    // complete (tls_state_mark_complete). tls_state_reuse refuses without
+    // it and clears it on reuse, so no current or future caller can reuse
+    // a connection mid-body by forgetting the framing check first.
+    int resp_complete;
     // HTTP/2 (set by the caller before the first step): offer "h2" in ALPN. alpn_h2 is set when the server chose it; the
     // connection then carries no HTTP/1.1 request - the caller feeds frames through tls_state_queue and reads them from out.
     int offer_h2;
@@ -213,6 +218,11 @@ int tls_state_step(struct tls_state* st, const struct tls_client_io* io);
 int tls_state_reuse(struct tls_state* st, const struct tls_client_io* io,
                     const uint8_t* request, uint32_t request_len,
                     uint8_t* out, uint32_t out_cap);
+// Called by the HTTP layer once it has PROVEN the response complete
+// (Content-Length/chunked framing or a body-less status). tls_state_reuse
+// requires this flag, so the reuse contract is enforced here instead of
+// living only at the call site.
+void tls_state_mark_complete(struct tls_state* st);
 
 // Wipe all ephemeral key material in a finished/failed state (review #30):
 // ECDHE private, handshake/app secrets + keys/ivs, master + resumption
@@ -262,6 +272,12 @@ int tls_preload_selfcheck(void);
 // Test hook: tls_pin_clear() drops all pins.
 int tls_pin_check_chain(const char* host, const uint8_t leaf_hash[32], const uint8_t* issuer_hash);
 int tls_pin_check(const char* host, const uint8_t spki_hash[32]);   // no issuer known
+// OCSP anti-stripping memory (tls_client.c): a host that stapled on
+// STAPLE_TRUST_CONNS connections is remembered, and a later staple-less
+// handshake to it fails closed (absent staples otherwise soft-fail).
+// Cleared by tls_pin_clear; not persisted.
+int tls_pin_staple_required(const char* host);
+void tls_pin_note_staple_ok(const char* host);
 void tls_pin_clear(void);
 // Persistence (desktop serializes to VFS `/.pins` on change, loads at
 // boot; network-attacker threat model — see tls_client.c).

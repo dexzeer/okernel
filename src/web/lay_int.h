@@ -17,7 +17,7 @@ enum {
     LB_MARKER      // list marker text (outside markers are positioned specially)
 };
 // formatting-context type of a block-level / atomic box
-enum { FC_FLOW, FC_FLEX, FC_GRID, FC_TABLE, FC_ROWGROUP, FC_ROW, FC_CELL, FC_CAPTION, FC_COLUMN };
+enum { FC_FLOW, FC_FLEX, FC_GRID, FC_LANES, FC_TABLE, FC_ROWGROUP, FC_ROW, FC_CELL, FC_CAPTION, FC_COLUMN };
 // replaced element kinds
 enum { RK_IMG, RK_SVG, RK_INPUT_TEXT, RK_INPUT_BUTTON, RK_CHECKBOX, RK_RADIO, RK_SELECT,
        RK_TEXTAREA, RK_IFRAME, RK_VIDEO, RK_CANVAS, RK_METER, RK_HR_UNUSED, RK_OBJECT };
@@ -43,6 +43,7 @@ struct lbox {
     int32_t node;                 // DOM node, -1 anonymous
     const struct wstyle* st;
     uint8_t kind, fc, rk, pseudo; // pseudo: 1 before 2 after 3 marker
+    uint8_t wmf;                  // used writing-mode frame override (0 = from pst)
     uint16_t flags;
     uint16_t _pad;
     int32_t parent, first, last, next, prev;
@@ -147,6 +148,7 @@ struct wlayout {
     const struct wstyle* wm_val[64];
     uint8_t alpha;              // current group opacity during DL emission
     int fixed_ctx;                // emitting a fixed subtree
+    uint8_t clip_open;          // a css2.1 clip rect is open (DI_CLIP emitted, needs DI_UNCLIP)
     int depth;
     // active paint transform (CSS transform scale around the transform-origin):
     // x' = x*psx/65536 + poff_x; sizes scale by psx/psy
@@ -164,6 +166,7 @@ struct wlayout {
 
 // ---- shared helpers (lay_main.c) ----------------------------------------------
 int  lb_new(struct wlayout* L, int node, const struct wstyle* st, int kind);
+int  lay_wm_of(const struct lbox* b);
 void lb_append(struct wlayout* L, int parent, int child);
 void lb_font(const struct wstyle* st, struct wfont* f);
 void lb_font_metrics(const struct wstyle* st, struct wfmetrics* m);
@@ -181,6 +184,7 @@ void lay_intrinsic_content(struct wlayout* L, int bi, int32_t* mn, int32_t* mx);
 void lay_box(struct wlayout* L, int bi, int32_t avail, int32_t forced_w, int32_t forced_h);
 // shrink-to-fit border-box width for avail
 int32_t lay_shrink_width(struct wlayout* L, int bi, int32_t avail);
+int32_t lay_replaced_ratio(struct wlayout* L, int bi);
 // intrinsic min/max-content (border-box widths)
 void lay_intrinsic(struct wlayout* L, int bi, int32_t* mn, int32_t* mx);
 int32_t lay_content_w(struct wlayout* L, int bi);   // content box width
@@ -193,6 +197,7 @@ int32_t fl_clear_y(struct wlayout* L, int32_t y, int clear);
 int32_t fl_bottom(struct wlayout* L);
 void fl_place(struct wlayout* L, int bi, int32_t cb_left, int32_t cb_right, int32_t* y_io);
 void lay_abs_register(struct wlayout* L, int bi);
+void lay_abs_children(struct wlayout* L, int cbi);
 
 // lay_tree.c
 int  lay_build_tree(struct wlayout* L);
@@ -209,6 +214,8 @@ void lay_flex(struct wlayout* L, int bi, int32_t content_w, int32_t* content_h);
 void lay_flex_intrinsic(struct wlayout* L, int bi, int32_t* mn, int32_t* mx);
 void lay_grid(struct wlayout* L, int bi, int32_t content_w, int32_t* content_h);
 void lay_grid_intrinsic(struct wlayout* L, int bi, int32_t* mn, int32_t* mx);
+void lay_lanes(struct wlayout* L, int bi, int32_t content_w, int32_t* content_h);
+void lay_lanes_intrinsic(struct wlayout* L, int bi, int32_t* mn, int32_t* mx);
 void lay_table(struct wlayout* L, int bi, int32_t avail, int32_t* w, int32_t* h);
 void lay_table_intrinsic(struct wlayout* L, int bi, int32_t* mn, int32_t* mx);
 

@@ -44,6 +44,7 @@ struct dborder {
     uint32_t c[4];
     uint8_t s[4];        // BS_*
     int32_t r[4];        // radii tl tr br bl (LU)
+    int32_t arc_shift;   // css animation: rotate the per-side color sweeps by this (millideg); 0 = none
 };
 
 struct dtext {

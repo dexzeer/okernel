@@ -38,6 +38,33 @@ static int with_has(ojs* J, struct obj* o, pkey k) {
 
 #ifdef OJS_OPSTATS
 unsigned long long ojs_opstat[256];
+#if defined(KERNEL) && KERNEL
+// kernel: no exit handler — dump on demand (the [js] task probe calls this after a long task)
+void ojs_opstat_dump_kernel(void) {
+    static const char* const names[] = {
+#define OPN(name, fmt) #name,
+        OPS(OPN)
+#undef OPN
+    };
+    extern int serial_printf(const char* fmt, ...);
+    unsigned long long tot = 0;
+    for (int i = 0; i < OP__COUNT; i++) tot += ojs_opstat[i];
+    serial_printf("[opstats] %llu interpreter steps\n", tot);
+    for (int pass = 0; pass < 16; pass++) {
+        int best = -1;
+        for (int i = 0; i < OP__COUNT; i++) if (ojs_opstat[i] && (best < 0 || ojs_opstat[i] > ojs_opstat[best])) best = i;
+        if (best < 0) break;
+        serial_printf("[opstats] %-18s %llu %llu%%\n", names[best], ojs_opstat[best], tot ? 100ull * ojs_opstat[best] / tot : 0);
+        ojs_opstat[best] = 0;
+    }
+}
+unsigned long long ojs_opstat_total(void) {
+    unsigned long long tot = 0;
+    for (int i = 0; i < OP__COUNT; i++) tot += ojs_opstat[i];
+    return tot;
+}
+void ojs_opstat_reset(void) { for (int i = 0; i < 256; i++) ojs_opstat[i] = 0; }
+#else
 __attribute__((destructor)) static void opstat_dump(void) {
     static const char* const names[] = {
 #define OPN(name, fmt) #name,
@@ -55,6 +82,7 @@ __attribute__((destructor)) static void opstat_dump(void) {
         ojs_opstat[best] = 0;
     }
 }
+#endif
 #endif
 
 

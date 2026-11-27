@@ -306,23 +306,27 @@ static void ic_fill_define(ojs* J, struct ftempl* t, uint32_t i, struct obj* o, 
 
 // globals: a binding of the global lexical environment, or a data property of the
 // global object while no lexical binding was added since (aux: their count then)
+unsigned gl_miss[6];                          // TEMP probe: why global IC hits fail
+unsigned gl_site[3];                          // TEMP probe: global sites at compile time
+unsigned long long gl_rip_hits;               // TEMP probe: inline IC hits executed
+unsigned long long gl_gmiss[8];              // TEMP probe: inline guard misses
 static inline int ic_global_get(ojs* J, struct ftempl* t, uint32_t i, jv* out) {
-    if (!t->ic || i >= t->nic) return 0;
+    if (!t->ic || i >= t->nic) { gl_miss[0]++; return 0; }
     struct ic* e = IC_AT(t, i);
     struct obj* h = e->holder;
-    if (!h || h->shape != e->shape) return 0;
+    if (!h || h->shape != e->shape) { gl_miss[1]++; return 0; }
     struct obj* L = jv_obj(J->global_lex);
     if (h == L) {
         struct shape* s = L->shape;
-        if (e->slot >= s->nprops || s->props[e->slot].key != e->key) return 0;
+        if (e->slot >= s->nprops || s->props[e->slot].key != e->key) { gl_miss[2]++; return 0; }
         jv v = L->slots[e->slot];
-        if (v == JV_HOLE) return 0;
+        if (v == JV_HOLE) { gl_miss[3]++; return 0; }
         *out = v;
         return 1;
     }
-    if (L->shape->nprops != e->aux) return 0;
+    if (L->shape->nprops != e->aux) { gl_miss[4]++; return 0; }
     struct shape* s = h->shape;
-    if (e->slot >= s->nprops || s->props[e->slot].key != e->key || (s->props[e->slot].attrs & PA_ACCESSOR)) return 0;
+    if (e->slot >= s->nprops || s->props[e->slot].key != e->key || (s->props[e->slot].attrs & PA_ACCESSOR)) { gl_miss[5]++; return 0; }
     *out = h->slots[e->slot];
     return 1;
 }
@@ -735,7 +739,7 @@ static jv array_from_stack(ojs* J, jv* v, uint32_t n) {
     return a ? jv_from_obj(a) : JV_EXC;
 }
 
-static int array_push_fast(ojs* J, struct obj* a, jv v) {
+int array_push_fast(ojs* J, struct obj* a, jv v) {
     uint32_t n = a->alen;
     if ((a->flags & OF_ARRAY_FAST) && a->elen == n) {
         if (obj_elems_reserve(J, a, n + 1) < 0) return -1;
@@ -750,7 +754,7 @@ static int array_push_fast(ojs* J, struct obj* a, jv v) {
     return 0;
 }
 
-static jv rest_array(ojs* J, struct ojs_frame* f, int from) {
+jv rest_array(ojs* J, struct ojs_frame* f, int from) {
     int n = f->argc > from ? f->argc - from : 0;
     return array_from_stack(J, f->argv + from, (uint32_t)n);
 }

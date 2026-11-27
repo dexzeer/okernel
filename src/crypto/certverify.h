@@ -50,6 +50,10 @@ void cert_verify_trust_extra(const uint8_t* spki, uint32_t spki_len);
 // partial-distrust rule (roots.h) is testable with a root we hold the key
 // for. Cleared by every cert_verify_trust_extra call.
 void cert_verify_trust_extra_distrust(const x509_time* after);
+// Give the extra trust slot its own certificate so the anchor's
+// nameConstraints are enforced (NULL/undecodable clears it). The DER buffer
+// must outlive the test. Cleared by every cert_verify_trust_extra call.
+void cert_verify_trust_extra_anchor(const uint8_t* der, uint32_t len);
 #endif
 
 // Parse just the leaf (first) certificate out of a Certificate message body.

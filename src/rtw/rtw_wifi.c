@@ -10,8 +10,38 @@
 #include "../net/network.h"
 #include "../xhci.h"
 #include "rtw_pci.h"
+#ifdef BW_ENABLED
+#include "../bw.h"             // per-SSID pseudo-MACs for the station address
+#endif
 
 extern uint32_t tick_count;
+
+#ifdef BW_ENABLED
+// ---- MAC randomization: one persistent pseudo-MAC per SSID -----------------
+// Applied when a connection starts, restored (burned-in address) when the
+// link drops. `nomacrand` on the command line opts out (parsed in desktop.c,
+// gated inside bw) — the register write is the same one rtw_start performs,
+// but it has only ever been exercised on the real laptop via this path.
+static int mac_orig_saved, mac_rand_active;
+static uint8_t mac_orig[6];
+
+static void bw_mac_apply(const char* ssid) {
+    if (!mac_orig_saved) { memcpy(mac_orig, R.mac, 6); mac_orig_saved = 1; }
+    uint8_t pm[6];
+    if (bw_wifi_mac_for(ssid, pm)) {
+        rtw_set_station_mac(pm);
+        wsta_set_mac(pm);
+        mac_rand_active = 1;
+    }
+}
+static void bw_mac_restore(void) {
+    if (mac_rand_active) {
+        rtw_set_station_mac(mac_orig);
+        wsta_set_mac(mac_orig);
+        mac_rand_active = 0;
+    }
+}
+#endif
 
 // ---- messages to the firmware after power-up ---------------------------------------------------------------------------------
 static void h2c_header(uint8_t* p, uint8_t sub, uint16_t total) {
@@ -49,7 +79,12 @@ int rtw_net_send(const uint8_t* eth, int len) { return R.state == 2 ? wsta_send_
 // ---- services for the station logic ------------------------------------------------------------------------------------------------
 static int op_tx(const uint8_t* f, int len, int is_data) { return rtw_tx_frame(f, len, is_data); }
 static void op_chan(int ch) { rtw_set_channel(ch); rtw_iqk(); }
-static void op_link(int up, const uint8_t* bssid, int aid) { rtw_set_link(up, bssid, aid); }
+static void op_link(int up, const uint8_t* bssid, int aid) {
+    rtw_set_link(up, bssid, aid);
+#ifdef BW_ENABLED
+    if (!up) bw_mac_restore();             // the burned-in address comes back when the link drops
+#endif
+}
 static void op_eth(const uint8_t* e, int len) { if (eth_cb) eth_cb(e, len); }
 static uint32_t op_now(void) { return tick_count * 10; }
 static void op_rand(uint8_t* o, int n) {
@@ -223,6 +258,9 @@ void rtw_ui_connect(const char* ssid, const char* pass) {
         return;
     }
     if (R.state != 2 || S.active) return;
+#ifdef BW_ENABLED
+    bw_mac_apply(ssid);                    // the join goes out from the SSID's pseudo-MAC (nomacrand opts out)
+#endif
     wsta_connect(ssid, pass);
 }
 

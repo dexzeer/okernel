@@ -12,6 +12,8 @@
 #if !(defined(KERNEL) && KERNEL)
 #include <sys/mman.h>
 #include <stdio.h>
+#include <stdarg.h>
+#include <stdlib.h>
 #include <stdlib.h>
 #include <time.h>
 #endif
@@ -21,6 +23,7 @@ int ojs_jit_mode = 1;               // the kernel compiles hot functions by defa
 #else
 int ojs_jit_mode = 0;               // the host engine: OJS_JIT=1|2
 #endif
+int ojs_jit_direct = 1;             // gen_call_fast on/off: OP_CALL inline callees vs the C roads (kernel boot flag `nojitdirect`)
 uint32_t ojs_jit_threshold = 40;
 struct jit_stats ojs_jit_stats;
 #if !(defined(KERNEL) && KERNEL)
@@ -35,6 +38,288 @@ static double jit_ms;
 struct jpool { struct jpool* next; uint8_t* raw; uint8_t* base; size_t size, used; uint32_t live; };
 static struct jpool* pools;
 static struct jpool* pool_cur;
+
+// TEMP probe: registry of compiled functions
+extern int ojs_kernel_probe_on(void);   // gc.c: the kernel boot probe flag (gates the TEMP logs), for the stall sampler to attribute rip inside JIT'd code
+struct jreg { struct jitcode* c; struct ftempl* t; uint64_t crc; char name[48]; struct jreg* next; };
+static struct jreg* jit_reg_head;
+static int jit_reg_ptr_ok(struct jreg* r) {
+    uintptr_t p = (uintptr_t)r;
+#if defined(KERNEL) && KERNEL
+    return p >= 0xffff800000000000ull && p < 0xffffffff80000000ull;   // the direct map / heap range
+#else
+    return p >= 0x1000;                                   // host: any sane malloc pointer
+#endif
+}
+// Fault-safe registry walk: a wild write into a registry node (the corruption family's
+// victim, see the jit_call_fast page fault on the YouTube load) makes r->next garbage;
+// a plain walk then page-faults WITHOUT dumping the evidence. Validate every node is a
+// kernel-heap pointer before dereferencing; on a bad node hand it back and let the
+// caller dump-and-panic with names.
+// fault-safe registry walk. ret: 1 found, 0 not found, -1 bad POINTER (head or a
+// node's next), -2 a node's CONTENTS changed after registration (the crc no longer
+// matches: a wild write landed inside the node - the hexdump identifies the writer).
+// bad_out: the bad pointer (ret -1) or the corrupt node (ret -2).
+static uint64_t jreg_crc_of(const struct jreg* r) {
+    const uint8_t* p = (const uint8_t*)r;
+    // everything except the crc field itself: c, t, next and name all covered (a wild
+    // write ANYWHERE in the node breaks the checksum; ->next is re-hashed on unlink)
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < offsetof(struct jreg, crc); i++) { h ^= p[i]; h *= 0x100000001b3ull; }
+    for (size_t i = offsetof(struct jreg, crc) + 8; i < sizeof *r; i++) { h ^= p[i]; h *= 0x100000001b3ull; }
+    return h;
+}
+static int jit_reg_walk_safe(struct jitcode* c, struct jreg** bad_out) {   // 1 found, 0 not found, -1 corrupt node
+    struct jreg* r = jit_reg_head;
+    if (r && !jit_reg_ptr_ok(r)) { if (bad_out) *bad_out = r; return -1; }
+    for (; r; r = r->next) {
+        if (r->crc != jreg_crc_of(r)) { if (bad_out) *bad_out = r; return -2; }
+        if (r->c == c) return 1;
+        struct jreg* n = r->next;
+        if (n && !jit_reg_ptr_ok(n)) { if (bad_out) *bad_out = n; return -1; }
+    }
+    return 0;
+}
+static void jit_reg_add(struct jitcode* c, struct ftempl* t, ojs* J) {
+    struct jreg* r = (struct jreg*)ojs_sys_malloc(sizeof *r);
+    if (!r) return;
+#if !(defined(KERNEL) && KERNEL)
+    { char nm[64]; size_t nl = 0;                       // TEMP probe: compile-time name print
+      while (t->name && nl < str_len(t->name) && nl < sizeof nm - 1) nm[nl] = (char)str_at(t->name, nl++);
+      nm[nl] = 0;
+      fprintf(stderr, "[jitcomp] %s len=%u ops=%u\n", nm[0] ? nm : "(anon)", (unsigned)t->code_len, (unsigned)c->n); }
+#endif
+    r->name[0] = 0;
+    if (t->name) {   // TEMP probe: copy the function name (latin-1 or UTF-16 -> ascii-ish)
+        uint32_t sl = str_len(t->name);
+        if (sl > 46) sl = 46;
+        for (uint32_t q = 0; q < sl; q++) { uint32_t ch = str_at(t->name, q); r->name[q] = ch < 128 ? (char)ch : '?'; }
+        r->name[sl] = 0;
+    }
+    if (!r->name[0]) ojs_snprintf(r->name, sizeof r->name, "jit@%p", (void*)(uintptr_t)c->mem);
+    {   // TEMP probe: checksum the finished code; the sweep re-verifies (a mismatch = something wrote
+        // into jitcode after compile - the wild-write family's definitive signal)
+        const uint8_t* p = c->mem;
+        uint64_t h = 0xcbf29ce484222325ull;
+        for (size_t i = 0; i < c->size; i++) { h ^= p[i]; h *= 0x100000001b3ull; }
+        c->crc = h;
+    }
+    r->t = t;
+    r->c = c; r->next = jit_reg_head; jit_reg_head = r;
+    r->crc = jreg_crc_of(r);
+}
+static void jit_reg_del(struct jitcode* c) {
+    for (struct jreg** pp = &jit_reg_head; *pp; pp = &(*pp)->next)
+        if ((*pp)->c == c) {
+            struct jreg* d = *pp;
+            *pp = d->next;                    // rewrites the predecessor's next (or the head)
+            if (pp != (struct jreg**)&jit_reg_head)
+                ((struct jreg*)((uint8_t*)pp - offsetof(struct jreg, next)))->crc =
+                    jreg_crc_of((struct jreg*)((uint8_t*)pp - offsetof(struct jreg, next)));
+            ojs_sys_free(d);
+            return;
+        }
+}
+static struct jreg* jit_reg_find(struct jitcode* c) {   // registry membership = the jitcode is alive:
+    if (jit_reg_walk_safe(c, 0) == 1) {                 // a corrupt node is handled at the call sites
+        for (struct jreg* r = jit_reg_head; r; r = r->next) if (r->c == c) return r;   // entries are added at
+    }
+    return 0;                                              // compile time and removed ONLY in jit_free
+}
+// Registry corruption evidence: what was in the walk, the function that referenced it, the raw
+// node bytes (a bad CONTENTS node is hexdumped: the garbage identifies the writer), then die.
+static void jit_reg_node_dump(const struct jreg* r) {
+    extern int serial_printf(const char* fmt, ...);
+    const uint8_t* p = (const uint8_t*)r;
+    serial_printf("[jitreg] node dump c=%p t=%p next=%p name=%.16s\n",
+                  (void*)r->c, (void*)r->t, (void*)r->next, r->name);
+    for (size_t i = 0; i < sizeof *r; i += 16) {
+        serial_printf("[jitreg]   +%02zx:", i);
+        for (size_t q = 0; q < 16 && i + q < sizeof *r; q++) serial_printf(" %02x", p[i + q]);
+        serial_printf("\n");
+    }
+}
+static void jit_reg_corrupt_panic(struct jreg* bad, const char* where, struct func* fn, struct ftempl* t) {
+    extern int serial_printf(const char* fmt, ...);
+    serial_printf("[jitreg] CORRUPT node %p (head %p) at %s fn=%p t=%p jit=%p\n",
+                  (void*)bad, (void*)jit_reg_head, where, (void*)fn, (void*)t,
+                  t ? (void*)t->jit : (void*)0);
+    if (jit_reg_ptr_ok(bad)) jit_reg_node_dump(bad);
+    if (t && t->jit) {
+        struct jitcode* jc = t->jit;
+        serial_printf("[jitreg] victim jitcode mem=%p size=%lu\n", (void*)jc->mem, (unsigned long)jc->size);
+    }
+#if defined(KERNEL) && KERNEL
+    extern void kpanic(const char* fmt, ...);
+    kpanic("[jitreg] registry node corrupted (%s)", where);
+#else
+    fprintf(stderr, "[jitreg] registry node corrupted (%s)\n", where);
+    abort();
+#endif
+}
+const char* jit_rip_owner(uint64_t rip, char* out, int cap) {   // 0: not JIT'd code; else the function name
+    for (struct jreg* r = jit_reg_head; r; r = r->next) {
+        struct jitcode* c = r->c;
+        if ((uint64_t)(uintptr_t)c->mem <= rip && rip < (uint64_t)(uintptr_t)c->mem + c->size) {
+            ojs_snprintf(out, cap, "%s+%zu", r->name, (size_t)(rip - (uint64_t)(uintptr_t)c->mem));
+            return out;
+        }
+    }
+    return 0;
+}
+
+// Is this jitcode still alive? The registry is the authority: an entry is added right after the
+// jitcode is fully built and removed ONLY inside jit_free, so membership ⟺ allocated. (The earlier
+// probe compared the jitcode STRUCT's heap address against the pools' CODE ranges — different heap
+// regions, so it failed for every healthy jitcode and panicked jit_call_fast right after each
+// compile; the tsW46 dump proved it: reg found, pool header intact with live=9.)
+int jit_pool_has(struct jitcode* c) {
+    if (!c || (uintptr_t)c < 0x1000) return 0;
+    return jit_reg_find(c) != 0;
+}
+
+// TEMP probe: sweep-time integrity check of every registered jitcode. Log-only: a mismatch means
+// something wrote into jitcode after compile; the corrupted code may never execute, so the flow
+// keeps running and the serial log accumulates the corruption timeline.
+int jit_verify_all(void) {
+    int bad = 0;
+    {   // fault-safe head check first: a corrupt node must not page-fault the sweep probe
+        struct jreg* badn = 0;
+        int w = jit_reg_walk_safe(0, &badn);
+        if (w < 0) {
+            extern int serial_printf(const char* fmt, ...);
+            serial_printf("[jitreg] sweep: corrupt registry (%s)\n", w == -2 ? "node contents" : "bad pointer");
+            if (jit_reg_ptr_ok(badn)) jit_reg_node_dump(badn);
+            jit_reg_corrupt_panic(badn, "verify", 0, 0);
+        }
+    }
+    for (struct jreg* r = jit_reg_head; r; r = r->next) {
+        struct jitcode* c = r->c;
+        if (!c || !c->mem || !c->size) continue;
+        const uint8_t* p = c->mem;
+        uint64_t h = 0xcbf29ce484222325ull;
+        for (size_t i = 0; i < c->size; i++) { h ^= p[i]; h *= 0x100000001b3ull; }
+        if (h != c->crc) {
+            bad++;
+            extern int serial_printf(const char* fmt, ...);
+            serial_printf("[jitcrc] CORRUPT c=%p mem=%p size=%lu name=%s stored=%016llx now=%016llx head:",
+                          (void*)c, (void*)c->mem, (unsigned long)c->size, r->name,
+                          (unsigned long long)c->crc, (unsigned long long)h);
+            for (int i = 0; i < 8 && i < (int)c->size; i++) serial_printf(" %02x", p[i]);
+            serial_printf("\n");
+        }
+    }
+    return bad;
+}
+
+// TEMP probe: engine-stack JS sampler. Called from the pump (which runs INSIDE the JS execution, on
+// the engine stack): every jit return address still live on the stack counts as one sample of that
+// function. Reported by the pump every 2 s ([jstack]). Also attributes sampled rips to the BYTECODE
+// OPCODE that emitted the native code (via the jitcode's pcs/addr maps) for an op-level profile.
+struct jsamp { char name[48]; uint32_t n; };
+static struct jsamp jsamps[32];
+struct jsampop { uint8_t op; uint32_t n; };
+static struct jsampop jsops[48];
+static void js_op_count(uint8_t op) {
+    for (int i = 0; i < 48; i++) {
+        if (!jsops[i].n) { jsops[i].op = op; jsops[i].n = 1; return; }
+        if (jsops[i].op == op) { jsops[i].n++; return; }
+    }
+}
+static void js_op_attrib(struct jreg* r, uint64_t rip) {   // rip is inside r->c's code
+    struct jitcode* c = r->c;
+    int best = -1;
+    for (uint32_t k = 0; k < c->n; k++) {
+        uint64_t a = (uint64_t)c->addr[k];
+        if (a <= rip) best = (int)k; else break;
+    }
+    if (best >= 0 && r->t) js_op_count(r->t->code[c->pcs[best]]);
+}
+void js_stack_sample(void* top_sp) {
+    if (!top_sp) return;   // not called mid-JS
+    static int skip;
+    if (skip++ & 3) return;   // TEMP: sample at ~25/s — the scan must not tax the challenge's compute budget
+    uint64_t sp = (uint64_t)top_sp;
+    uint64_t top = sp + 64 * 1024;   // the JS frames live just above the pump frame
+    char sn[32][48];                 // scan-local dedupe list: one count per function per scan
+    uint32_t sc[32];
+    int nn = 0, nattr = 0;           // nattr: opcode attributions capped (the walk is expensive)
+    for (int i = 0; i < 32; i++) sc[i] = 0;
+    for (uint64_t a = sp; a < top; a += 8) {
+        if (a - sp > 32 * 1024) break;   // cap the scan window
+        uint64_t w = *(volatile uint64_t*)a;
+        if (w < 0x10000) continue;
+
+        uint64_t pbase = 0;
+        for (struct jpool* p = pools; p; p = p->next)   // cheap pool-range pre-filter first
+            if ((uint64_t)(uintptr_t)p->base <= w && w < (uint64_t)(uintptr_t)p->base + p->used) { pbase = (uint64_t)(uintptr_t)p->base; break; }
+        if (!pbase) continue;
+        // a real return address sits right after a `call rel32` (e8): our only in-pool call sites
+        // are call_c's. Without this filter, saved-register junk that happens to point into a
+        // jitcode poisons the per-op histogram (the challenge's stack window is full of it).
+        if (w - pbase >= 5 && *(volatile uint8_t*)(w - 5) != 0xE8) continue;
+        if (w - pbase < 5) continue;
+        for (struct jreg* r = jit_reg_head; r; r = r->next) {
+            struct jitcode* c = r->c;
+            uint64_t lo = (uint64_t)(uintptr_t)c->mem, hi = lo + c->size;
+            if (w < lo || w >= hi) continue;
+            if (nattr < 64) { js_op_attrib(r, w); nattr++; }   // opcode attribution capped: the addr[] walk is expensive
+            int hit = -1;
+            for (int i = 0; i < nn; i++) if (!strncmp(sn[i], r->name, sizeof sn[i])) { hit = i; break; }
+            if (hit >= 0) { sc[hit]++; break; }
+            if (nn < 32) {
+                int k = 0;
+                for (const char* p = r->name; p[k] && k < 47; k++) sn[nn][k] = p[k];
+                sn[nn][k] = 0;
+                sc[nn] = 1;
+                nn++;
+            }
+            break;
+        }
+    }
+    for (int i = 0; i < nn; i++) {   // merge the scan-local counts into the report buckets
+        int b = -1;
+        for (int j = 0; j < 32; j++) if (jsamps[j].n && !strncmp(jsamps[j].name, sn[i], sizeof jsamps[j].name)) { b = j; break; }
+        if (b < 0) for (int j = 0; j < 32; j++) if (!jsamps[j].n) {
+            b = j;
+            for (int k = 0; k < 48; k++) jsamps[j].name[k] = sn[i][k];
+            break;
+        }
+        if (b >= 0) jsamps[b].n += sc[i];
+    }
+}
+void js_stack_report(void) {
+#if defined(KERNEL) && KERNEL
+    extern int serial_printf(const char* fmt, ...);   // TEMP probe
+    extern void serial_puts(const char* s);
+    extern const char* op_name(int op);
+    {   // TEMP probe: JIT exception unwinds since the last report
+        extern unsigned long long jit_thrown;
+        serial_printf("[jthrows] %llu\n", jit_thrown);
+        jit_thrown = 0;
+    }
+    for (int k = 0; k < 6; k++) {   // six biggest
+        int best = -1;
+        for (int i = 0; i < 32; i++) if (jsamps[i].n && (best < 0 || jsamps[i].n > jsamps[best].n)) best = i;
+        if (best < 0) break;
+        serial_printf(" %s*%u", jsamps[best].name, jsamps[best].n);
+        jsamps[best].n = 0;
+        jsamps[best].name[0] = 0;
+    }
+    // top-8 opcodes sampled inside JIT'd code
+    serial_puts(" | ops:");
+    for (int k = 0; k < 8; k++) {
+        int best = -1;
+        for (int i = 0; i < 48; i++) if (jsops[i].n && (best < 0 || jsops[i].n > jsops[best].n)) best = i;
+        if (best < 0) break;
+        serial_printf(" %s*%u", op_name(jsops[best].op), jsops[best].n);
+        jsops[best].n = 0;
+    }
+    serial_puts("\n");
+#else
+    (void)0;
+#endif
+}
 
 static void* raw_alloc(size_t n) {
 #if defined(KERNEL) && KERNEL
@@ -66,6 +351,12 @@ static void* code_alloc(size_t n, struct jpool** out) {
         p->size = sz; p->used = 0; p->live = 0;
         p->next = pools; pools = p;
         pool_cur = p;
+#if defined(KERNEL) && KERNEL
+        if (ojs_kernel_probe_on()) {   // TEMP probe: pool lifetime (matched against the callfast panic's pool pointer)
+            extern int serial_printf(const char* fmt, ...);
+            serial_printf("[jpool] new pool=%p base=%p size=%lu\n", (void*)p, (void*)p->base, (unsigned long)p->size);
+        }
+#endif
     }
     void* m = p->base + p->used;
     p->used += n;
@@ -75,7 +366,21 @@ static void* code_alloc(size_t n, struct jpool** out) {
 }
 static void code_release(struct jpool* p) {
     if (!p || --p->live) return;
-    if (p == pool_cur) { p->used = 0; return; }            // keep the current pool for the next function
+    if (p == pool_cur) {
+#if defined(KERNEL) && KERNEL
+        if (ojs_kernel_probe_on()) {   // TEMP probe: the reuse path — used rolls back to 0, the pool stays linked
+            extern int serial_printf(const char* fmt, ...);
+            serial_printf("[jpool] reset pool=%p base=%p used=%lu\n", (void*)p, (void*)p->base, (unsigned long)p->used);
+        }
+#endif
+        p->used = 0; return;            // keep the current pool for the next function
+    }
+#if defined(KERNEL) && KERNEL
+    {   // TEMP probe: the unlink+free path — anything still pointing into base is now dangling
+        extern int serial_printf(const char* fmt, ...);
+        serial_printf("[jpool] free pool=%p base=%p size=%lu used=%lu\n", (void*)p, (void*)p->base, (unsigned long)p->size, (unsigned long)p->used);
+    }
+#endif
     for (struct jpool** pp = &pools; *pp; pp = &(*pp)->next) if (*pp == p) { *pp = p->next; break; }
     raw_free(p->raw, p->size + 4096);
     ojs_sys_free(p);
@@ -83,6 +388,13 @@ static void code_release(struct jpool* p) {
 
 void jit_free(struct jitcode* c) {
     if (!c) return;
+#if defined(KERNEL) && KERNEL
+    {   // TEMP probe: every jitcode release (matched against jitset/callfast victims)
+        extern int serial_printf(const char* fmt, ...);
+        serial_printf("[jitfree] c=%p pool=%p\n", (void*)c, (void*)c->pool);
+    }
+#endif
+    jit_reg_del(c);   // TEMP probe
     code_release((struct jpool*)c->pool);
     ojs_sys_free(c->pcs);
     ojs_sys_free(c->addr);
@@ -90,6 +402,10 @@ void jit_free(struct jitcode* c) {
 }
 
 void* jit_native_at(const struct jitcode* c, uint32_t pc_off) {
+    // a freed/corrupt jitcode must never fault the kernel (a GP here once panicked the box when the
+    // challenge's deep recursion unwound through JIT'd frames): validate the record before touching it
+    if ((uintptr_t)c < 0x1000 || ((uintptr_t)c & 7)) return 0;
+    if (!c->pcs || !c->addr || !c->n || c->n > (1u << 22)) return 0;
     uint32_t lo = 0, hi = c->n;
     while (lo < hi) {
         uint32_t m = (lo + hi) / 2;
@@ -100,14 +416,25 @@ void* jit_native_at(const struct jitcode* c, uint32_t pc_off) {
 
 // ---------------------------------------------------------------- helpers compiled code calls directly (cheaper than a vm_step)
 
-// a global read / write through the inline cache. 1: done (the value is in place); 0: take the slow road
-static int jit_gl_get(ojs* J, struct ftempl* t, uint32_t ici, jv* dst) {
+// the inline global IC's miss roads: fill the entry from the op's own name (opcode, u32 name, u16 cache index = 7 bytes) and
+// load/store again. 1: done (the value is where the inline path would have left it); 0: the generic lookup must run (ReferenceError,
+// accessors, exotic globals, holes) — vm_step handles those and fills the cache itself.
+static int jit_gl_get_fill(ojs* J, struct ftempl* t, uint32_t ici, uint32_t ci, jv* dst) {
     jv v;
-    if (!ic_global_get(J, t, ici, &v)) return 0;
+    if (!ic_global_get(J, t, ici, &v)) {
+        ic_fill_global(J, t, ici, atom_key(J, t->consts[ci]), 0);
+        if (!ic_global_get(J, t, ici, &v)) return 0;
+    }
     *dst = v;
     return 1;
 }
-static int jit_gl_put(ojs* J, struct ftempl* t, uint32_t ici, jv* top) { return ic_global_put(J, t, ici, *top); }
+static int jit_gl_put_fill(ojs* J, struct ftempl* t, uint32_t ici, uint32_t ci, jv* top) {
+    if (!ic_global_put(J, t, ici, *top)) {
+        ic_fill_global(J, t, ici, atom_key(J, t->consts[ci]), 1);
+        if (!ic_global_put(J, t, ici, *top)) return 0;
+    }
+    return 1;
+}
 
 static int jit_ic_define(ojs* J, struct ftempl* t, uint32_t ici, jv* slot) { return ic_define(J, t, ici, jv_obj(slot[0]), slot[1]); }
 
@@ -121,11 +448,138 @@ static jv jit_call(ojs* J, struct ojs_frame* f, jv* args, int argc) {
     if (!is_callable(a)) { throw_not_callable(J, a, 0); return JV_EXC; }
     return vm_call(J, a, b, argc, args, JV_UNDEFINED);
 }
+
+// compiled code's fast call: the emitter has already checked that the callee is a plain closure
+// (OC_FUNCTION, none of TF_NOT_PLAIN) — skipping vm_call's dispatch and the jit_run_frame
+// indirection takes three nested C calls per JS call down to one.
+#if defined(KERNEL) && KERNEL
+static void callfast_victim_dump(struct func* fn, struct ftempl* t) {   // TEMP: dump then die
+    extern int serial_printf(const char* fmt, ...);
+    serial_printf("[ojs] callfast gone: t=%p jit=%p", (void*)t, (void*)t->jit);
+    if (t->name && (((uint64_t)(uintptr_t)t->name >> 47) & 0x1ffff)) serial_printf(" name=%S", t->name);
+    serial_printf(" code_len=%u flags=%x hot=%u fn=%p\n", t->code_len, (unsigned)t->flags, (unsigned)t->hot, (void*)fn);
+    {   // the jitcode struct's own view of its pool and code (guarded: a freed/reused struct could hold anything)
+        const uint64_t* w = (const uint64_t*)t->jit;
+        uint64_t wm = w[0], w1 = w[1];
+        struct jpool* p = 0;
+        for (struct jpool* q = pools; q; q = q->next)
+            if (q == (struct jpool*)w1 || (((uint64_t)(uintptr_t)wm >> 47) && (uint8_t*)wm >= q->base && (uint8_t*)wm < q->base + q->size)) { p = q; break; }
+        if (p) serial_printf("[ojs] pool found: base=%p size=%lu used=%lu live=%u raw=%p\n", (void*)p->base, (unsigned long)p->size, (unsigned long)p->used, p->live, (void*)p->raw);
+        else serial_printf("[ojs] pool NOT FOUND: the jitcode's pool is freed or never registered\n");
+        // the registry settles freed-vs-orphaned: entries are removed ONLY inside jit_free,
+        // so a hit here means the jitcode was never released and its pool was unlinked early
+        struct jreg* r = jit_reg_find(t->jit);
+        if (r) serial_printf("[ojs] reg found: c registered, regt=%p regname=%s (same t: %d)\n", (void*)r->t, r->name, r->t == t);
+        else serial_printf("[ojs] reg GONE: jit_free ran on this jitcode while t stayed live\n");
+    }
+    {   // freed (poison) vs overwritten (foreign data): the jitcode struct's first fields + the code at entry
+        const uint64_t* w = (const uint64_t*)t->jit;
+        serial_printf("[ojs] jitstruct: mem=%016llx pool=%016llx size=%llu entry=%016llx n=%u\n",
+                      (unsigned long long)w[0], (unsigned long long)w[1], (unsigned long long)w[2],
+                      (unsigned long long)w[3], (unsigned)(w[4] & 0xffffffff));
+        // the jpool header the struct names: does it still say it owns this jitcode?
+        const struct jpool* jp = (const struct jpool*)w[1];
+        if ((((uint64_t)(uintptr_t)jp >> 47) & 0x1ffff) == 0x1ffff)
+            serial_printf("[ojs] poolhdr: next=%016llx raw=%016llx base=%016llx size=%lu used=%lu live=%u\n",
+                          (unsigned long long)(uintptr_t)jp->next, (unsigned long long)(uintptr_t)jp->raw,
+                          (unsigned long long)(uintptr_t)jp->base, (unsigned long)jp->size, (unsigned long)jp->used, jp->live);
+        const uint64_t* m = (const uint64_t*)(uintptr_t)w[0];
+        if ((((uint64_t)(uintptr_t)m >> 47) & 0x1ffff) == 0x1ffff)
+            serial_printf("[ojs] code[0..3]: %016llx %016llx\n", (unsigned long long)m[0], (unsigned long long)m[1]);
+    }
+}
+#endif
+static void callfast_panic(const char* msg) {   // a dead jitcode must never be called: fatal on the kernel
+#if defined(KERNEL) && KERNEL
+    extern void kpanic(const char* fmt, ...);
+    (void)msg;
+    kpanic("[ojs] callfast jitcode gone");
+#else
+    fprintf(stderr, "[ojs] %s\n", msg);
+    abort();
+#endif
+}
+static jv jit_call_fast(ojs* J, struct ojs_frame* cf, jv* args, int argc) {
+    (void)cf;
+    if (--J->interrupt_counter == 0 && interrupt_check(J) < 0) return JV_EXC;
+    jv a = args[-2], b = args[-1];
+    if (!jv_is_obj(a)) { throw_not_callable(J, a, 0); return JV_EXC; }
+    struct func* fn = (struct func*)jv_obj(a);
+    struct ftempl* t = fn->t;
+    if (!t) callfast_panic("callfast t gone");
+#if defined(KERNEL) && KERNEL
+    {   // TEMP probe: verify the jitcode is still registered before calling it. The walk is
+        // fault-safe: a corrupt registry node (a wild write's victim) is dumped with names
+        // instead of dying in a raw page fault mid-walk.
+        struct jreg* bad = 0;
+        int w = t->jit ? jit_reg_walk_safe(t->jit, &bad) : 0;
+        if (w < 0) jit_reg_corrupt_panic(bad, "callfast", fn, t);
+        if (t->jit && w == 0) callfast_victim_dump(fn, t);   // dump the victim first
+    }
+#endif
+    if (t->jit && !jit_pool_has(t->jit)) { callfast_panic("callfast jitcode gone"); return JV_EXC; }
+    if (t->flags & TF_LAZY && !lazy_compile_body(J, t)) return JV_EXC;
+    if (t->jit && !jit_pool_has(t->jit)) callfast_panic("callfast jitcode gone (post-lazy)");   // TEMP
+    if (t->flags & TF_ARROW) b = fn->this_val;
+    else if (!(t->flags & TF_STRICT) && !jv_is_obj(b)) {
+        b = coerce_this(J, b);
+        if (b == JV_EXC) return JV_EXC;
+    }
+    if (++J->call_depth > 14000) { J->call_depth--; return throw_stack_overflow(J); }
+    uint32_t n = (uint32_t)t->nlocals + t->stack_size;
+    jv* block = vstack_alloc(J, n);
+    if (!block) { J->call_depth--; return JV_EXC; }
+    struct ojs_frame f;
+    frame_init(J, &f, fn, block, n, b, argc, args, JV_UNDEFINED);
+    struct ojs_frame* saved = J->frame;
+    f.prev = saved;
+    J->frame = &f;
+    jv r = t->jit ? ((jv (*)(ojs*, struct ojs_frame*, void*))t->jit->entry)(J, &f, t->jit->start)
+                  : vm_run(J, &f);
+#if defined(KERNEL) && KERNEL
+    if (f.locals != block || f.block != block) {   // TEMP probe: the frame struct lives on the C
+        // stack; frame_init set locals/block to the vstack allocation and nothing reassigns them
+        // while the body runs. A jv landing here = the wild writer (dump names it by shape).
+        extern int serial_printf(const char* fmt, ...);
+        serial_printf("[frmc] frame clobbered: block=%p locals=%p blockf=%p\n",
+                      (void*)block, (void*)f.locals, (void*)f.block);
+        const uint64_t* w = (const uint64_t*)&f;
+        for (size_t i = 0; i < sizeof f / 8; i++)
+            serial_printf("[frmc]  +%d %p\n", (int)(i * 8), (void*)w[i]);
+        extern void kpanic(const char* fmt, ...);
+        kpanic("[frmc] jit_call_fast frame fields overwritten");
+    }
+#endif
+    if (f.open) close_upvals(J, &f, f.locals);
+    J->frame = saved;
+    vstack_free(J, block, n);
+    J->call_depth--;
+    return r;
+}
 static jv jit_new(ojs* J, struct ojs_frame* f, jv* args, int argc) {
     (void)f;
     jv a = args[-2], b = args[-1];
     if (!is_constructor(a)) { throw_not_callable(J, a, 1); return JV_EXC; }
     return vm_call(J, a, JV_UNDEFINED, argc, args, b);
+}
+
+static int jit_h_rest(ojs* J, struct ojs_frame* f, jv* s, uint32_t from) {          // push the rest array into s[0]
+    s[0] = rest_array(J, f, (int)from);
+    return 1;
+}
+static int jit_h_append(ojs* J, struct ojs_frame* f, jv* s, uint32_t one) {         // [arr, v|iterable] -> [arr]: array-literal append
+    (void)f;
+    if (!jv_is_obj(s[0])) { throw_type(J, "Cannot append to a non-object"); return 0; }
+    if (one) {
+        if (array_push_fast(J, jv_obj(s[0]), s[1]) < 0) return 0;
+        return 1;
+    }
+    jv list = iter_to_list(J, s[1]);
+    if (list == JV_EXC) return 0;
+    struct obj* src = jv_obj(list);
+    struct obj* dst = jv_obj(s[0]);
+    for (uint32_t i = 0; i < src->elen; i++) if (array_push_fast(J, dst, src->elems[i]) < 0) return 0;
+    return 1;
 }
 
 // ---- the slow roads of instructions the compiled code handles inline for the common types. Same contract for all of them: f->pc / f->sp are
@@ -174,6 +628,36 @@ static int jit_h_putelem(ojs* J, struct ojs_frame* f, jv* s, uint32_t arg) {    
     if (put_elem(J, s[0], s[1], s[2], (f->t->flags & TF_STRICT) != 0) < 0) return 0;
     s[0] = s[2];
     return 1;
+}
+static int jit_h_define_elem(ojs* J, struct ojs_frame* f, jv* s, uint32_t arg) {  // [obj, key, value] -> [obj]
+    (void)f; (void)arg;
+    if (!jv_is_obj(s[0])) { throw_type(J, "Cannot define a field on a non-object"); return 0; }
+    pkey k = pkey_from_value(J, s[1]);
+    if (!k) return 0;
+    if (create_data_property_or_throw(J, jv_obj(s[0]), k, s[2]) < 0) return 0;
+    return 1;                                          // the object stays at s[0]
+}
+static int jit_h_set_name_elem(ojs* J, struct ojs_frame* f, jv* s, uint32_t arg) {  // [key, fn] -> [key, fn]: name a method from a computed key
+    (void)f; (void)arg;
+    if (jv_is_obj(s[1]) && set_fn_name(J, jv_obj(s[1]), s[0], 0) < 0) return 0;
+    return 1;
+}
+static int jit_h_call_spread(ojs* J, struct ojs_frame* f, jv* s, uint32_t op) {     // [fn, this|nt, array] -> [result]
+    (void)f;
+    if (--J->interrupt_counter == 0 && interrupt_check(J) < 0) return 0;
+    jv a = s[0], b = s[1], c = s[2];
+    if (!jv_is_obj(c)) { throw_type(J, "Spread argument is not an object"); return 0; }   // the compiler only spreads array literals
+    struct obj* arr = jv_obj(c);
+    uint32_t n = arr->elen;
+    for (uint32_t i = 0; i < n; i++) if (arr->elems[i] == JV_HOLE) arr->elems[i] = JV_UNDEFINED;
+    if (op == OP_NEW_SPREAD) {
+        if (!is_constructor(a)) { throw_not_callable(J, a, 1); return 0; }
+        s[0] = vm_call(J, a, JV_UNDEFINED, (int)n, arr->elems, b);
+    } else {
+        if (!is_callable(a)) { throw_not_callable(J, a, 0); return 0; }
+        s[0] = vm_call(J, a, b, (int)n, arr->elems, JV_UNDEFINED);
+    }
+    return s[0] == JV_EXC ? 0 : 1;
 }
 static int jit_h_instanceof(ojs* J, struct ojs_frame* f, jv* s, uint32_t arg) {
     (void)f; (void)arg;
@@ -330,7 +814,8 @@ static int jit_h_putfield(ojs* J, struct ojs_frame* f, jv* s, uint32_t arg) {   
 
 struct fx {
     int8_t need;                // stack items the instruction reads or pops
-    int8_t dfall, djump;        // depth change on the fall-through / jump path
+    int dfall, djump;           // depth change on the fall-through / jump path (int8 wrapped
+                                // 1-n for big array literals: -476 came back as +36)
     uint8_t kind;               // 0 sequential, 1 unconditional jump, 2 conditional jump, 3 ends the function or throws
     int32_t target;             // jumps: bytecode offset of the target
 };
@@ -395,6 +880,19 @@ static int op_fx(const uint8_t* ip, uint32_t pc, struct fx* x) {
     case OP_CLASS: { int her = ip[5]; FX(her, her ? 1 : 2); break; }
     case OP_CLASS_FIELDS: FX(3, -1); break;
     case OP_ITER_CALL: case OP_ITER_VALUE: FX(1, 1); break;
+    case OP_WITH_GET: case OP_WITH_TYPEOF: case OP_WITH_DELETE: case OP_WITH_REF:
+        x->kind = 2; x->need = 1; x->dfall = -1; x->djump = 0;       // fall: the with obj is consumed; jump: [result]
+        x->target = (int32_t)(pc + 9 + (int32_t)rd32(ip + 5)); break;
+    case OP_WITH_CALL_THIS:
+        x->kind = 2; x->need = 1; x->dfall = -1; x->djump = 1;       // jump: [value, this]
+        x->target = (int32_t)(pc + 9 + (int32_t)rd32(ip + 5)); break;
+    case OP_WITH_PUT:
+        x->kind = 2; x->need = 2; x->dfall = -1; x->djump = -1;      // [v, obj] -> [v] either way (the obj is consumed)
+        x->target = (int32_t)(pc + 9 + (int32_t)rd32(ip + 5)); break;
+    case OP_WITH_LOAD:
+        x->need = 1; x->dfall = x->djump = 1; break;                 // [obj] -> [obj, value]
+    case OP_WITH_SET:
+        x->need = 2; x->dfall = x->djump = -1; break;                // [obj, v] -> [v]
     default: return -1;
     }
 #undef FX
@@ -407,29 +905,78 @@ struct jan {                    // the result of analysing one template
     uint32_t* pc_ord;           // code_len + 1 entries: ordinal at an instruction start, ~0 elsewhere
     int32_t* depth;             // per ordinal: operand stack depth before it, -1 unreachable
     uint8_t* target;            // per ordinal: a jump or handler lands here
+    int32_t maxdepth;           // the deepest depth any reachable instruction was seeded with
+    uint32_t maxpc;             // where that depth was seeded (pc)
+    uint32_t maxfrom;           // and the instruction that seeded it
+    uint8_t maxkind;            // 1 fall, 2 jump, 3 handler
 };
 
 static void jan_free(struct jan* a) {
-    ojs_sys_free(a->ord_pc); ojs_sys_free(a->pc_ord); ojs_sys_free(a->depth); ojs_sys_free(a->target);
+    ojs_dbg_free(a->ord_pc); ojs_dbg_free(a->pc_ord); ojs_dbg_free(a->depth); ojs_dbg_free(a->target);
     memset(a, 0, sizeof *a);
 }
 
+// TEMP-probe cleanup: the jan conflict is root-caused (struct fx's int8_t dfall wrapped the
+// big-array 1-n deltas); the heavy dumps (janconf/janpath/janjmp/janwin2/janexc/janreg/janseed/
+// janfx) are gone. Kept: the one-line conflict print, the refusal lines and the birth-time
+// [jitstk] raise probe in jit_fix_stack.
+
+#if !(defined(KERNEL) && KERNEL)
+int ojs_host_jantrace;
+static int host_janpf(const char* fmt, ...) {
+    va_list ap; va_start(ap, fmt);
+    int r = vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    return r;
+}
+#endif
+
+static int jan_quiet;                        // birth-time analysis (jit_fix_stack) stays silent: refusals there are expected
+static void jan_conflict_dbg(struct ftempl* t, struct jan* a, uint32_t pc, int dep, int have, uint32_t ford, int fdep, int kind) {
+#if defined(KERNEL) && KERNEL
+    if (jan_quiet) return;
+    extern int serial_printf(const char* fmt, ...);
+    serial_printf("[jitrefuse] jan why=conflict pc=%u op=%s dep=%d have=%d from pc=%u op=%s fdep=%d kind=%u\n",
+                  pc, op_name(t->code[pc]), dep, have, a->ord_pc[ford], op_name(t->code[a->ord_pc[ford]]), fdep, kind);
+#else
+    extern int ojs_host_jantrace;
+    if (!ojs_host_jantrace) return;
+    host_janpf("[jitrefuse] jan why=conflict pc=%u op=%s dep=%d have=%d from pc=%u op=%s fdep=%d kind=%u\n",
+               pc, op_name(t->code[pc]), dep, have, a->ord_pc[ford], op_name(t->code[a->ord_pc[ford]]), fdep, kind);
+#endif
+}
+static void jan_refuse_dbg(struct ftempl* t, const char* why, uint32_t pc, int dep, int have, int maxd) {
+#if defined(KERNEL) && KERNEL
+    if (jan_quiet) return;
+    extern int serial_printf(const char* fmt, ...);
+    const char* op = pc < t->code_len ? op_name(t->code[pc]) : "?";
+    serial_printf("[jitrefuse] jan why=%s pc=%u op=%s dep=%d have=%d maxd=%d\n", why, pc, op, dep, have, maxd);
+#else
+    (void)t; (void)why; (void)pc; (void)dep; (void)have; (void)maxd;
+#endif
+}
+
 static int jan_run(struct ftempl* t, struct jan* a) {
+#define JAN_REFUSE(n) { uint32_t rpc_ = 0; int rd_ = -1, rh_ = -1; \
+    jan_free(a); a->ni = 0; jan_refuse_dbg(t, n, rpc_, rd_, rh_, t->stack_size); return -1; }
+#define JAN_REFUSE2(n, o_, d_) { uint32_t rpc_ = a->ord_pc ? a->ord_pc[(o_)] : 0; int rd_ = (int)(d_), rh_ = -1; \
+    if (t->code && rpc_ < t->code_len) rh_ = 0; \
+    jan_free(a); a->ni = 0; jan_refuse_dbg(t, n, rpc_, rd_, rh_, t->stack_size); return -1; }
     memset(a, 0, sizeof *a);
     uint32_t len = t->code_len;
     const uint8_t* code = t->code;
     uint32_t ni = 0;
     for (uint32_t pc = 0; pc < len; ni++) {
-        if (code[pc] >= OP__COUNT) return -1;
+        if (code[pc] >= OP__COUNT) JAN_REFUSE("badopt");
         pc += (uint32_t)op_size(code[pc]);
-        if (pc > len) return -1;
+        if (pc > len) JAN_REFUSE("overrun");
     }
     a->ni = ni;
-    a->ord_pc = (uint32_t*)ojs_sys_malloc((ni + 1) * sizeof(uint32_t));
-    a->pc_ord = (uint32_t*)ojs_sys_malloc((len + 1) * sizeof(uint32_t));
-    a->depth = (int32_t*)ojs_sys_malloc((ni + 1) * sizeof(int32_t));
-    a->target = (uint8_t*)ojs_sys_malloc(ni + 1);
-    if (!a->ord_pc || !a->pc_ord || !a->depth || !a->target) { jan_free(a); return -1; }
+    a->ord_pc = (uint32_t*)ojs_dbg_malloc((ni + 1) * sizeof(uint32_t), "jan.ord_pc");
+    a->pc_ord = (uint32_t*)ojs_dbg_malloc((len + 1) * sizeof(uint32_t), "jan.pc_ord");
+    a->depth = (int32_t*)ojs_dbg_malloc((ni + 1) * sizeof(int32_t), "jan.depth");
+    a->target = (uint8_t*)ojs_dbg_malloc(ni + 1, "jan.target");
+    if (!a->ord_pc || !a->pc_ord || !a->depth || !a->target) JAN_REFUSE("oom");
     for (uint32_t i = 0; i <= len; i++) a->pc_ord[i] = ~0u;
     uint32_t o = 0;
     for (uint32_t pc = 0; pc < len; o++) {
@@ -440,44 +987,110 @@ static int jan_run(struct ftempl* t, struct jan* a) {
     a->ord_pc[ni] = len;
     a->pc_ord[len] = ni;
     for (uint32_t i = 0; i <= ni; i++) { a->depth[i] = -1; a->target[i] = 0; }
-    if (ni == 0) { jan_free(a); return -1; }
+    if (ni == 0) JAN_REFUSE("empty");
 
-    uint32_t* work = (uint32_t*)ojs_sys_malloc((ni + t->nexc + 8) * sizeof(uint32_t) * 2);
-    if (!work) { jan_free(a); return -1; }
+    uint32_t* work = (uint32_t*)ojs_dbg_malloc((ni + t->nexc + 8) * sizeof(uint32_t) * 2, "jan.work");
+    if (!work) JAN_REFUSE("oom2");
     uint32_t nw = 0;
-    int maxd = t->stack_size;
+    int maxd = 65531;           // stack_size is uint16: a deeper reach cannot be represented, refuse
+    int32_t jmax = 0;           // the deepest seeded depth (instruction-boundary live set)
+    uint32_t seed_from = 0; uint8_t seed_kind = 1;   // what the next SEED comes from (1 fall, 2 jump, 3 handler)
 #define SEED(ord, dep) do { \
         int32_t dd_ = (dep); \
-        if ((ord) > ni || dd_ < 0 || dd_ > maxd) { ojs_sys_free(work); jan_free(a); return -1; } \
+        if ((ord) > ni || dd_ < 0 || dd_ > maxd) JAN_REFUSE2("depth", (ord), dd_); \
+        if (dd_ > jmax) { jmax = dd_; a->maxpc = a->ord_pc[(ord)]; a->maxfrom = a->ord_pc[seed_from]; a->maxkind = seed_kind; } \
         if (a->depth[(ord)] < 0) { a->depth[(ord)] = dd_; work[nw++] = (ord); } \
-        else if (a->depth[(ord)] != dd_) { ojs_sys_free(work); jan_free(a); return -1; } \
+        else if (a->depth[(ord)] != dd_) { uint32_t co_ = (ord); int32_t cd_ = dd_, ch_ = a->depth[co_]; uint32_t cpc_ = a->ord_pc[co_]; \
+            uint32_t cf_ = a->ord_pc[seed_from]; int32_t cd2_ = a->depth[seed_from]; uint8_t ck_ = seed_kind; \
+            jan_conflict_dbg(t, a, cpc_, cd_, ch_, seed_from, cd2_, ck_); jan_free(a); a->ni = 0; return -1; } \
     } while (0)
     SEED(0, 0);
     for (uint32_t i = 0; i < t->nexc; i++) {
         uint32_t h = t->exc[i].handler;
-        if (h >= len || a->pc_ord[h] == ~0u) { ojs_sys_free(work); jan_free(a); return -1; }
+        if (h >= len || a->pc_ord[h] == ~0u) JAN_REFUSE("handler");
         a->target[a->pc_ord[h]] = 1;
+        seed_from = a->pc_ord[h]; seed_kind = 3;
         SEED(a->pc_ord[h], t->exc[i].sp + 1);
     }
     while (nw) {
         uint32_t o2 = work[--nw];
         uint32_t pc = a->ord_pc[o2];
         struct fx x;
-        if (op_fx(code + pc, pc, &x) < 0) { ojs_sys_free(work); jan_free(a); return -1; }
+        if (op_fx(code + pc, pc, &x) < 0) {
+            ojs_dbg_free(work);
+#if defined(KERNEL) && KERNEL
+            if (!jan_quiet) {   // TEMP probe: which op refused the flow analysis
+                extern int serial_printf(const char* fmt, ...);
+                serial_printf("[jitrefuse] fx op=%s pc=%u\n", op_name(code[pc]), pc);
+            }
+#endif
+            jan_free(a); return -1;
+        }
         int32_t d = a->depth[o2];
-        if (d < x.need) { ojs_sys_free(work); jan_free(a); return -1; }
+        if (d < x.need) JAN_REFUSE("underrun");
         if (x.kind != 1 && x.kind != 3) {
-            if (o2 + 1 >= ni) { ojs_sys_free(work); jan_free(a); return -1; }          // falls off the end
+            if (o2 + 1 >= ni) JAN_REFUSE("falloff");          // falls off the end
+            seed_from = o2; seed_kind = 1;
             SEED(o2 + 1, d + x.dfall);
         }
         if (x.kind == 1 || x.kind == 2) {
-            if (x.target < 0 || (uint32_t)x.target >= len || a->pc_ord[x.target] == ~0u) { ojs_sys_free(work); jan_free(a); return -1; }
+            if (x.target < 0 || (uint32_t)x.target >= len || a->pc_ord[x.target] == ~0u) JAN_REFUSE("badtgt");
             a->target[a->pc_ord[x.target]] = 1;
+            seed_from = o2; seed_kind = 2;
             SEED(a->pc_ord[x.target], d + x.djump);
         }
     }
 #undef SEED
-    ojs_sys_free(work);
+#undef JAN_REFUSE2
+#undef JAN_REFUSE
+    a->maxdepth = jmax;
+#if !(defined(KERNEL) && KERNEL)
+    {   // TEMP diagnostic (OJS_JAN_DEBUG=1 / OJS_JAN_TRACE=1)
+        static const char* dbg = 0;
+        if (!dbg) { dbg = getenv("OJS_JAN_DEBUG"); ojs_host_jantrace = dbg && *dbg; }
+        if (dbg && *dbg && jmax + 4 > (int32_t)t->stack_size) {
+            char nm[40]; uint32_t ln = t->name ? str_len(t->name) : 0, kn = 0;
+            for (; kn < ln && kn < sizeof nm - 1; kn++) nm[kn] = (char)str_at(t->name, (int)kn);
+            nm[kn] = 0;
+            fprintf(stderr, "[jan] depth drift: name=%s code_len=%u stack=%u reach=%d deepest pc=%u op=%s from pc=%u op=%s kind=%u\n",
+                    nm, t->code_len, t->stack_size, jmax, a->maxpc, op_name(code[a->maxpc]),
+                    a->maxfrom, op_name(code[a->maxfrom]), a->maxkind);
+        }
+    }
+#endif
+    ojs_dbg_free(work);
+    return 0;
+}
+
+// Birth-time stack fix (compile2.c finish_template calls it before the template goes live):
+// the compiler's linear maxsp accounting can come out below the depth the CFG really
+// reaches (clamped unreachable code, with-chain exits), so stack_size can be smaller than
+// a reachable path needs — the interpreter only survives that through vstack chunk slack,
+// and the JIT would write past its fixed frame block. The flow analysis is the authority:
+// run it now and grow stack_size to the true reach. Only ever grows, and the template has
+// no frames yet, so nothing live is affected. jit_compile_ re-checks and refuses rather
+// than raising under live frames.
+int jit_fix_stack(struct ftempl* t) {
+    struct jan a;
+    jan_quiet = 1;
+    int r = jan_run(t, &a);
+    jan_quiet = 0;
+    if (r < 0) return -1;
+    if (a.maxdepth + 4 > (int32_t)t->stack_size) {
+#if defined(KERNEL) && KERNEL
+        if (ojs_kernel_probe_on()) {   // TEMP probe: which templates the analysis grew
+            extern int serial_printf(const char* fmt, ...);
+            char nm[32]; uint32_t ln = t->name ? str_len(t->name) : 0, k = 0;
+            for (; k < ln && k < sizeof nm - 1; k++) nm[k] = (char)str_at(t->name, (int)k);
+            nm[k] = 0;
+            serial_printf("[jitstk] raise name=%s code_len=%u stack %u -> %d at pc=%u op=%s from pc=%u op=%s kind=%u\n",
+                          nm, t->code_len, t->stack_size, a.maxdepth + 4, a.maxpc, op_name(t->code[a.maxpc]),
+                          a.maxfrom, op_name(t->code[a.maxfrom]), a.maxkind);
+        }
+#endif
+        t->stack_size = (uint16_t)(a.maxdepth + 4);
+    }
+    jan_free(&a);
     return 0;
 }
 
@@ -518,7 +1131,7 @@ struct cg {
 static void em8(struct cg* c, uint32_t v) {
     if (c->n + 1 > c->cap) {
         uint32_t nc = c->cap ? c->cap * 2 : 4096;
-        uint8_t* nb = (uint8_t*)ojs_sys_realloc(c->b, nc);
+        uint8_t* nb = (uint8_t*)ojs_dbg_realloc(c->b, nc, "c.b");
         if (!nb) { c->fail = 1; return; }
         c->b = nb; c->cap = nc;
     }
@@ -530,7 +1143,7 @@ static void em64(struct cg* c, uint64_t v) { em32(c, (uint32_t)v); em32(c, (uint
 static uint32_t new_label(struct cg* c) {
     if (c->nlab == c->caplab) {
         uint32_t nc = c->caplab ? c->caplab * 2 : 256;
-        uint32_t* nl = (uint32_t*)ojs_sys_realloc(c->lab, nc * sizeof(uint32_t));
+        uint32_t* nl = (uint32_t*)ojs_dbg_realloc(c->lab, nc * sizeof(uint32_t), "c.lab");
         if (!nl) { c->fail = 1; return 0; }
         c->lab = nl; c->caplab = nc;
     }
@@ -542,7 +1155,7 @@ static void bind(struct cg* c, uint32_t l) { c->lab[l] = c->n; }
 static void rel32_to(struct cg* c, uint32_t lab) {
     if (c->nrel == c->caprel) {
         uint32_t nc = c->caprel ? c->caprel * 2 : 256;
-        struct label_ref* nr = (struct label_ref*)ojs_sys_realloc(c->rel, nc * sizeof(struct label_ref));
+        struct label_ref* nr = (struct label_ref*)ojs_dbg_realloc(c->rel, nc * sizeof(struct label_ref), "c.rel");
         if (!nr) { c->fail = 1; return; }
         c->rel = nr; c->caprel = nc;
     }
@@ -613,6 +1226,7 @@ static void sub64_ri(struct cg* c, int r, int32_t imm) {
 }
 static void cmp64_rm(struct cg* c, int r, int base, int32_t d) { rex(c, 1, r, 0, base); em8(c, 0x3B); mrm(c, r, base, d); }
 static void cmp64_rr(struct cg* c, int a, int b) { rex(c, 1, b, 0, a); em8(c, 0x39); em8(c, (uint32_t)(0xC0 | ((b & 7) << 3) | (a & 7))); }
+static void add64_rr(struct cg* c, int dst, int src) { rex(c, 1, src, 0, dst); em8(c, 0x01); em8(c, (uint32_t)(0xC0 | ((src & 7) << 3) | (dst & 7))); }   // add dst, src
 static void or64_rr(struct cg* c, int a, int b) { rex(c, 1, b, 0, a); em8(c, 0x09); em8(c, (uint32_t)(0xC0 | ((b & 7) << 3) | (a & 7))); }
 static void test64_rr(struct cg* c, int a, int b) { rex(c, 1, b, 0, a); em8(c, 0x85); em8(c, (uint32_t)(0xC0 | ((b & 7) << 3) | (a & 7))); }
 static void lea(struct cg* c, int r, int base, int32_t d) { rex(c, 1, r, 0, base); em8(c, 0x8D); mrm(c, r, base, d); }
@@ -633,6 +1247,8 @@ static void pop64(struct cg* c, int r) { rex(c, 0, 0, 0, r); em8(c, 0x58 + (uint
 
 #define SLOT_LO(k) RBX, (int32_t)(8 * (c->nl + (k)))
 #define SLOT_HI(k) RBX, (int32_t)(8 * (c->nl + (k)) + 4)
+#define SLOT_OFF_LO(k) (int32_t)(8 * (c->nl + (k)))
+#define SLOT_OFF_HI(k) (int32_t)(8 * (c->nl + (k)) + 4)
 #define SLOT_TAG(k) RBX, (int32_t)(8 * (c->nl + (k)) + 6)
 #define LOC_LO(i)  RBX, (int32_t)(8 * (i))
 #define LOC_HI(i)  RBX, (int32_t)(8 * (i) + 4)
@@ -781,6 +1397,121 @@ static void ic_lookup(struct cg* c, struct ic* ways, uint32_t miss) {
 }
 
 // ---- one instruction. d = operand stack depth before it.
+// A plain CALL whose callee is a compiled plain closure is taken inline here: interrupt counter,
+// call depth, vstack bump and the callee frame are built in generated code, J->frame is linked,
+// and the callee is entered with the normal entry ABI. Every bail-out reaches a helper with the
+// caller arguments already set up (RDI = J, RSI = f, RDX = &args[0], RCX = argc; f->pc / f->sp set):
+// class failures go to jit_call, plain-closure failures to jit_call_fast (which handles lazy,
+// this-coercion, interrupt and chunk overflow in C, exactly as the old path did).
+static void gen_call_fast(struct cg* c, uint32_t ord, int d, int argc, int base) {
+    uint32_t slowc = new_label(c);    // not a plain closure at all: jit_call
+    uint32_t slowd = new_label(c);    // plain closure, but the direct path cannot be taken: jit_call_fast
+    uint32_t ltail = new_label(c);    // JV_EXC check + result store
+    uint32_t larrow = new_label(c), lthisarg = new_label(c), lhavethis = new_label(c);
+    uint32_t lcopy = new_label(c), lcopystart = new_label(c), lcopydone = new_label(c), lfill = new_label(c), lfilldone = new_label(c);
+    uint32_t lskipthis = new_label(c), lskipnewt = new_label(c), lskiphome = new_label(c);
+    uint32_t lnoclose = new_label(c);
+    const uint32_t FBYTES = (uint32_t)((sizeof(struct ojs_frame) + 15u) & ~15u);
+    // ---- plain compiled closure? (no side effects yet)
+    cmpw_mi(c, SLOT_TAG(base), T_OBJ); jcc(c, CC_NE, slowc);
+    load_ptr(c, R9, base);                                                   // fn
+    cmpw_mi(c, R9, (int32_t)offsetof(struct gch, aux), OC_FUNCTION); jcc(c, CC_NE, slowc);
+    mov64_rm(c, R8, R9, (int32_t)offsetof(struct func, t));                  // t
+    test_mi(c, R8, (int32_t)offsetof(struct ftempl, flags), TF_NOT_PLAIN | TF_LAZY); jcc(c, CC_NE, slowc);
+    mov64_rm(c, R10, R8, (int32_t)offsetof(struct ftempl, jit));
+    test64_rr(c, R10, R10); jcc(c, CC_E, slowc);
+    // ---- this: arrow uses fn->this_val; strict passes the call's this through; sloppy needs an object
+    test_mi(c, R8, (int32_t)offsetof(struct ftempl, flags), TF_ARROW); jcc(c, CC_NE, larrow);
+    test_mi(c, R8, (int32_t)offsetof(struct ftempl, flags), TF_STRICT); jcc(c, CC_NE, lthisarg);
+    cmpw_mi(c, SLOT_TAG(base + 1), T_OBJ); jcc(c, CC_NE, slowd);
+    bind(c, lthisarg); mov64_rm(c, R11, SLOT_LO(base + 1)); jmp(c, lhavethis);
+    bind(c, larrow); mov64_rm(c, R11, R9, (int32_t)offsetof(struct func, this_val));
+    bind(c, lhavethis);
+    // ---- bail-outs before any mutation: call depth, interrupt counter, vstack chunk room
+    mov_rm(c, RAX, RJ, J_OFF(call_depth)); alu_ri(c, 7, RAX, 14000); jcc(c, CC_GE, slowd);
+    mov_rm(c, RAX, RJ, J_OFF(interrupt_counter)); alu_ri(c, 7, RAX, 1); jcc(c, CC_BE, slowd);
+    movzx16_rm(c, RCX, R8, (int32_t)offsetof(struct ftempl, nlocals));        // nlocals (kept)
+    movzx16_rm(c, RAX, R8, (int32_t)offsetof(struct ftempl, stack_size));
+    mov64_rr(c, R14, RCX); add64_rr(c, R14, RAX);                            // n = nlocals + stack_size
+    mov64_rm(c, RDX, RJ, J_OFF(vchunks)); test64_rr(c, RDX, RDX); jcc(c, CC_E, slowd);
+    mov64_rm(c, RDI, RDX, (int32_t)offsetof(struct vstack_chunk, top));       // block
+    mov64_rm(c, RSI, RDX, (int32_t)offsetof(struct vstack_chunk, end));
+    lea_x(c, RAX, RDI, R14, 0);                                               // block + n * sizeof(jv): vstack_alloc's c->top + n
+    cmp64_rr(c, RAX, RSI); jcc(c, CC_A, slowd);
+    mov64_mr(c, RDX, (int32_t)offsetof(struct vstack_chunk, top), RAX);
+    lea(c, RSI, RBX, (int32_t)(8 * (c->nl + (uint32_t)(d - argc))));          // argv
+    // ---- commit: counters, vstack bumped, callee frame on the stack
+    dec_m(c, RJ, J_OFF(interrupt_counter));
+    alu_mi(c, 0, RJ, J_OFF(call_depth), 1);
+    em8(c, 0x48); em8(c, 0x81); em8(c, 0xEC); em32(c, FBYTES);               // sub rsp, FBYTES
+    mov_ri(c, RAX, 0);
+    for (uint32_t off = 0; off < FBYTES; off += 8) mov64_mr(c, RSP, (int32_t)off, RAX);
+    mov64_rm(c, RAX, RJ, J_OFF(frame)); mov64_mr(c, RSP, F_OFF(prev), RAX);
+    mov64_mr(c, RSP, F_OFF(fn), R9); mov64_mr(c, RSP, F_OFF(t), R8);
+    mov64_mr(c, RSP, F_OFF(block), RDI); mov_mr(c, RSP, F_OFF(block_n), R14);
+    mov64_mr(c, RSP, F_OFF(locals), RDI);
+    lea_x(c, RAX, RDI, RCX, 0); mov64_mr(c, RSP, F_OFF(stack), RAX); mov64_mr(c, RSP, F_OFF(sp), RAX);
+    mov64_rm(c, RAX, R8, (int32_t)offsetof(struct ftempl, code)); mov64_mr(c, RSP, F_OFF(pc), RAX);
+    mov64_mr(c, RSP, F_OFF(this_v), R11);
+    mov64_ri(c, RAX, (uint64_t)JV_UNDEFINED);
+    mov64_mr(c, RSP, F_OFF(new_target), RAX); mov64_mr(c, RSP, F_OFF(completion), RAX); mov64_mr(c, RSP, F_OFF(eval_vars), RAX);
+    mov_mi(c, RSP, F_OFF(argc), (uint32_t)argc);
+    mov64_mr(c, RSP, F_OFF(argv), RSI);
+    // ---- copy params (np = min(nparams, argc)) then fill the rest with undefined
+    movzx16_rm(c, RAX, R8, (int32_t)offsetof(struct ftempl, nparams));
+    mov_ri(c, RDX, (uint32_t)argc); cmp64_rr(c, RDX, RAX); jcc(c, CC_BE, lcopy); mov64_rr(c, RDX, RAX);
+    bind(c, lcopy); mov_ri(c, RCX, 0);
+    bind(c, lcopystart);
+    cmp64_rr(c, RCX, RDX); jcc(c, CC_AE, lcopydone);
+    mov64_rx(c, RAX, RSI, RCX, 0); mov64_xr(c, RDI, RCX, 0, RAX); alu_ri(c, 0, RCX, 1); jmp(c, lcopystart);
+    bind(c, lcopydone);
+    movzx16_rm(c, RAX, R8, (int32_t)offsetof(struct ftempl, nlocals));
+    mov64_ri(c, RDX, (uint64_t)JV_UNDEFINED);
+    bind(c, lfill); cmp64_rr(c, RCX, RAX); jcc(c, CC_AE, lfilldone);
+    mov64_xr(c, RDI, RCX, 0, RDX); alu_ri(c, 0, RCX, 1); jmp(c, lfill);
+    bind(c, lfilldone);
+    // ---- this_slot / newtarget_slot / home_slot
+    movzx16_rm(c, RAX, R8, (int32_t)offsetof(struct ftempl, this_slot)); alu_ri(c, 7, RAX, 0x8000); jcc(c, CC_AE, lskipthis);
+    mov64_xr(c, RDI, RAX, 0, R11); bind(c, lskipthis);
+    movzx16_rm(c, RAX, R8, (int32_t)offsetof(struct ftempl, newtarget_slot)); alu_ri(c, 7, RAX, 0x8000); jcc(c, CC_AE, lskipnewt);
+    mov64_xr(c, RDI, RAX, 0, RDX); bind(c, lskipnewt);
+    movzx16_rm(c, RAX, R8, (int32_t)offsetof(struct ftempl, home_slot)); alu_ri(c, 7, RAX, 0x8000); jcc(c, CC_AE, lskiphome);
+    mov64_rm(c, RDX, R9, (int32_t)offsetof(struct func, home)); mov64_xr(c, RDI, RAX, 0, RDX); bind(c, lskiphome);
+    // ---- link the frame and enter the callee
+    mov64_mr(c, RJ, J_OFF(frame), RSP);
+    mov64_rr(c, RDI, RJ); mov64_rr(c, RSI, RSP);
+    mov64_rm(c, RDX, R10, (int32_t)offsetof(struct jitcode, start));
+    mov64_rm(c, RAX, R10, (int32_t)offsetof(struct jitcode, entry)); em8(c, 0xFF); em8(c, 0xD0);
+    mov64_rr(c, R14, RAX);                                                    // the result: r14 survives the bookkeeping below
+    // ---- return: close upvalues, restore J->frame, free the vstack block, add rsp back
+    mov64_rm(c, RAX, RSP, F_OFF(open)); test64_rr(c, RAX, RAX); jcc(c, CC_E, lnoclose);
+    mov64_rr(c, RDI, RJ); mov64_rr(c, RSI, RSP); mov64_rm(c, RDX, RSP, F_OFF(locals)); call_c(c, (const void*)close_upvals);
+    bind(c, lnoclose);
+    mov64_rm(c, RAX, RSP, F_OFF(prev)); mov64_mr(c, RJ, J_OFF(frame), RAX);
+    // free the vstack block through the checked C road (dead-chunk + exact-LIFO probes): the
+    // block and its size live in the frame the callee just returned from
+    mov64_rm(c, RSI, RSP, F_OFF(block));
+    mov_rm(c, RDX, RSP, F_OFF(block_n));                        // n
+    mov64_rr(c, RDI, RJ);                                       // J
+    call_c(c, (const void*)vstack_free);
+    alu_mi(c, 5, RJ, J_OFF(call_depth), 1);
+    em8(c, 0x48); em8(c, 0x81); em8(c, 0xC4); em32(c, FBYTES);               // add rsp, FBYTES
+    jmp(c, ltail);
+    // the slow roads need the helper arguments; the guard sequence above clobbers rdi/rsi/rdx/rcx
+    // (they double as chunk/block temporaries), so re-materialize them at the call sites
+#define SETUP_ARGS() do { \
+        mov64_rr(c, RDI, RJ); mov64_rr(c, RSI, RF); \
+        lea(c, RDX, RBX, (int32_t)(8 * (c->nl + (uint32_t)(d - argc)))); mov_ri(c, RCX, (uint32_t)argc); \
+    } while (0)
+    bind(c, slowc); SETUP_ARGS(); call_c(c, (const void*)jit_call); mov64_rr(c, R14, RAX); jmp(c, ltail);
+    bind(c, slowd); SETUP_ARGS(); call_c(c, (const void*)jit_call_fast); mov64_rr(c, R14, RAX); jmp(c, ltail);
+#undef SETUP_ARGS
+    bind(c, ltail);
+    mov64_rr(c, RAX, R14);
+    mov64_ri(c, RCX, (uint64_t)JV_EXC); cmp64_rr(c, RAX, RCX); jcc(c, CC_E, c->L_exc);
+    store_slot(c, ST(base), RAX); jmp(c, ord + 1);
+}
+
 static void gen_ins(struct cg* c, uint32_t ord, int d) {
     struct ftempl* t = c->t;
     ojs* J = c->J;
@@ -879,11 +1610,15 @@ static void gen_ins(struct cg* c, uint32_t ord, int d) {
         alu_mi(c, 7, SLOT_LO(d - 1), 0); jcc(c, CC_E, isfalse);
         bind(c, istrue);
         if (jump_if_true) {
-            if (off < 0 && op == OP_JT) loop_tick(c, SLOW());
+            if (off < 0) loop_tick(c, SLOW());          // JT and JT_KEEP: the taken jump is the back edge
             jmp(c, tgt);
         } else jmp(c, NEXT_L);
         bind(c, isfalse);
-        if (jump_if_true) jmp(c, NEXT_L); else jmp(c, tgt);
+        if (jump_if_true) jmp(c, NEXT_L);
+        else {
+            if (off < 0) loop_tick(c, SLOW());          // JF/JF_KEEP: `while (c)`'s back edge is this fall
+            jmp(c, tgt);
+        }
         break;
     }
     case OP_INC: case OP_DEC: {
@@ -894,11 +1629,21 @@ static void gen_ins(struct cg* c, uint32_t ord, int d) {
         break;
     }
     case OP_NEG: {
-        guard_int(c, d - 1, SLOW());
+        // int fast path; a double's IEEE bits sit raw in the slot, so negating one is just bit 63
+        // (was: every double operand went to the slow road — 3.3M steps in the challenge's float loop)
+        uint32_t dbl = new_label(c), done = new_label(c), nz = new_label(c), imin = new_label(c);
+        cmpw_mi(c, SLOT_TAG(d - 1), TAG_INT); jcc(c, CC_NE, dbl);
         mov_rm(c, RAX, SLOT_LO(d - 1));
-        test_rr(c, RAX, RAX); jcc(c, CC_E, SLOW());
-        unary(c, 3, RAX); jcc(c, CC_O, SLOW());
-        mov_mr(c, SLOT_LO(d - 1), RAX);
+        test_rr(c, RAX, RAX); jcc(c, CC_E, nz);
+        alu_ri(c, 7, RAX, (int32_t)0x80000000); jcc(c, CC_E, imin);   // INT_MIN: the exact result is a double
+        unary(c, 3, RAX); jcc(c, CC_O, imin);                        // cannot fire after the compare, kept for safety
+        mov_mr(c, SLOT_LO(d - 1), RAX); jmp(c, done);
+        bind(c, nz); mov_mi(c, RBX, SLOT_OFF_HI(d - 1), 0x80000000); jmp(c, done);   // -0.0: lo is already 0
+        bind(c, imin); mov_mi(c, RBX, SLOT_OFF_LO(d - 1), 0); mov_mi(c, RBX, SLOT_OFF_HI(d - 1), 0xC1E00000); jmp(c, done);  // -2147483648.0
+        bind(c, dbl);
+        cmpw_mi(c, SLOT_TAG(d - 1), TAG_INT); jcc(c, CC_AE, SLOW());  // big/ptr/str/sym/special: to the interpreter
+        alu_mi(c, 6, SLOT_HI(d - 1), (int32_t)0x80000000);           // xor bit 63: flip the double's sign
+        bind(c, done);
         break;
     }
     case OP_ADD: case OP_SUB: case OP_MUL: case OP_BAND: case OP_BOR: case OP_BXOR: {
@@ -963,6 +1708,21 @@ static void gen_ins(struct cg* c, uint32_t ord, int d) {
             guard_int(c, d - 2, SLOW()); guard_int(c, d - 1, SLOW());
         slowl = 0;
         } else {
+            // relational with an undefined operand (NaN semantics) is always false — the obfuscated
+            // challenge dispatch loops compare against undefined constantly and every one of those
+            // used to fall through to the interpreter
+            uint32_t sp1 = new_label(c), sp2 = new_label(c), sf = new_label(c);
+            alu_mi(c, 7, SLOT_HI(d - 2), (int32_t)V_SPECIAL); jcc(c, CC_NE, sp1);
+            alu_mi(c, 7, SLOT_LO(d - 2), 0); jcc(c, CC_NE, SLOW());          // special but not undefined: old road
+            jmp(c, sf);
+            bind(c, sp1);
+            alu_mi(c, 7, SLOT_HI(d - 1), (int32_t)V_SPECIAL); jcc(c, CC_NE, sp2);
+            alu_mi(c, 7, SLOT_LO(d - 1), 0); jcc(c, CC_NE, SLOW());
+            bind(c, sf);
+            mov_mi(c, SLOT_HI(d - 2), (int32_t)V_SPECIAL);
+            mov_mi(c, SLOT_LO(d - 2), 2);                                   // JV_FALSE
+            jmp(c, NEXT_L);
+            bind(c, sp2);
             guard_int(c, d - 2, SLOW()); guard_int(c, d - 1, SLOW());
         }
         mov_rm(c, RAX, SLOT_LO(d - 2));
@@ -988,6 +1748,45 @@ static void gen_ins(struct cg* c, uint32_t ord, int d) {
         store_bool_cl(c, d - 1); jmp(c, NEXT_L);
         bind(c, gen);
         call_op_helper(c, ord, d, (const void*)jit_h_not, d - 1, 0);
+        break;
+    }
+    case OP_BITNOT: {                                   // was missing: every ~ stepped through the interpreter (hot in obfuscated dispatch loops)
+        guard_int(c, d - 1, SLOW());
+        mov_rm(c, RAX, SLOT_LO(d - 1));
+        unary(c, 2, RAX);
+        mov_mr(c, SLOT_LO(d - 1), RAX);
+        break;
+    }
+    case OP_TO_PROPKEY_REF: {       // [obj, key] -> [obj, key]: a key that is already a string/symbol/int needs no work.
+        // Was always stepped: the challenge VM's computed-element stores hit it once per loop iteration (364M interpreter steps).
+        {
+            uint32_t kok = new_label(c);
+            alu_mi(c, 7, SLOT_HI(d - 2), (int32_t)V_SPECIAL); jcc(c, CC_NE, kok);
+            mov_rm(c, RAX, SLOT_LO(d - 2));
+            alu_ri(c, 7, RAX, 1); jcc(c, CC_A, kok);    // special but above null/undefined: not nullish
+            SLOW();                                     // nullish base: the throw goes through the interpreter
+            bind(c, kok);
+        }
+        cmpw_mi(c, SLOT_TAG(d - 1), TAG_INT); jcc(c, CC_E, NEXT_L);
+        cmpw_mi(c, SLOT_TAG(d - 1), T_STR); jcc(c, CC_E, NEXT_L);
+        cmpw_mi(c, SLOT_TAG(d - 1), T_SYM); jcc(c, CC_NE, SLOW());
+        break;
+    }
+    case OP_DEFINE_ELEM: call_op_helper(c, ord, d, (const void*)jit_h_define_elem, d - 3, 0); break;
+    case OP_SET_NAME_ELEM: call_op_helper(c, ord, d, (const void*)jit_h_set_name_elem, d - 2, 0); break;
+    case OP_REST: call_op_helper(c, ord, d, (const void*)jit_h_rest, d, rd16(ip + 1)); break;
+    case OP_APPEND_ONE: call_op_helper(c, ord, d, (const void*)jit_h_append, d - 2, 1); break;
+    case OP_APPEND: call_op_helper(c, ord, d, (const void*)jit_h_append, d - 2, 0); break;
+    case OP_CALL_SPREAD: case OP_CALL_METHOD_SPREAD: case OP_NEW_SPREAD:
+        call_op_helper(c, ord, d, (const void*)jit_h_call_spread, d - 3, (uint32_t)op);
+        break;
+    case OP_CLOSE: {                                    // close_upvals(J, f, &locals[rd16]) — was always stepped (hot: the challenge VM's block exits)
+        set_frame_pc(c, c->t->code + c->an.ord_pc[ord + 1]);
+        set_frame_sp(c, d);
+        mov64_rr(c, RDI, RJ);
+        mov64_rr(c, RSI, RF);
+        lea(c, RDX, RBX, (int32_t)(8 * rd16(ip + 1)));
+        call_c(c, (const void*)close_upvals);
         break;
     }
     case OP_PLUS: call_op_helper(c, ord, d, (const void*)jit_h_plus, d - 1, 0); break;
@@ -1174,15 +1973,97 @@ static void gen_ins(struct cg* c, uint32_t ord, int d) {
     }
     case OP_GET_GLOBAL: {
         uint32_t ici = rd16(ip + 5);
+        { extern unsigned gl_site[3];   // TEMP probe
+          if (!t->ic || ici >= t->nic) gl_site[0]++;
+          else { struct ic* ww = t->ic + (size_t)ici * IC_WAYS; if (!ww->holder || !ww->shape) gl_site[1]++; else gl_site[2]++; } }
         if (!t->ic || ici >= t->nic) goto generic;
-        call_ic_helper(c, (const void*)jit_gl_get, ici, d);
-        test_rr(c, RAX, RAX); jcc(c, CC_E, SLOW());
+        // inline the IC hit (same logic as ic_global_get): the helper runs only on a miss —
+        // the challenge code loads globals in every loop iteration. Unfilled sites inline too:
+        // the miss path fills the entry, so the guards hit from the second execution on.
+        struct ic* w = t->ic + (size_t)ici * IC_WAYS;
+        uint32_t slow = SLOW();
+        uint32_t gm[7];                                                     // per-guard miss blocks
+        for (int gi = 0; gi < 7; gi++) gm[gi] = new_label(c);
+        uint32_t lexl = new_label(c), hdone = new_label(c), store_l = new_label(c), gfill = new_label(c);
+        mov64_ri(c, RAX, (uint64_t)(uintptr_t)w);
+        mov64_rm(c, RCX, RAX, offsetof(struct ic, holder));                 // RCX = h
+        test_rr(c, RCX, RCX); jcc(c, CC_E, gm[0]);
+        mov64_rm(c, RDX, RCX, offsetof(struct obj, shape));                 // h->shape
+        cmp64_rm(c, RDX, RAX, offsetof(struct ic, shape)); jcc(c, CC_NE, gm[1]);
+        mov64_rm(c, RDX, RJ, J_OFF(global_lex));
+        shift64_i(c, 4, RDX, 16); shift64_i(c, 7, RDX, 16);                 // L = jv_obj(global_lex)
+        cmp64_rr(c, RCX, RDX); jcc(c, CC_E, lexl);
+        // h = the global object: the lexical binding count must still match e->aux
+        mov64_rm(c, R8, RDX, offsetof(struct obj, shape));                  // L->shape
+        mov_rm(c, R9, R8, offsetof(struct shape, nprops));
+        alu_rm(c, 0x3B, R9, RAX, offsetof(struct ic, aux)); jcc(c, CC_NE, gm[3]);
+        mov64_rm(c, RDX, RCX, offsetof(struct obj, shape));                 // s = h->shape
+        mov_rm(c, R10, RAX, offsetof(struct ic, slot));
+        alu_rm(c, 0x3B, R10, RDX, offsetof(struct shape, nprops)); jcc(c, CC_AE, gm[4]);
+        shift64_i(c, 4, R10, 1);                                            // slot * 2 (lea_x scales by 8 -> slot * sizeof(struct prop))
+        mov64_rm(c, R8, RDX, offsetof(struct shape, props));
+        lea_x(c, R8, R8, R10, 0);                                           // &props[slot]
+        mov64_rm(c, R11, R8, 0);
+        cmp64_rm(c, R11, RAX, offsetof(struct ic, key)); jcc(c, CC_NE, gm[5]);
+        test_mi(c, R8, (int32_t)offsetof(struct prop, attrs), PA_ACCESSOR); jcc(c, CC_NE, gm[6]);
+        mov64_rm(c, R11, RCX, offsetof(struct obj, slots));                 // h->slots (jv*)
+        shift64_i(c, 5, R10, 1);                                            // slot (lea_x scales by 8 -> slot * sizeof(jv))
+        lea_x(c, R11, R11, R10, 0);
+        mov64_rm(c, R9, R11, 0);                                            // v
+        jmp(c, store_l);
+        // h = the lexical environment: no attrs check, hole check instead
+        bind(c, lexl);
+        mov64_rm(c, R8, RDX, offsetof(struct obj, shape));                  // s = L->shape (RDX = L)
+        mov_rm(c, R10, RAX, offsetof(struct ic, slot));
+        alu_rm(c, 0x3B, R10, R8, offsetof(struct shape, nprops)); jcc(c, CC_AE, gm[4]);
+        shift64_i(c, 4, R10, 1);
+        mov64_rm(c, R11, R8, offsetof(struct shape, props));
+        lea_x(c, R11, R11, R10, 0);
+        mov64_rm(c, R9, R11, 0);
+        cmp64_rm(c, R9, RAX, offsetof(struct ic, key)); jcc(c, CC_NE, gm[5]);
+        mov64_rm(c, R11, RDX, offsetof(struct obj, slots));                 // L->slots
+        shift64_i(c, 5, R10, 1);
+        lea_x(c, R11, R11, R10, 0);
+        mov64_rm(c, R9, R11, 0);                                            // v
+        mov64_ri(c, R8, (uint64_t)JV_HOLE);
+        cmp64_rr(c, R9, R8); jcc(c, CC_E, gm[2]);
+        bind(c, store_l);
+        { extern unsigned long long gl_rip_hits;                            // TEMP probe: inline-hit counter
+          mov64_ri(c, RSI, (uint64_t)(uintptr_t)&gl_rip_hits);
+          alu_mi(c, 0, RSI, 0, 1); }
+        mov64_mr(c, RBX, (int32_t)(8 * (c->nl + (uint32_t)d)), R9);
+        jmp(c, hdone);
+        {   // miss: bump the counter, then the fill+load helper (the value lands in the slot; the
+            // guards hit from the next execution on); it returns 0 only where vm_step must run
+            extern unsigned long long gl_gmiss[8];
+            for (int gi = 0; gi < 7; gi++) {
+                bind(c, gm[gi]);
+                mov64_ri(c, RSI, (uint64_t)(uintptr_t)&gl_gmiss[gi]);
+                alu_mi(c, 0, RSI, 0, 1);
+                jmp(c, gfill);
+            }
+            bind(c, gfill);
+            mov64_rr(c, RDI, RJ);
+            mov64_ri(c, RSI, (uint64_t)(uintptr_t)t);
+            mov_ri(c, RDX, ici);
+            mov_ri(c, RCX, rd32(ip + 1));                                   // the name's const index
+            lea(c, R8, RBX, (int32_t)(8 * (c->nl + (uint32_t)d)));          // the result slot
+            call_c(c, (const void*)jit_gl_get_fill);
+            test_rr(c, RAX, RAX); jcc(c, CC_E, slow);
+            jmp(c, NEXT_L);
+        }
+        bind(c, hdone);
         break;
     }
     case OP_PUT_GLOBAL: case OP_PUT_GLOBAL_STRICT: {
         uint32_t ici = rd16(ip + 5);
         if (!t->ic || ici >= t->nic) goto generic;
-        call_ic_helper(c, (const void*)jit_gl_put, ici, d - 1);
+        mov64_rr(c, RDI, RJ);
+        mov64_ri(c, RSI, (uint64_t)(uintptr_t)t);
+        mov_ri(c, RDX, ici);
+        mov_ri(c, RCX, rd32(ip + 1));                                       // the name's const index
+        lea(c, R8, RBX, (int32_t)(8 * (c->nl + (uint32_t)(d - 1))));        // the value slot
+        call_c(c, (const void*)jit_gl_put_fill);
         test_rr(c, RAX, RAX); jcc(c, CC_E, SLOW());
         break;
     }
@@ -1195,7 +2076,15 @@ static void gen_ins(struct cg* c, uint32_t ord, int d) {
         mov64_rr(c, RSI, RF);
         lea(c, RDX, RBX, (int32_t)(8 * (c->nl + (uint32_t)(d - argc))));
         mov_ri(c, RCX, (uint32_t)argc);
-        call_c(c, op == OP_NEW ? (const void*)jit_new : (const void*)jit_call);
+        if (op != OP_NEW) {
+#if !(defined(KERNEL) && KERNEL)
+            { static int nodir = -1; if (nodir < 0) nodir = getenv("OJS_NO_DIRECT") != 0; if (nodir >= 0) ojs_jit_direct = !nodir; }   // host-only OJS_NO_DIRECT A/B road (read once, before the first direct emission)
+#endif
+            if (ojs_jit_direct) { gen_call_fast(c, ord, d, argc, base); break; }
+            call_c(c, (const void*)jit_call);                             // the C roads (nojitdirect / OJS_NO_DIRECT)
+        } else {
+            call_c(c, (const void*)jit_new);
+        }
         mov64_ri(c, RCX, JV_EXC);
         cmp64_rr(c, RAX, RCX); jcc(c, CC_E, c->L_exc);
         store_slot(c, ST(base), RAX);
@@ -1214,7 +2103,31 @@ static void gen_ins(struct cg* c, uint32_t ord, int d) {
         mov64_ri(c, RAX, JV_UNDEFINED);
         jmp(c, c->L_epi);
         break;
+    case OP_WITH_GET: case OP_WITH_TYPEOF: case OP_WITH_CALL_THIS: case OP_WITH_DELETE:
+    case OP_WITH_PUT: case OP_WITH_REF: case OP_WITH_LOAD: case OP_WITH_SET: {
+        // with-chain lookup: the walk decides at run time whether to take the AW jump; run exactly this
+        // one instruction in the interpreter (vm_step) and continue wherever it says (a jump target has
+        // its own native entry — the analysis seeded every reachable instruction)
+        set_frame_pc(c, t->code + c->an.ord_pc[ord]);
+        set_frame_sp(c, d);
+        mov64_rr(c, RDI, RJ);
+        mov64_rr(c, RSI, RF);
+        lea_rip(c, RDX, ord + 1);
+        mov64_ri(c, RCX, (uint64_t)(uintptr_t)(t->code + c->an.ord_pc[ord + 1]));
+        lea(c, R8, RSP, 0);
+        mov_ri(c, R9, 0);
+        call_c(c, (const void*)jit_step);
+        test64_rr(c, RAX, RAX);
+        jcc(c, CC_E, c->L_exc);
+        jmp_r(c, RAX);
+        break;
+    }
     default: generic:
+#ifndef KERNEL
+        { static int first = 1;
+          if (first) { first = 0; fprintf(stderr, "[jitdbg] stepped op %s\n", op_name(op)); }
+          else if (op == OP_LT || op == OP_BITNOT || op == OP_GE || op == OP_LE || op == OP_GT) fprintf(stderr, "[jitdbg] stepped op %s\n", op_name(op)); }
+#endif
         c->nnative--; c->nstepped++;
         gen_step(c, ord, d);
         break;
@@ -1251,7 +2164,39 @@ static int jit_compile_(ojs* J, struct ftempl* t) {
     c.t = t;
     c.nl = t->nlocals;
     if (!t->ic && t->nic) ic_entry(J, t, 0);        // the compiled code addresses the cache entries directly
-    if (jan_run(t, &c.an) < 0) { ojs_jit_stats.rejected++; return -1; }
+    if (jan_run(t, &c.an) < 0) {
+        ojs_jit_stats.rejected++;
+#if defined(KERNEL) && KERNEL
+        if (ojs_kernel_probe_on()) {   // TEMP probe: name the refusal (the challenge's 2 MB script has functions the JIT won't take)
+            extern int serial_printf(const char* fmt, ...);
+            char nm[32]; uint32_t ln = t->name ? str_len(t->name) : 0, k = 0;
+            for (; k < ln && k < sizeof nm - 1; k++) nm[k] = (char)str_at(t->name, (int)k);
+            nm[k] = 0;
+            serial_printf("[jitrefuse] jan name=%s code_len=%u nlocals=%u nparams=%u flags=%x hot=%u nupvals=%u nexc=%u nic=%u\n",
+                          nm, t->code_len, t->nlocals, t->nparams, t->flags, t->hot, t->nupvals, t->nexc, t->nic);
+        }
+#endif
+        return -1;
+    }
+    if (c.an.maxdepth + 4 > (int32_t)t->stack_size) {
+        // jit_fix_stack (birth) already grew stack_size to the analysis reach; landing here means the
+        // birth analysis was skipped or failed (transient oom), so growing it now would under-size
+        // frames that are already live (jit_osr / the vm_run native entry reuse the frame's block).
+        jan_free(&c.an); c.an.ni = 0;
+        ojs_jit_stats.rejected++;
+#if defined(KERNEL) && KERNEL
+        if (ojs_kernel_probe_on()) {   // TEMP probe: name the refusal (the challenge's 2 MB script has functions the JIT won't take)
+            extern int serial_printf(const char* fmt, ...);
+            char nm[32]; uint32_t ln = t->name ? str_len(t->name) : 0, k = 0;
+            for (; k < ln && k < sizeof nm - 1; k++) nm[k] = (char)str_at(t->name, (int)k);
+            nm[k] = 0;
+            serial_printf("[jitrefuse] jan why=late-depth name=%s code_len=%u reach=%d stack=%u at pc=%u op=%s from pc=%u op=%s kind=%u\n",
+                          nm, t->code_len, c.an.maxdepth, t->stack_size, c.an.maxpc, op_name(t->code[c.an.maxpc]),
+                          c.an.maxfrom, op_name(t->code[c.an.maxfrom]), c.an.maxkind);
+        }
+#endif
+        return -1;
+    }
     uint32_t ni = c.an.ni;
     int ok = 0;
     // labels 0..ni = instruction starts (ni = end of code), then auxiliary ones
@@ -1259,18 +2204,27 @@ static int jit_compile_(ojs* J, struct ftempl* t) {
     c.L_epi = ni + 1;
     c.L_fin = ni + 2;
     c.L_exc = ni + 3;
-    c.skind = (uint8_t*)ojs_sys_malloc(ni + 1);
-    c.stub = (uint32_t*)ojs_sys_malloc((ni + 1) * sizeof(uint32_t));
-    c.stub_list = (uint32_t*)ojs_sys_malloc((ni + 1) * sizeof(uint32_t));
+    c.skind = (uint8_t*)ojs_dbg_malloc(ni + 1, "c.skind");
+    c.stub = (uint32_t*)ojs_dbg_malloc((ni + 1) * sizeof(uint32_t), "c.stub");
+    c.stub_list = (uint32_t*)ojs_dbg_malloc((ni + 1) * sizeof(uint32_t), "c.stub_list");
     if (c.fail || !c.stub || !c.stub_list || !c.skind) goto out;
     memset(c.stub, 0, (ni + 1) * sizeof(uint32_t));
     memset(c.skind, 0, ni + 1);
 
     // prologue, entered as jv entry(J = rdi, f = rsi, target = rdx): saves what the compiled code keeps in callee-saved registers. On entry
-    // rsp = 8 mod 16; four pushes and 24 bytes make it 0.
+    // rsp = 8 mod 16; five pushes and 32 bytes make it 0. R14 is saved because gen_call_fast keeps
+    // the call result in it (and returns without restoring): the C callers keep live pointers in R14
+    // across a compiled call - not saving it was the root of the wild-write family (block pointers
+    // arrived as jv values, blocks were freed through them, registry nodes were overwritten).
     push64(&c, RBP); mov64_rr(&c, RBP, RSP);
-    push64(&c, RBX); push64(&c, R12); push64(&c, R13);
-    { em8(&c, 0x48); em8(&c, 0x83); em8(&c, 0xEC); em8(&c, 24); }       // sub rsp, 24
+    push64(&c, RBX); push64(&c, R12); push64(&c, R13); push64(&c, R14);
+    { em8(&c, 0x48); em8(&c, 0x81); em8(&c, 0xEC); em32(&c, 32); }       // sub rsp, 32
+#if defined(KERNEL) && KERNEL
+    {   // TEMP probe: one line per boot proves the fixed prologue is what actually runs
+        static int jpro_once;
+        if (!jpro_once) { jpro_once = 1; extern int serial_printf(const char* fmt, ...); serial_printf("[jpro] prologue saves r14\n"); }
+    }
+#endif
     mov64_rr(&c, RJ, RDI);
     mov64_rr(&c, RF, RSI);
     mov64_rm(&c, RBX, RF, F_OFF(locals));
@@ -1317,8 +2271,8 @@ static int jit_compile_(ojs* J, struct ftempl* t) {
     bind(&c, c.L_fin);
     mov64_rm(&c, RAX, RSP, 0);
     bind(&c, c.L_epi);
-    { em8(&c, 0x48); em8(&c, 0x83); em8(&c, 0xC4); em8(&c, 24); }       // add rsp, 24
-    pop64(&c, R13); pop64(&c, R12); pop64(&c, RBX); pop64(&c, RBP);
+    { em8(&c, 0x48); em8(&c, 0x81); em8(&c, 0xC4); em32(&c, 32); }       // add rsp, 32
+    pop64(&c, R14); pop64(&c, R13); pop64(&c, R12); pop64(&c, RBX); pop64(&c, RBP);
     ret(&c);
     if (c.fail) goto out;
 
@@ -1346,7 +2300,14 @@ static int jit_compile_(ojs* J, struct ftempl* t) {
         jc->mem = mem; jc->pool = pool; jc->size = size; jc->entry = mem; jc->start = mem + c.lab[0];
         jc->n = nmap; jc->pcs = pcs; jc->addr = addr;
         t->jit = jc;
+#if defined(KERNEL) && KERNEL
+        if (ojs_kernel_probe_on()) {   // TEMP probe: the only t->jit write site (a second assignment for one t = the old jitcode leaked; two t's on one jc = double free later)
+            extern int serial_printf(const char* fmt, ...);
+            serial_printf("[jitset] t=%p c=%p pool=%p\n", (void*)t, (void*)jc, (void*)pool);
+        }
+#endif
         t->h.gcflags |= GCF_FINAL;
+        jit_reg_add(jc, t, J);   // TEMP probe: stall-sampler registry
         ojs_jit_stats.compiled++;
         ojs_jit_stats.code_bytes += size;
         ojs_jit_stats.instructions += ni;
@@ -1359,10 +2320,22 @@ static int jit_compile_(ojs* J, struct ftempl* t) {
         ok = 1;
     }
 out:
-    ojs_sys_free(c.b); ojs_sys_free(c.lab); ojs_sys_free(c.rel);
-    ojs_sys_free(c.stub); ojs_sys_free(c.stub_list); ojs_sys_free(c.skind);
+    ojs_dbg_free(c.b); ojs_dbg_free(c.lab); ojs_dbg_free(c.rel);
+    ojs_dbg_free(c.stub); ojs_dbg_free(c.stub_list); ojs_dbg_free(c.skind);
     jan_free(&c.an);
-    if (!ok) { ojs_jit_stats.rejected++; return -1; }
+    if (!ok) {
+        ojs_jit_stats.rejected++;
+#if defined(KERNEL) && KERNEL
+        if (ojs_kernel_probe_on()) {   // TEMP probe: emission failure (c.fail carries no reason; the shape narrows it)
+            extern int serial_printf(const char* fmt, ...);
+            char nm[32]; uint32_t ln = t->name ? str_len(t->name) : 0, k = 0;
+            for (; k < ln && k < sizeof nm - 1; k++) nm[k] = (char)str_at(t->name, (int)k);
+            nm[k] = 0;
+            serial_printf("[jitrefuse] emit name=%s code_len=%u nlocals=%u ops=%u\n", nm, t->code_len, t->nlocals, ni);
+        }
+#endif
+        return -1;
+    }
     return 0;
 }
 
@@ -1406,12 +2379,37 @@ static jv jit_run_frame(ojs* J, struct ojs_frame* f) {
 
 // Compiled code asks for one instruction to be run by the interpreter (mode 1: unwind an exception first). Returns the native address to
 // continue at, or 0 when the function is over (*res = its result, JV_EXC for an exception nobody catches).
+unsigned long long step_count[256];          // dynamic count of interpreter-stepped instructions (kernel: reported via the 30 s [jit30s] line)
+unsigned long long jit_thrown;               // TEMP probe: JIT->interpreter exception unwinds (mode 1)
 #if !(defined(KERNEL) && KERNEL)
-static unsigned long long step_count[256];
+static unsigned long long tagdbg_n;
 #endif
 void* jit_step(ojs* J, struct ojs_frame* f, void* resume, const uint8_t* resume_pc, jv* res, int mode) {
+    if (!mode) step_count[*f->pc]++; else { step_count[0]++; jit_thrown++; }
 #if !(defined(KERNEL) && KERNEL)
-    if (!mode) step_count[*f->pc]++; else step_count[0]++;
+    {   // TEMP probe: sample which templates step and at what opcode
+        static unsigned long long stepdbg_n;
+        static const struct ftempl* last_t; static const char* last_nm = 0; static unsigned opx_last;
+        if (f->t != last_t || opx_last != (unsigned)*f->pc) {
+            last_t = f->t; opx_last = (unsigned)*f->pc;
+            char nm[64]; size_t k = 0;
+            while (last_t->name && k < str_len(last_t->name) && k < sizeof nm - 1) nm[k] = (char)str_at(last_t->name, k++);
+            nm[k] = 0; last_nm = ojs_sys_malloc(k + 1); if (last_nm) strcpy(last_nm, nm);   // leak, probe only
+        }
+        if (++stepdbg_n % 1000000 == 0)
+            fprintf(stderr, "[stepdbg] n=%llu t=%p %s op=%s\n", stepdbg_n, (const void*)last_t, last_nm ? last_nm : "?", op_name(opx_last));
+    }
+#endif
+#if !(defined(KERNEL) && KERNEL)
+    { unsigned opx = *f->pc;
+      int is_un = (opx == OP_BITNOT || opx == OP_NEG || opx == OP_NOT || opx == OP_TO_NUMERIC || opx == OP_PLUS);
+      if (opx == OP_LT || opx == OP_LE || opx == OP_GE || opx == OP_GT || opx == OP_EQ || opx == OP_NE || opx == OP_GET_ELEM || is_un) {
+          if (tagdbg_n++ % 200000 == 0) {
+              jv a = f->sp[-2], b = f->sp[-1];
+              fprintf(stderr, "[jitstep] op=%s a=%016llx b=%016llx\n", op_name(opx), (unsigned long long)a, (unsigned long long)b);
+          }
+      }
+    }
 #endif
     int r = vm_step(J, f, res, mode);
     if (r) return 0;
@@ -1424,12 +2422,21 @@ void* jit_step(ojs* J, struct ojs_frame* f, void* resume, const uint8_t* resume_
 }
 
 #if !(defined(KERNEL) && KERNEL)
+void jit_reg_dump(void) {                       // TEMP probe: which functions are compiled
+    for (struct jreg* r = jit_reg_head; r; r = r->next) fprintf(stderr, "[jitreg] %s code=%u\n", r->name, (unsigned)r->c->n);
+}
 __attribute__((destructor)) static void jit_stats_dump(void) {
     if (!getenv("OJS_JIT_STATS")) return;
     { unsigned long long tot = 0; for (int i = 0; i < 256; i++) tot += step_count[i];
       fprintf(stderr, "[jit] %llu steps through the interpreter\n", tot);
       for (int r = 0; r < 25; r++) { int b = -1; for (int i = 0; i < 256; i++) if (step_count[i] && (b < 0 || step_count[i] > step_count[b])) b = i;
         if (b < 0) break; fprintf(stderr, "[jit]   %-18s %llu\n", b == 0 ? "(call exception)" : op_name(b), step_count[b]); step_count[b] = 0; } }
+    { extern unsigned gl_miss[6];   // TEMP probe (vm_helpers.c)
+      extern unsigned gl_site[3];
+      jit_reg_dump();
+      fprintf(stderr, "[jit] glmiss noic=%u noshape=%u lexkey=%u hole=%u auxchg=%u keyacc=%u | sites noic=%u nofill=%u inlined=%u rip=%llu\n",
+              gl_miss[0], gl_miss[1], gl_miss[2], gl_miss[3], gl_miss[4], gl_miss[5], gl_site[0], gl_site[1], gl_site[2], gl_rip_hits);
+      { extern unsigned long long gl_gmiss[8]; fprintf(stderr, "[jit] ggmiss holder=%lu shape=%lu lex=%lu aux=%lu range=%lu key=%lu acc=%lu x=%lu\n", gl_gmiss[0], gl_gmiss[1], gl_gmiss[2], gl_gmiss[3], gl_gmiss[4], gl_gmiss[5], gl_gmiss[6], gl_gmiss[7]); } }
     fprintf(stderr, "[jit] compiled %u in %.0f ms, rejected %u, %llu bytes of code, %llu instructions (%llu native, %llu via the interpreter)\n",
             ojs_jit_stats.compiled, jit_ms, ojs_jit_stats.rejected, (unsigned long long)ojs_jit_stats.code_bytes,
             (unsigned long long)ojs_jit_stats.instructions, (unsigned long long)ojs_jit_stats.native, (unsigned long long)ojs_jit_stats.stepped);
@@ -1470,10 +2477,33 @@ static void jit_check_depth(struct ftempl* t, uint32_t pc_off, int depth) {
 
 // shell command `jit`: the mode and what has been compiled
 void ojs_jit_set_mode(int m) { ojs_jit_mode = m; }
+extern unsigned long long step_count[256];
 void ojs_jit_report(char* buf, int cap) {
-    ojs_snprintf(buf, cap, "JIT %s: %u functions compiled (%u refused), %u KB of code, %u instructions, %u translated, %u run by the interpreter; threshold %u\n",
+    int rc = 0;
+    for (struct jreg* r = jit_reg_head; r; r = r->next) rc++;   // TEMP probe: live registry entries
+    ojs_snprintf(buf, cap, "JIT %s: %u functions compiled (%u refused), %u KB of code, %u instructions, %u translated, %u run by the interpreter; threshold %u; reg=%d",
                  ojs_jit_mode == 0 ? "off" : ojs_jit_mode == 1 ? "on" : "eager", ojs_jit_stats.compiled, ojs_jit_stats.rejected,
                  (unsigned)(ojs_jit_stats.code_bytes >> 10), (unsigned)ojs_jit_stats.instructions, (unsigned)ojs_jit_stats.native,
-                 (unsigned)ojs_jit_stats.stepped, ojs_jit_threshold);
+                 (unsigned)ojs_jit_stats.stepped, ojs_jit_threshold, rc);
+}
+void ojs_jit_top_stepped(char* buf, int cap) {          // TEMP kernel probe: the opcodes that burn interpreter time
+    unsigned long long tot = 0;
+    int b = -1, b2 = -1, b3 = -1;
+    for (int i = 0; i < 256; i++) {
+        tot += step_count[i];
+        if (!step_count[i]) continue;
+        if (b < 0 || step_count[i] > step_count[b]) { b3 = b2; b2 = b; b = i; }
+        else if (b2 < 0 || step_count[i] > step_count[b2]) { b3 = b2; b2 = i; }
+        else if (b3 < 0 || step_count[i] > step_count[b3]) b3 = i;
+    }
+    const char* names[3]; unsigned long long vals[3];
+    const char* nm[3] = { b < 0 ? "-" : (b == 0 ? "(exc)" : op_name(b)), b2 < 0 ? "-" : (b2 == 0 ? "(exc)" : op_name(b2)), b3 < 0 ? "-" : (b3 == 0 ? "(exc)" : op_name(b3)) };
+    {   // TEMP probe: JIT exception-unwind count since the last report
+        extern unsigned long long jit_thrown;
+        ojs_snprintf(buf + strlen(buf), cap - strlen(buf), " | jitThrows %llu", jit_thrown);
+        jit_thrown = 0;
+    }
+    unsigned long long vl[3] = { b < 0 ? 0 : step_count[b], b2 < 0 ? 0 : step_count[b2], b3 < 0 ? 0 : step_count[b3] };
+    ojs_snprintf(buf, cap, "steps %llu: %s %llu, %s %llu, %s %llu", tot, nm[0], vl[0], nm[1], vl[1], nm[2], vl[2]);
 }
 void ojs_jit_set_threshold(uint32_t n) { ojs_jit_threshold = n; }

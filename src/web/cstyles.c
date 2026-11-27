@@ -70,6 +70,124 @@ static int hebrew_fmt(int v, char* out) {
     return o;
 }
 
+// ---- complex CJK (css-counter-styles-3 #complex-cjk) -----------------------
+
+static const char* cjk_sym(int i, int32_t v) {
+    for (int k = 0; k < cs_tab[i].nadd; k++) {
+        int32_t w; const char* s = cs_addsym(i, k, &w);
+        if (w == v) return s;
+    }
+    return 0;
+}
+
+static void cjk_put(const char* s, char* out, int* o, int cap) {
+    while (*s && *o < cap) out[(*o)++] = *s++;
+}
+
+// One 4-digit group (1..9999): digit + place per position. formal: every
+// nonzero digit emits digit+place; informal japanese/korean drop 一 before
+// 千/百/十; informal chinese drops 一 only before 十. chinese inserts a single
+// 零 for each run of zeros followed by a nonzero digit.
+static int cjk_group(int i, int g, int formal, int chinese, char* out, int cap, int base) {
+    static const int32_t PW[3] = { 1000, 100, 10 };
+    int o = base, pending_zero = 0, started = 0;
+    for (int pi = 0; pi < 3; pi++) {
+        int d = (g / PW[pi]) % 10;
+        if (!d) { if (started) pending_zero = 1; continue; }
+        if (chinese && pending_zero) cjk_put(cjk_sym(i, 0), out, &o, cap);
+        const char* place = cjk_sym(i, PW[pi]);
+        if (!place) continue;
+        if (d == 1 && (!formal && (!chinese || PW[pi] == 10))) cjk_put(place, out, &o, cap);
+        else { cjk_put(cjk_sym(i, d), out, &o, cap); cjk_put(place, out, &o, cap); }
+        started = 1;
+        pending_zero = 0;
+    }
+    int d = g % 10;
+    if (d) {
+        if (chinese && pending_zero) cjk_put(cjk_sym(i, 0), out, &o, cap);
+        cjk_put(cjk_sym(i, d), out, &o, cap);
+    }
+    return o;
+}
+
+static int cjk_fmt(int i, int value, char* out, int cap) {
+    const char* name = cs_tab[i].name;
+    int formal = strstr(name, "-formal") != 0;
+    int korean = strncmp(name, "korean", 6) == 0;
+    int chinese = strstr(name, "chinese") != 0;
+    int drop_wan_one = !formal && korean;          // korean-hanja-informal: 萬, not 一萬
+    int sp = korean;                               // a space separates groups in the korean styles
+    int o = 0;
+    if (value == 0) {
+        const char* z = cjk_sym(i, 0);
+        if (!z) return 0;
+        cjk_put(z, out, &o, cap);
+        return o;
+    }
+    if (value < 0) {
+        // per-style negative prefix (spec descriptors): マイナス / 마이너스 / 負·负
+        char core[64];
+        int n = cjk_fmt(i, value < -1000000000 ? 0 : -value, core, (int)sizeof core);
+        if (!n) return 0;
+        const char* neg = chinese ? (name[0] == 's' ? "\xE8\xB4\x9F" : "\xE8\xB2\xA0")   // 负 / 負
+                          : korean ? "\xEB\xA7\x88\xEC\x9D\xB4\xEB\x84\xA4\xEC\x8A\xA4 "      // 마이너스 + space
+                                   : "\xE3\x83\x9E\xE3\x82\xA4\xE3\x83\x8A\xE3\x82\xB9";   // マイナス
+        if (o >= cap) return 0;
+        cjk_put(neg, out, &o, cap);
+        for (int k = 0; k < n && o < cap; k++) out[o++] = core[k];
+        return o;
+    }
+    if (value >= 10000000000000000LL) {
+        // beyond the group algorithm: plain CJK digit rendering (一二三... with 〇 zeros)
+        char tmp[24]; int t = 0; long long v = value;
+        while (v && t < 22) { tmp[t++] = (char)('0' + (v % 10)); v /= 10; }
+        while (t) {
+            int d = tmp[--t] - '0';
+            const char* s = d ? "\xE4\xB8\x80\xE4\xBA\x8C\xE4\xB8\x89\xE5\x9B\x9B\xE4\xBA\x94\xE5\x85\xAD\xE4\xB8\x83\xE5\x85\xAB\xE4\xB9\x9D" + (d - 1) * 3 : "\xE3\x80\x87";
+            char one[4]; memcpy(one, s, 3); one[3] = 0;
+            cjk_put(one, out, &o, cap);
+        }
+        return o;
+    }
+    const char* wan = cjk_sym(i, 10000);
+    // japanese-formal's marker is 萬 per the refs (its table entry is 万)
+    if (formal && !korean && !chinese) wan = "\xE8\x90\xAC";
+    const char* m8 = korean ? "\xEC\x96\xB5" : "\xE5\x84\x84";      // 억 / 億
+    const char* m12 = korean ? "\xEC\xA1\xB0" : "\xE5\x85\x86";     // 조 / 兆
+    long long v = value;
+    int g12 = (int)(v / 1000000000000LL); v -= (long long)g12 * 1000000000000LL;
+    int g8 = (int)(v / 100000000LL); v -= (long long)g8 * 100000000LL;
+    int g4 = (int)(v / 10000LL); v -= (long long)g4 * 10000LL;
+    int g0 = (int)v;
+    int started = 0;
+    struct { int g; const char* m; int base; } GR[4] = {
+        { g12, m12, 12 }, { g8, m8, 8 }, { g4, wan, 4 }, { g0, 0, 0 },
+    };
+    int last_pos = -1;       // position of the last emitted digit/marker (0..15)
+    for (int gi = 0; gi < 4; gi++) {
+        int g = GR[gi].g;
+        if (!g) continue;
+        int msd = g >= 1000 ? 3 : g >= 100 ? 2 : g >= 10 ? 1 : 0;
+        if (sp && started) cjk_put(" ", out, &o, cap);
+        if (GR[gi].m) {
+            // chinese: one 零 for the run of skipped digit positions before this group
+            if (chinese && started && GR[gi].base + msd < last_pos - 1)
+                cjk_put(cjk_sym(i, 0), out, &o, cap);
+            if (!(GR[gi].base == 4 && drop_wan_one && g == 1))
+                o = cjk_group(i, g, formal, chinese, out, cap, o);
+            cjk_put(GR[gi].m, out, &o, cap);
+            last_pos = GR[gi].base;
+        } else {
+            if (chinese && started && msd < last_pos - 1)
+                cjk_put(cjk_sym(i, 0), out, &o, cap);
+            o = cjk_group(i, g, formal, chinese, out, cap, o);
+            last_pos = msd;
+        }
+        started = 1;
+    }
+    return o;
+}
+
 // ethiopic-numeric: 2-digit groups, separators ፻ (x100) and ፼ (x10000)
 static int ethiopic_fmt(int v, char* out) {
     static const char* ONES[] = { 0, "\xE1\x8D\xA9", "\xE1\x8D\xAA", "\xE1\x8D\xAB", "\xE1\x8D\xAC", "\xE1\x8D\xAD",
@@ -95,6 +213,11 @@ static int ethiopic_fmt(int v, char* out) {
         }
     }
     return o;
+}
+
+const char* cstyle_name(int idx) {
+    if (idx < 0 || idx >= CS_N) return "";
+    return cs_tab[idx].name;
 }
 
 int cstyle_format(int i, int value, char* out) {
@@ -171,34 +294,9 @@ int cstyle_format(int i, int value, char* out) {
     case CS_HEBREW:
         o = hebrew_fmt(value, out);
         break;
-    case CS_CJK: {
-        // the complex CJK systems: digit + power per position, a single zero
-        // for consecutive zeros, and 一 is omitted before a power
-        if (value < 0 || value > 99999999) return 0;
-        int32_t pw[5] = { 10000, 1000, 100, 10, 1 };
-        int started = 0, zero_pending = 0;
-        for (int pi = 0; pi < 5; pi++) {
-            int d = (value / pw[pi]) % 10;
-            if (d == 0) {
-                if (started) zero_pending = 1;
-                continue;
-            }
-            for (int k = 0; k < cs_tab[i].nadd && o < cap; k++) {
-                int32_t v; const char* s = cs_addsym(i, k, &v);
-                if (v == d && !(d == 1 && pw[pi] != 1)) while (*s && o < cap) out[o++] = *s++;
-            }
-            if (pw[pi] != 1) {
-                for (int k = 0; k < cs_tab[i].nadd && o < cap; k++) {
-                    int32_t v; const char* s = cs_addsym(i, k, &v);
-                    if (v == pw[pi]) while (*s && o < cap) out[o++] = *s++;
-                }
-            }
-            started = 1;
-            zero_pending = 0;
-        }
-        if (!started && zero_pending) { }
+    case CS_CJK:
+        o = cjk_fmt(i, value, out, cap);
         break;
-    }
     case CS_ETHIOPIC:
         o = ethiopic_fmt(value, out);
         break;
@@ -474,17 +572,23 @@ int cstyle_dyn_format(const struct cstyle_dyn* d, int value, char* out, int cap,
             return cstyle_dyn_format(bd, value, out, cap, rctx, resolve, depth + 1);
     }
     struct csacc a;
+    int standalone = 0;
     // "decimal" is not in the predefined table: synthesize it
     int is_dec = (!bd && bi < 0 && d->system == CS_DYN_EXTENDS &&
                   d->extends_nm && !strcmp(d->extends_nm, "decimal"));
-    if (!bd && bi < 0 && !is_dec) return 0;
-    if (bd) acc_of_dyn(&a, bd);
+    if (!bd && bi < 0 && !is_dec) {
+        // standalone @counter-style: format from its own system/symbols
+        if (d->system == CS_DYN_EXTENDS) return 0;
+        standalone = 1;
+        acc_of_dyn(&a, d);
+    }
+    else if (bd) acc_of_dyn(&a, bd);
     else if (bi >= 0) { acc_of_static(&a, bi); a.c = &bi; }   // bi lives through the call
     else if (is_dec) { acc_dec(&a); }
     else acc_of_dyn(&a, d);
 
     struct csmerge m;
-    if (is_dec || bd || bi >= 0) {
+    if (!standalone && (is_dec || bd || bi >= 0)) {
         m.d = d;
         m.b = &a;
         if (d->nsym && a.system != CS_ADDITIVE) { a.symk = acc_msym; a.nsym = d->nsym; a.c = &m; }

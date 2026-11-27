@@ -29,6 +29,35 @@ FONT wfd_mono_b,  "fonts/NotoSansMono-Bold.ttf"
 FONT wfd_sym,     "fonts/DejaVuSans-Symbols.ttf"
 FONT wfd_cjk,     "fonts/NotoSansCJK-Regular.ttf"
 
+; Script faces (tools/subset_scripts.sh): one face per major script so every
+; language renders. Indices must match the F_SC0.. enum in font.c.
+FONT wfd_sc_arabic,      "fonts/Arabic.ttf"
+FONT wfd_sc_hebrew,      "fonts/Hebrew.ttf"
+FONT wfd_sc_thai,        "fonts/Thai.ttf"
+FONT wfd_sc_lao,         "fonts/Lao.ttf"
+FONT wfd_sc_deva,        "fonts/Devanagari.ttf"
+FONT wfd_sc_bengali,     "fonts/Bengali.ttf"
+FONT wfd_sc_gurmukhi,    "fonts/Gurmukhi.ttf"
+FONT wfd_sc_gujarati,    "fonts/Gujarati.ttf"
+FONT wfd_sc_oriya,       "fonts/Oriya.ttf"
+FONT wfd_sc_tamil,       "fonts/Tamil.ttf"
+FONT wfd_sc_telugu,      "fonts/Telugu.ttf"
+FONT wfd_sc_kannada,     "fonts/Kannada.ttf"
+FONT wfd_sc_malayalam,   "fonts/Malayalam.ttf"
+FONT wfd_sc_sinhala,     "fonts/Sinhala.ttf"
+FONT wfd_sc_syriac,      "fonts/Syriac.ttf"
+FONT wfd_sc_thaana,      "fonts/Thaana.ttf"
+FONT wfd_sc_nko,         "fonts/NKo.ttf"
+FONT wfd_sc_ethiopic,    "fonts/Ethiopic.ttf"
+FONT wfd_sc_myanmar,     "fonts/Myanmar.ttf"
+FONT wfd_sc_khmer,       "fonts/Khmer.ttf"
+FONT wfd_sc_tibetan,     "fonts/Tibetan.ttf"
+FONT wfd_sc_mongolian,   "fonts/Mongolian.ttf"
+FONT wfd_sc_tifinagh,    "fonts/Tifinagh.ttf"
+FONT wfd_sc_vai,         "fonts/Vai.ttf"
+FONT wfd_sc_cherokee,    "fonts/Cherokee.ttf"
+FONT wfd_sc_georgianm,   "fonts/GeorgianMt.ttf"
+
 ; Must stay the LAST section (AGENTS.md: .note.GNU-stack swallows code after it)
 %ifnidn __OUTPUT_FORMAT__,win32
 section .note.GNU-stack noalloc noexec nowrite progbits

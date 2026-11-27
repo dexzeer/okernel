@@ -21,6 +21,8 @@ static int di_add(struct wlayout* L, int kind, int32_t x, int32_t y, int32_t w, 
         y = w_muldiv(y, L->psy, 65536) + L->poff_y;
         w = w_muldiv(w, L->psx, 65536);
         h = w_muldiv(h, L->psy, 65536);
+        if (w < 0) { x += w; w = -w; }      // a mirrored scale (180deg rotations) inverts the rect
+        if (h < 0) { y += h; h = -h; }
     }
     d->x = x; d->y = y; d->w = w; d->h = h;
     d->color = color;
@@ -288,7 +290,7 @@ static void emit_bg_border(struct wlayout* L, int bi) {
             sh->blur = s->shadow_blur; sh->spread = s->shadow_spread;
             sh->ox = s->shadow_x; sh->oy = s->shadow_y;
             for (int i = 0; i < 4; i++) sh->r[i] = r[i];
-            int k = di_add(L, DI_SHADOW, x, y, w, h, with_alpha(L, s->shadow_color));
+            int k = di_add(L, DI_SHADOW, x, y, w, h, s->shadow_color);
             if (k >= 0) L->di[k].ref = L->ndsh++;
         }
     }
@@ -313,12 +315,51 @@ static void emit_bg_border(struct wlayout* L, int bi) {
         ah = W_MAX(root->h, y + h);
     }
     if (!skip_bg && (s->bg_color >> 24)) {
-        int k = di_add(L, DI_RECT, x, y, w, h, with_alpha(L, s->bg_color));
+        int k = di_add(L, DI_RECT, x, y, w, h, s->bg_color);
         if (k >= 0) L->di[k].ref = rref;
     }
     if ((!skip_bg || canvas) && !s->has_mask && s->bg_grad >= 0) {
-        int k = di_add(L, DI_GRAD, ax, ay, aw, ah, 0xFF000000);
-        if (k >= 0) { L->di[k].a = s->bg_grad; L->di[k].ref = canvas ? -1 : rref; }
+        // honor background-size tiling for gradients (bg-position/repeat): each
+        // tile is its own gradient with the tile's geometry
+        int32_t tw = aw, th = ah;
+        if (s->bg_size_kind == BGS_LEN) {
+            if (s->bg_size[0].t == WL_LEN) tw = wl_resolve(s->bg_size[0], aw, 0);
+            if (s->bg_size[1].t == WL_LEN) th = wl_resolve(s->bg_size[1], ah, 0);
+        }
+        if (tw > 0 && th > 0 && (tw < aw || th < ah)) {
+            int rxm = s->bg_repeat & 3, rym = (s->bg_repeat >> 2) & 3;
+            int32_t ox = ax + wl_resolve(s->bg_pos[0], aw - tw, 0);
+            int32_t oy = ay + wl_resolve(s->bg_pos[1], ah - th, 0);
+            int32_t stx = tw, sty = th;
+            int repx = rxm != BGR_NO_REPEAT, repy = rym != BGR_NO_REPEAT;
+            if (rxm == BGR_SPACE) {
+                int32_t n = aw / tw;
+                if (n == 0) ; else if (n == 1) repx = 0;
+                else { stx = tw + (aw - n * tw) / (n - 1); ox = ax; }
+            }
+            if (rym == BGR_SPACE) {
+                int32_t n = ah / th;
+                if (n == 0) ; else if (n == 1) repy = 0;
+                else { sty = th + (ah - n * th) / (n - 1); oy = ay; }
+            }
+            // align the tile grid to cover the whole painting area
+            int32_t bx = ox - ((ox - ax + (stx > 0 ? stx : 1) - 1) / (stx > 0 ? stx : 1)) * stx;
+            int32_t by = oy - ((oy - ay + (sty > 0 ? sty : 1) - 1) / (sty > 0 ? sty : 1)) * sty;
+            for (int32_t ty = by; ty < ay + ah; ty += repy ? sty : (ty < oy ? sty : 0x7FFFFFF)) {
+                if (ty + th <= ay || ty >= ay + ah) break;
+                for (int32_t tx = bx; tx < ax + aw; tx += repx ? stx : (tx < ox ? stx : 0x7FFFFFF)) {
+                    if (tx + tw <= ax || tx >= ax + aw) break;
+                    int k = di_add(L, DI_GRAD, tx, ty, tw, th, 0xFF000000);
+                    if (k < 0) break;
+                    L->di[k].a = s->bg_grad; L->di[k].ref = canvas ? -1 : rref;
+                    if (!repx) break;
+                }
+                if (!repy) break;
+            }
+        } else {
+            int k = di_add(L, DI_GRAD, ax, ay, aw, ah, 0xFF000000);
+            if (k >= 0) { L->di[k].a = s->bg_grad; L->di[k].ref = canvas ? -1 : rref; }
+        }
     }
     if (s->bg_image && !s->has_mask && L->imgs && L->imgs->for_url) {
         int iw = 0, ih = 0;
@@ -406,9 +447,12 @@ static void emit_bg_border(struct wlayout* L, int bi) {
             L->capbord = nc;
         }
         struct dborder* d = &L->bord[L->nbord];
+        int32_t aang = 0, ady = 0, aal = 255;
+        css_anim_get(L->ss, b->node, &aang, &ady, &aal);
+        d->arc_shift = aang;
         for (int i = 0; i < 4; i++) {
             d->w[i] = b->b[i];
-            d->c[i] = with_alpha(L, s->bc[i]);
+            d->c[i] = s->bc[i];
             d->s[i] = s->bs[i];
             d->r[i] = r[i];
         }
@@ -422,6 +466,7 @@ static void emit_bg_border(struct wlayout* L, int bi) {
 static void emit_text(struct wlayout* L, const struct wstyle* s, int32_t x, int32_t base, uint32_t t0,
                       uint32_t tl, int32_t width, int32_t word_extra) {
     if (!tl || s->visibility) return;
+    if (s->font_size <= 0) return;   // font-size 0 paints no glyphs (lb_font would raster a 1px ghost strip)
     if (L->ndtx >= L->capdtx) {
         int nc = L->capdtx ? L->capdtx * 2 : 1024;
         struct dtext* n = (struct dtext*)w_realloc(L->dtx, nc * sizeof(struct dtext));
@@ -430,6 +475,7 @@ static void emit_text(struct wlayout* L, const struct wstyle* s, int32_t x, int3
         L->capdtx = nc;
     }
     struct dtext* t = &L->dtx[L->ndtx];
+    memset(t, 0, sizeof *t);   // vrot/vcw/vmode etc. must start clean: the slot may be fresh realloc garbage
     struct wfont f;
     lb_font(s, &f);
     if (L->psx != 65536 || L->psy != 65536) {
@@ -442,13 +488,13 @@ static void emit_text(struct wlayout* L, const struct wstyle* s, int32_t x, int3
     t->webfont = f.webfont;
     t->deco = s->deco_line | s->deco_inh;
     t->deco_style = s->deco_style;
-    t->deco_color = with_alpha(L, s->deco_line ? s->deco_color : s->deco_inh_color);
+    t->deco_color = s->deco_line ? s->deco_color : s->deco_inh_color;
     t->letter_sp = w_muldiv(s->letter_spacing, (L->psx + L->psy) >> 1, 65536);
     t->word_sp = w_muldiv(s->word_spacing + word_extra, (L->psx + L->psy) >> 1, 65536);
     t->width = w_muldiv(width, (L->psx + L->psy) >> 1, 65536);
     struct wfmetrics m;
     wfont_metrics(&f, &m);
-    int k = di_add(L, DI_TEXT, x, base - m.ascent, width, m.ascent + m.descent, with_alpha(L, s->color));
+    int k = di_add(L, DI_TEXT, x, base - m.ascent, width, m.ascent + m.descent, s->color);
     if (k >= 0) { L->di[k].ref = L->ndtx++; L->di[k].a = base; }
 }
 
@@ -482,7 +528,7 @@ static void emit_marks(struct wlayout* L, const struct wstyle* s, int32_t x, int
     if (vert) {
         t->vmode = 1;
         t->vup = (uint8_t)((s->wmode == WM_SLR) != (s->direction_rtl != 0));
-        k = di_add(L, DI_MARKS, x, y, w, h, with_alpha(L, s->color));
+        k = di_add(L, DI_MARKS, x, y, w, h, s->color);
         if (k >= 0) { L->di[k].ref = L->ndtx++; L->di[k].a = 0; }
         return;
     }
@@ -490,7 +536,7 @@ static void emit_marks(struct wlayout* L, const struct wstyle* s, int32_t x, int
     f50.px = (uint16_t)(f.px / 2);
     struct wfmetrics m;
     wfont_metrics(&f50, &m);
-    k = di_add(L, DI_MARKS, x, base - m.ascent, w, m.ascent + m.descent, with_alpha(L, s->color));
+    k = di_add(L, DI_MARKS, x, base - m.ascent, w, m.ascent + m.descent, s->color);
     if (k >= 0) { L->di[k].ref = L->ndtx++; L->di[k].a = base; }
 }
 
@@ -499,18 +545,20 @@ static void emit_marks(struct wlayout* L, const struct wstyle* s, int32_t x, int
 // upright (sideways Latin text is not rotated). Each glyph sits centred in a cell as wide as its inline advance.
 static void emit_text_vert(struct wlayout* L, const struct wstyle* s, int32_t x, int32_t y, int32_t w, int32_t h,
                            uint32_t t0, uint32_t tl) {
-    if (!tl || s->visibility) return;
+    if (!tl || s->visibility || s->font_size <= 0) return;   // font-size 0 paints no glyphs
     struct wfont f;
     lb_font(s, &f);
+    if (L->psx != 65536 || L->psy != 65536) {
+        int32_t px = w_muldiv(f.px, (L->psx + L->psy) >> 1, 65536);
+        if (px > 65535) px = 65535;
+        f.px = (uint16_t)px;
+    }
     struct wfmetrics m;
     wfont_metrics(&f, &m);
-    const char* txt = L->text.p + t0;
-    int32_t total = 0;
-    for (uint32_t i = 0; i < tl;) { uint32_t cp; i += (uint32_t)w_utf8_dec(txt + i, (int)(tl - i), &cp); total += wfont_advance(&f, cp); }
     int up = (s->wmode == WM_SLR) != (s->direction_rtl != 0);       // sideways-lr and rtl run bottom to top (both: top to bottom)
-    (void)total;
     int32_t at = up ? y + h : y;
     int32_t colx = x + (w - (m.ascent + m.descent)) / 2;
+    const char* txt = L->text.p + t0;
     for (uint32_t i = 0; i < tl;) {
         uint32_t cp;
         int n = w_utf8_dec(txt + i, (int)(tl - i), &cp);
@@ -563,6 +611,7 @@ static void emit_replaced(struct wlayout* L, int bi) {
     if (s->visibility) return;
     switch (b->rk) {
     case RK_IMG: case RK_VIDEO: case RK_CANVAS: case RK_IFRAME: case RK_OBJECT:
+        if (b->node >= 0 && b->rk == RK_IFRAME && b->img >= 0) w_log("[emit] iframe box=%d node=%d at=%d,%d %dx%d img=%d iw=%d ih=%d cw=%d ch=%d vis=%d\n", bi, b->node, cx, cy, cw, ch, b->img, b->iw >> 6, b->ih >> 6, cw >> 6, ch >> 6, s->visibility);
         if (b->img >= 0 && b->iw > 0 && b->ih > 0 && cw > 0 && ch > 0) {
             int32_t dx = cx, dy = cy, dw = cw, dh = ch;
             if (s->object_fit == OF_CONTAIN || s->object_fit == OF_COVER || s->object_fit == OF_SCALE_DOWN || s->object_fit == OF_NONE) {
@@ -596,7 +645,7 @@ static void emit_replaced(struct wlayout* L, int bi) {
         }
         break;
     case RK_SVG: {
-        int k = di_add(L, DI_SVG, cx, cy, cw, ch, with_alpha(L, s->color));
+        int k = di_add(L, DI_SVG, cx, cy, cw, ch, s->color);
         if (k >= 0) L->di[k].a = b->node;
         break;
     }
@@ -672,23 +721,23 @@ static void emit_replaced(struct wlayout* L, int bi) {
                 emit_field_line(L, &tmp, &f, val, off, n, tx, base, cw, tw, focused);
                 if (focused && !placeholder && b->rk == RK_INPUT_TEXT) {
                     int32_t caret = tx + tw;
-                    di_add(L, DI_LINE, caret, base - m.ascent, PX(1), m.ascent + m.descent, with_alpha(L, s->color));
+                    di_add(L, DI_LINE, caret, base - m.ascent, PX(1), m.ascent + m.descent, s->color);
                 }
             }
         } else if (focused && b->rk == RK_INPUT_TEXT) {
             int32_t base = cy + (ch - lh) / 2 + (lh - m.ascent - m.descent) / 2 + m.ascent;
-            di_add(L, DI_LINE, cx, base - m.ascent, PX(1), m.ascent + m.descent, with_alpha(L, s->color));
+            di_add(L, DI_LINE, cx, base - m.ascent, PX(1), m.ascent + m.descent, s->color);
         }
         di_add(L, DI_UNCLIP, 0, 0, 0, 0, 0);
         if (b->rk == RK_SELECT) {
-            int k = di_add(L, DI_WIDGET, cx + cw - PX(14), cy, PX(12), ch, with_alpha(L, s->color));
+            int k = di_add(L, DI_WIDGET, cx + cw - PX(14), cy, PX(12), ch, s->color);
             if (k >= 0) L->di[k].a = 3;
         }
         break;
     }
     case RK_CHECKBOX: case RK_RADIO: {
         int checked = wdom_has_attr(L->d, b->node, A_checked);
-        int k = di_add(L, DI_WIDGET, b->ax, b->ay, b->w, b->h, with_alpha(L, 0xFF0075FF));
+        int k = di_add(L, DI_WIDGET, b->ax, b->ay, b->w, b->h, 0xFF0075FF);
         if (k >= 0) { L->di[k].a = b->rk == RK_CHECKBOX ? 1 : 2; L->di[k].b = checked; }
         break;
     }
@@ -785,7 +834,7 @@ static void emit_ifc(struct wlayout* L, int bi, int depth) {
             const struct wstyle* s = fb->pst;
             if (s->visibility || is_layer(L, fr->box)) break;
             int32_t x = ox + fr->x, y = oy + fr->y;
-            if (s->bg_color >> 24) di_add(L, DI_RECT, x, y, fr->w, fr->h, with_alpha(L, s->bg_color));
+            if (s->bg_color >> 24) di_add(L, DI_RECT, x, y, fr->w, fr->h, s->bg_color);
             if (s->bg_grad >= 0) { int k = di_add(L, DI_GRAD, x, y, fr->w, fr->h, 0xFF000000); if (k >= 0) L->di[k].a = s->bg_grad; }
             int32_t bw[4] = { fb->b[0], fr->last ? fb->b[1] : 0, fb->b[2], fr->first ? fb->b[3] : 0 };
             if (s->direction_rtl && s->wmode == WM_HTB) { bw[1] = fr->first ? fb->b[1] : 0; bw[3] = fr->last ? fb->b[3] : 0; }
@@ -802,7 +851,7 @@ static void emit_ifc(struct wlayout* L, int bi, int depth) {
                 struct dborder* d = &L->bord[L->nbord];
                 int32_t r[4];
                 radii_of(fb, r);
-                for (int i = 0; i < 4; i++) { d->w[i] = bw[i]; d->c[i] = with_alpha(L, s->bc[i]); d->s[i] = s->bs[i]; d->r[i] = r[i]; }
+                for (int i = 0; i < 4; i++) { d->w[i] = bw[i]; d->c[i] = s->bc[i]; d->s[i] = s->bs[i]; d->r[i] = r[i]; }
                 int k = di_add(L, DI_BORDER, x, y, fr->w, fr->h, 0);
                 if (k >= 0) L->di[k].ref = L->nbord++;
             }
@@ -864,7 +913,28 @@ static void emit_atomic_or_block(struct wlayout* L, int bi) {
     int32_t saved_pt[4] = { L->poff_x, L->poff_y, L->psx, L->psy };
     if (b->flags & BF_FIXED) L->fixed_ctx = 1;
     if (s && s->opacity < 255) L->alpha = (uint8_t)((L->alpha * s->opacity + 127) / 255);
+    {   // css animation overlay: an animated opacity folds in over the base
+        int32_t aang, ady, aal;
+        if (css_anim_get(L->ss, b->node, &aang, &ady, &aal) && aal < 255)
+            L->alpha = (uint8_t)((L->alpha * aal + 127) / 255);
+    }
     if (L->alpha == 0) { L->alpha = saved_alpha; L->fixed_ctx = saved_fixed; return; }
+    if (s && (b->flags & BF_ABS) && !(s->clip[0] == -1 && s->clip_auto[0] && s->clip_auto[1] && s->clip_auto[2] && s->clip_auto[3])) {
+        // css2.1 clip: rect(t r b l) — offsets from the border-box top-left (top/bottom from
+        // the top edge, right/left from the left edge); only absolutely positioned boxes clip
+        int32_t ct = s->clip_auto[0] ? 0 : s->clip[0];
+        int32_t cr = s->clip_auto[1] ? b->w : s->clip[1];
+        int32_t cb = s->clip_auto[2] ? b->h : s->clip[2];
+        int32_t cl = s->clip_auto[3] ? 0 : s->clip[3];
+        if (cr - cl <= 0 || cb - ct <= 0) {      // empty clip rect: nothing of the box paints
+            L->poff_x = saved_pt[0]; L->poff_y = saved_pt[1]; L->psx = saved_pt[2]; L->psy = saved_pt[3];
+            L->alpha = saved_alpha;
+            L->fixed_ctx = saved_fixed;
+            return;
+        }
+        di_add(L, DI_CLIP, b->ax + cl, b->ay + ct, cr - cl, cb - ct, 0);
+        L->clip_open = 1;
+    } else L->clip_open = 0;
     if (L->rank && bi < L->nrank) L->rank[bi] = ++L->rank_n;       // paint order, for hit testing
     if (s && (s->scale_x != 65536 || s->scale_y != 65536)) {
         // compose this box's scale around its transform-origin into the paint
@@ -913,6 +983,7 @@ static void emit_atomic_or_block(struct wlayout* L, int bi) {
         else emit_flow(L, bi, 0);
         if (clip) di_add(L, DI_UNCLIP, 0, 0, 0, 0, 0);
     }
+    if (L->clip_open) { di_add(L, DI_UNCLIP, 0, 0, 0, 0, 0); L->clip_open = 0; }   // css2.1 clip
     L->poff_x = saved_pt[0]; L->poff_y = saved_pt[1]; L->psx = saved_pt[2]; L->psy = saved_pt[3];
     L->alpha = saved_alpha;
     L->fixed_ctx = saved_fixed;
