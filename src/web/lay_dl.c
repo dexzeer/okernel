@@ -919,6 +919,7 @@ static void emit_atomic_or_block(struct wlayout* L, int bi) {
             L->alpha = (uint8_t)((L->alpha * aal + 127) / 255);
     }
     if (L->alpha == 0) { L->alpha = saved_alpha; L->fixed_ctx = saved_fixed; return; }
+    int clip_open = 0;
     if (s && (b->flags & BF_ABS) && !(s->clip[0] == -1 && s->clip_auto[0] && s->clip_auto[1] && s->clip_auto[2] && s->clip_auto[3])) {
         // css2.1 clip: rect(t r b l) — offsets from the border-box top-left (top/bottom from
         // the top edge, right/left from the left edge); only absolutely positioned boxes clip
@@ -933,8 +934,8 @@ static void emit_atomic_or_block(struct wlayout* L, int bi) {
             return;
         }
         di_add(L, DI_CLIP, b->ax + cl, b->ay + ct, cr - cl, cb - ct, 0);
-        L->clip_open = 1;
-    } else L->clip_open = 0;
+        clip_open = 1;
+    }
     if (L->rank && bi < L->nrank) L->rank[bi] = ++L->rank_n;       // paint order, for hit testing
     if (s && (s->scale_x != 65536 || s->scale_y != 65536)) {
         // compose this box's scale around its transform-origin into the paint
@@ -983,7 +984,7 @@ static void emit_atomic_or_block(struct wlayout* L, int bi) {
         else emit_flow(L, bi, 0);
         if (clip) di_add(L, DI_UNCLIP, 0, 0, 0, 0, 0);
     }
-    if (L->clip_open) { di_add(L, DI_UNCLIP, 0, 0, 0, 0, 0); L->clip_open = 0; }   // css2.1 clip
+    if (clip_open) di_add(L, DI_UNCLIP, 0, 0, 0, 0, 0);   // css2.1 clip
     L->poff_x = saved_pt[0]; L->poff_y = saved_pt[1]; L->psx = saved_pt[2]; L->psy = saved_pt[3];
     L->alpha = saved_alpha;
     L->fixed_ctx = saved_fixed;

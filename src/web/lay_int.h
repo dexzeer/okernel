@@ -155,7 +155,6 @@ struct wlayout {
     const struct wstyle* wm_val[64];
     uint8_t alpha;              // current group opacity during DL emission
     int fixed_ctx;                // emitting a fixed subtree
-    uint8_t clip_open;          // a css2.1 clip rect is open (DI_CLIP emitted, needs DI_UNCLIP)
     int depth;
     // active paint transform (CSS transform scale around the transform-origin):
     // x' = x*psx/65536 + poff_x; sizes scale by psx/psy
