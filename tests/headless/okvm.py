@@ -49,7 +49,7 @@ class OkVM:
             except FileNotFoundError: pass
 
         media = ["-drive", f"file={boot_disk},format=raw,if=ide,index=0", "-boot", "c"] if boot_disk else ["-cdrom", ISO, "-boot", "d"]
-        cmd = [os.environ.get("OKVM_QEMU", "qemu-system-x86_64"), "-m", os.environ.get("OKVM_MEM", "512"), *media, "-vga", os.environ.get("OKVM_VGA", "std"),
+        cmd = [os.environ.get("OKVM_QEMU", "qemu-system-x86_64"), "-m", os.environ.get("OKVM_MEM", "512"), *media, "-vga", os.environ.get("OKVM_VGA", "virtio"),
                "-serial", f"file:{self.LOG}", "-display", "none",
                "-monitor", f"unix:{self.SOCK},server,nowait", "-no-reboot"]
         if extra_net:  # e1000 + SLIRP user networking (10.0.2.x)

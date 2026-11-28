@@ -25,6 +25,8 @@ if not exist "%QEMU%" (
     echo Install QEMU ^(choco install qemu^) or edit QEMU= in this file.
     exit /b 1
 )
-"%QEMU%" -accel whpx -accel tcg -smp 4 -m 8120 -cdrom "%~dp0kanarchy-desktop.iso" -boot d -vga std ^
+rem Display: virtio-gpu (the kernel drives the GPU itself: zero-copy scanout from
+rem the backbuffer, hardware cursor). -vga std would fall back to the GRUB framebuffer.
+"%QEMU%" -accel whpx -accel tcg -smp 4 -m 8120 -cdrom "%~dp0kanarchy-desktop.iso" -boot d -vga virtio ^
     -device e1000,netdev=net0 -netdev user,id=net0 ^
     -audiodev sdl,id=snd0,out.buffer-length=120000,in.voices=0,out.frequency=48000 -device AC97,audiodev=snd0 %*

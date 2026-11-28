@@ -25,6 +25,7 @@ param(
     ,[string]$ShotAt = ""    # extra screendumps this many seconds after the navigation, e.g. "8 14 22" (needs -Shot: files <Shot>.<N>s.ppm)
     ,[string]$ClickAt = ""   # a mouse click on screen: "X,Y@SEC" = click (X,Y) SEC seconds after the navigation (the pointer is first pushed into the top-left corner)
     ,[string]$Display = "none"   # "sdl"/"gtk": a real QEMU window like run-windows.bat (its display refresh and audio mixing share QEMU's main thread: the stutter the headless runs do not show)
+    ,[string]$Vga = "virtio"     # QEMU -vga value: "virtio" (the kernel drives the GPU) or "std" (the GRUB framebuffer fallback)
     ,[switch]$AudioSdl         # sound through QEMU's SDL backend (as run-windows.bat), not a WAV file
     ,[string]$AudioCard = "hda"   # the emulated sound card: "hda" (Intel HD Audio) or "ac97"
     ,[string]$AudioDev = ""    # a full -audiodev argument (with id=a0), e.g. "sdl,id=a0,out.frequency=48000" (implies the HD Audio card like -AudioSdl)
@@ -43,7 +44,7 @@ New-Item -ItemType Directory -Force $out | Out-Null
 $log = Join-Path $out ("perf_{0}_{1}.log" -f $Accel, $Port)
 Remove-Item $log -ErrorAction SilentlyContinue
 
-$qargs = @("-accel", $Accel, "-m", "$Mem", "-cdrom", $iso, "-boot", "d", "-vga", "std",
+$qargs = @("-accel", $Accel, "-m", "$Mem", "-cdrom", $iso, "-boot", "d", "-vga", $(if ($Vga) { $Vga } else { "virtio" }),
           "-device", "e1000,netdev=net0", "-netdev", $NetDev,
           "-serial", "file:$log", "-display", $Display, "-no-reboot",
           "-monitor", "tcp:127.0.0.1:$Port,server,nowait")

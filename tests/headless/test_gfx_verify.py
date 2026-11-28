@@ -22,7 +22,7 @@ import numpy as np
 
 vm = OkVM("gfxverify")
 ok = True
-gpu = os.environ.get("OKVM_VGA", "std") != "std"
+gpu = os.environ.get("OKVM_VGA", "virtio") != "std"
 
 def band_hashes(w, h, raw):
     px = np.frombuffer(raw, dtype=np.uint8, count=w * h * 3).reshape(h, w, 3).astype(np.uint64)

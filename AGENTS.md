@@ -14,8 +14,9 @@ make clean         # nukes .o, .bin, .iso, isodir/
 Needs `gcc` (multilib), `nasm`, `ld`, `grub-mkrescue`, `xorriso`, `mtools`. Other images: `make disk` (installed disk with the recovery system), `make laptop` (BIOS+UEFI), `kanarchy-res.iso VID_W= VID_H=`, `kanarchy-x2apic.iso`, `kanarchy-i915test.iso`.
 
 ```bash
-qemu-system-x86_64 -accel kvm -accel tcg -m 512 -cdrom kanarchy-desktop.iso -boot d -vga std -device e1000,netdev=net0 -netdev user,id=net0
+qemu-system-x86_64 -accel kvm -accel tcg -m 512 -cdrom kanarchy-desktop.iso -boot d -vga virtio -device e1000,netdev=net0 -netdev user,id=net0
 ```
+`-vga virtio` is the default (the kernel drives the GPU: zero-copy scanout from the backbuffer, hardware cursor). `-vga std` falls back to the GRUB framebuffer (the only path on real hardware until the i915 driver lands; also the panic-screen fallback).
 Use hardware acceleration (TCG is ~10x slower). Windows: `run-windows.bat` (x86_64 QEMU, WHPX, `-smp 4`, 1536 MB, AC'97 audio). Serial debug: add `-nographic -serial stdio` — serial is ground truth for network bugs.
 
 ## Kernel gotchas

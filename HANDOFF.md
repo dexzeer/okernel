@@ -45,7 +45,7 @@ make web-tests          # CSS/font/lazy tests, JS regression pages (basic.html m
 make media-tests        # decoders vs ffmpeg/RFC oracles + ASan/UBSan fuzz
 ```
 
-Build and test run in WSL (`MSYS_NO_PATHCONV=1 wsl -e bash -lc 'cd /mnt/d/projects/okernel && ...'`); Windows has node and Edge (used as references). **Run accelerated**: Windows `run-windows.bat` (WHPX, 1536 MB, HD Audio; add `-serial file:serial.log` for the log), Linux `-accel kvm`. TCG is ~10x slower. QEMU needs `-vga std -device e1000`.
+Build and test run in WSL (`MSYS_NO_PATHCONV=1 wsl -e bash -lc 'cd /mnt/d/projects/okernel && ...'`); Windows has node and Edge (used as references). **Run accelerated**: Windows `run-windows.bat` (WHPX, 1536 MB, HD Audio; add `-serial file:serial.log` for the log), Linux `-accel kvm`. TCG is ~10x slower. QEMU needs `-vga virtio -device e1000` (virtio-gpu is the default display; `-vga std` = the GRUB framebuffer fallback, and the only path on real hardware until i915 lands).
 
 - **Headless**: `tests/headless/okvm.py` drives QEMU; the serial log is ground truth. `python3 tests/headless/run_suite.py -j3 test_*.py`. Core browser set: `test_okai_{js,interact,frames,media,cache,preload,preview,stream,webapi,postmessage,wasm,longurl,reqheaders}.py`, `test_captcha_ddg`, `test_nav`, `test_errors`, `test_tab_x`, `test_sites.py` (15 real HTTPS sites). Fixed-port suites clash in parallel: rerun a failing one alone.
 - **Windows/WHPX**: `tests/headless/perf_win.ps1 -Accel whpx -Mem 1536 -Urls <url> -Settle N -Shot out.ppm` (YouTube: `https://www.youtube.com/watch?v=aqz-KE-bpKQ`), `-PreCmd "fetchhdr"` logs request heads. Slow-CPU model: `-icount shift=0` (see AGENTS).

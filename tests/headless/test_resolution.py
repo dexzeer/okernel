@@ -53,7 +53,7 @@ for mode in modes:
         if not ui or int(ui[-1][0]) + int(ui[-1][2]) > sw:
             print(f"    FAIL  okai window wider than the screen: {ui[-1:]}"); good = False
         vm.mon("sendkey ctrl-alt-t", 0.3); time.sleep(2)
-        if os.environ.get("OKVM_VGA", "std") == "std":
+        if os.environ.get("OKVM_VGA", "virtio") == "std":
             n0 = len(re.findall(r"\[gfx\] verify:", vm.serial()))
             vm.type_string("gfxcheck\n", delay=0.03)
             t0 = time.time()

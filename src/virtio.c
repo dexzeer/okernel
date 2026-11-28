@@ -107,7 +107,11 @@ int virtio_queue_setup(struct virtio_dev* d, int qidx, int max_size, struct vq* 
     uint8_t* mem = (uint8_t*)kcalloc(1, total);
     uint8_t* done = (uint8_t*)kcalloc(1, n);
     uint32_t* dlen = (uint32_t*)kcalloc(n, 4);
-    if (!mem || !done || !dlen) { serial_puts("[virtio] no memory for a queue\n"); return -1; }
+    if (!mem || !done || !dlen) {
+        serial_puts("[virtio] no memory for a queue\n");
+        kfree(mem); kfree(done); kfree(dlen);
+        return -1;
+    }
 
     q->index = (uint16_t)qidx; q->size = n; q->last_used = 0;
     q->desc = (volatile struct vring_desc*)mem;

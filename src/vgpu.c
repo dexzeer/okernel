@@ -130,7 +130,16 @@ static void vgpu_present(const struct display_rect* rects, int n) {
         s->x.id = RES_SCREEN;
         struct vq_seg sg[2] = { { phys_of(&s->x), sizeof s->x, 0 }, { phys_of(&s->resp), sizeof s->resp, 1 } };
         int hd = vq_add(&G.ctrl, sg, 2);
-        if (hd < 0) { vq_kick(&G.ctrl); for (int k = 0; k < nq; k++) vq_wait(&G.ctrl, heads[k]); nq = 0; i--; continue; }
+        if (hd < 0) {                                   // queue full: drain what is in flight, then retry once
+            vq_kick(&G.ctrl);
+            for (int k = 0; k < nq; k++) vq_wait(&G.ctrl, heads[k]);
+            nq = 0;
+            hd = vq_add(&G.ctrl, sg, 2);
+            if (hd < 0) {                               // still full (a wedged device): drop the frame, never spin
+                serial_puts("[vgpu] control queue full, frame dropped\n");
+                return;
+            }
+        }
         heads[nq++] = hd;
         if (rects[i].x < x0) x0 = rects[i].x;
         if (rects[i].y < y0) y0 = rects[i].y;
