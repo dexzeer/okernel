@@ -81,6 +81,10 @@ struct lbox {
     // grid: the hypothetical grid area of an abspos child (containing block)
     int32_t gax, gay, gaw, gah;
     uint8_t gax_set;
+    // definite available width during shrink-to-fit, for auto-repeat track
+    // counting in intrinsic sizing (css-grid-1 7.1.4); < 0 when unknown.
+    // ishrink = the available width the cached imin/imax were computed with
+    int32_t shrink_avail, ishrink;
 };
 
 // IFC fragment
@@ -98,10 +102,13 @@ struct lfrag {
 
 struct bfloat { int32_t x, y, w, h; uint8_t right; };
 
+#define WLAY_MAGIC 0x4C41594Fu   // 'LAYL': a struct wlayout that nobody freed
+
 // a CSS counter in scope while the box tree is built (lay_tree.c)
 struct lctr { char name[28]; int32_t val; uint8_t rev; int32_t creator; };
 
 struct wlayout {
+    uint32_t magic;               // WLAY_MAGIC while the layout is alive (0 once wlay_free ran)
     struct wdom* d;
     struct wstyleset* ss;
     const struct wlay_images* imgs;

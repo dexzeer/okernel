@@ -2838,12 +2838,12 @@ static void parse_keyframes(struct pctx* pc, const char* name, int nl, const cha
     cv_trim(&name, &nl);
     // drop an authoring prefix like "-webkit-" in the name itself; ignore unnamed frames
     if (nl <= 0 || nl > 48) return;
-    {   // intern lowercase (the animation-name shorthand interns lowercase too)
-        char low[49];
-        if (nl > 48) return;
-        for (int k = 0; k < nl; k++) low[k] = (char)w_lower((unsigned char)name[k]);
-        name = low;
-    }
+    // intern lowercase (the animation-name shorthand interns lowercase too); the buffer must stay
+    // in scope until the intern call: letting it die let the atom hash reused stack bytes (ASan:
+    // stack-use-after-scope in hash_name)
+    char low[49];
+    for (int k = 0; k < nl; k++) low[k] = (char)w_lower((unsigned char)name[k]);
+    name = low;
     int atom = watom_intern(pc->atoms, name, nl);
     if (atom <= 0) return;
     int i = 0;

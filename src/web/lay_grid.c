@@ -63,13 +63,29 @@ static int parse_track(const char* s, int len, struct track* t, int32_t fs) {
     return 1;
 }
 
+// A <fixed-size> track: fixed/pct breadth, minmax(fixed, anything), or fit-content(fixed).
+static int fixed_track(const struct track* t) {
+    if (t->maxk != TK_FIXED && t->maxk != TK_PCT && t->maxk != TK_FR && t->maxk != TK_FITC) return 0;
+    if (t->maxk == TK_FITC) return 1;               // fit-content(<fixed-breadth>)
+    return t->mink == TK_FIXED || t->mink == TK_PCT || t->mink == TK_FR;
+}
+
 // Parse a track list into tracks (expanding repeat()).
+// hyp/hypmn: per-group-entry hypothetical sizes (max/min-content contributions) for an
+// intrinsic auto-repeat group, computed by the caller per css-grid-3 3.1.1; NULL = none.
+// rep_start/rep_nr: on return, the index and track count of the intrinsic auto-repeat
+// group in the parsed list, or -1/0. An auto-repeat group (one with any non-fixed
+// track) must be the last entry of the list, with only fixed tracks before it
+// (css-grid-1 <auto-track-list>); anything else invalidates the whole declaration.
 static int parse_track_list(const char* s, int len, struct track* out, int max, int32_t avail,
-                            int32_t gap, int32_t fs, int* auto_fit) {
+                            int32_t gap, int32_t fs, int* auto_fit,
+                            const int32_t* hyp, const int32_t* hypmn, int* rep_start, int* rep_nr) {
     int n = 0;
     int pos = 0;
     const char* c; int cl;
+    int ar_seen = 0;
     *auto_fit = 0;
+    if (rep_start) { *rep_start = -1; *rep_nr = 0; }
     if (len <= 0) return 0;
     if (w_ieq(s, len, "none") || w_ieq_prefix(s, len, "subgrid") || w_ieq_prefix(s, len, "masonry")) return 0;
     while (cv_next(s, len, &pos, &c, &cl)) {
@@ -95,26 +111,48 @@ static int parse_track_list(const char* s, int len, struct track* out, int max, 
             int times = 1, af_start = 0;
             if (w_ieq(cnt, cntl, "auto-fill") || w_ieq(cnt, cntl, "auto-fit")) {
                 if (w_ieq(cnt, cntl, "auto-fit")) { *auto_fit = 1; af_start = n; }
+                int allfixed = 1;
+                for (int k = 0; k < nr; k++) if (!fixed_track(&rt[k])) { allfixed = 0; break; }
+                if (!allfixed) {
+                    // <auto-repeat>: every track before it must be fixed (and nothing
+                    // may follow it; checked below), else the declaration is invalid
+                    if (ar_seen) return 0;
+                    for (int k = 0; k < n; k++) if (!fixed_track(&out[k])) return 0;
+                    ar_seen = 1;
+                }
                 int32_t one = 0;
                 for (int k = 0; k < nr; k++) {
                     int32_t v = rt[k].maxk == TK_FIXED ? rt[k].maxv : rt[k].mink == TK_FIXED ? rt[k].minv : 0;
                     if (rt[k].maxk == TK_PCT) v = w_muldiv(avail, rt[k].maxv, 10000);
                     if (rt[k].mink == TK_FIXED && rt[k].minv > v) v = rt[k].minv;
                     if (rt[k].mink == TK_PCT) { int32_t pv = w_muldiv(avail, rt[k].minv, 10000); if (pv > v) v = pv; }
+                    if (hyp) {
+                        // css-grid-3 3.1.1: intrinsic entries take their resolved
+                        // hypothetical size (max- or min-content contribution)
+                        int32_t hv = hypmn && rt[k].maxk == TK_MINC ? hypmn[k] : hyp[k];
+                        if (hv > v) v = hv;
+                        if (rt[k].maxk == TK_FITC && v > rt[k].maxv) v = rt[k].maxv;
+                    } else if (!allfixed) {
+                        v = 0;                      // no measurement yet: one repetition
+                    }
                     one += v + gap;
                 }
                 times = one > 0 && avail > 0 ? (avail + gap) / one : 1;
                 if (times < 1) times = 1;
+                if (!allfixed && hyp && rep_start) { *rep_start = n; *rep_nr = nr; }
             } else {
                 int32_t m; int u;
                 if (cv_number(cnt, cntl, &m, &u)) times = m / 1000;
                 if (times < 1) times = 1;
             }
+            if (nr > 0 && times > 0 && n + nr * times > max) times = (max - n) / nr;
+            if (times < 1) times = 1;
             for (int t = 0; t < times; t++)
                 for (int k = 0; k < nr && n < max; k++) out[n++] = rt[k];
             if (*auto_fit == 1) *auto_fit = (af_start + 1) * 4096 + times * nr;
             continue;
         }
+        if (ar_seen) return 0;                      // nothing but line names may follow an auto-repeat
         if (n < max && parse_track(c, cl, &out[n], fs)) n++;
     }
     return n;
@@ -269,10 +307,10 @@ static int grid_place(struct wlayout* L, int bi, struct gstate* g, int32_t conte
     int32_t fs = s->font_size;
     int af;
     const char* cs = s->grid_cols ? css_str(L->ss, s->grid_cols, s->grid_cols_len) : "";
-    g->ncols = parse_track_list(cs, s->grid_cols ? s->grid_cols_len : 0, g->cols, MAXTRACK, content_w, gapc, fs, &af);
+    g->ncols = parse_track_list(cs, s->grid_cols ? s->grid_cols_len : 0, g->cols, MAXTRACK, content_w, gapc, fs, &af, 0, 0, 0, 0);
     g->af_c = af;
     const char* rs = s->grid_rows ? css_str(L->ss, s->grid_rows, s->grid_rows_len) : "";
-    g->nrows = parse_track_list(rs, s->grid_rows ? s->grid_rows_len : 0, g->rows, MAXTRACK, (gb->flags & BF_HEIGHT_DEF) ? gb->h - gb->b[0] - gb->b[2] - gb->p[0] - gb->p[2] : -1, 0, fs, &af);
+    g->nrows = parse_track_list(rs, s->grid_rows ? s->grid_rows_len : 0, g->rows, MAXTRACK, (gb->flags & BF_HEIGHT_DEF) ? gb->h - gb->b[0] - gb->b[2] - gb->p[0] - gb->p[2] : -1, 0, fs, &af, 0, 0, 0, 0);
     g->af_r = af;
     struct garea areas[64];
     int arows = 0, acols = 0, na = 0;
@@ -303,11 +341,11 @@ static int grid_place(struct wlayout* L, int bi, struct gstate* g, int32_t conte
     struct track autoc = autot, autor = autot;
     if (s->grid_auto_cols) {
         struct track tt[4]; int a2;
-        if (parse_track_list(css_str(L->ss, s->grid_auto_cols, s->grid_auto_cols_len), s->grid_auto_cols_len, tt, 4, content_w, 0, fs, &a2) > 0) autoc = tt[0];
+        if (parse_track_list(css_str(L->ss, s->grid_auto_cols, s->grid_auto_cols_len), s->grid_auto_cols_len, tt, 4, content_w, 0, fs, &a2, 0, 0, 0, 0) > 0) autoc = tt[0];
     }
     if (s->grid_auto_rows) {
         struct track tt[4]; int a2;
-        if (parse_track_list(css_str(L->ss, s->grid_auto_rows, s->grid_auto_rows_len), s->grid_auto_rows_len, tt, 4, -1, 0, fs, &a2) > 0) autor = tt[0];
+        if (parse_track_list(css_str(L->ss, s->grid_auto_rows, s->grid_auto_rows_len), s->grid_auto_rows_len, tt, 4, -1, 0, fs, &a2, 0, 0, 0, 0) > 0) autor = tt[0];
     }
     // a subgrid pre-pass forces the track count of the subgridded axis to the
     // span of the child's area in the parent grid (template areas on the
@@ -777,13 +815,13 @@ static void sg_child(struct wlayout* L, int bi, struct gstate* g, struct sgchild
     struct track rowt[MAXTRACK];
     int nrc = 0, af;
     const char* rs = chs->grid_rows ? css_str(L->ss, chs->grid_rows, chs->grid_rows_len) : "";
-    nrc = parse_track_list(rs, chs->grid_rows ? chs->grid_rows_len : 0, rowt, MAXTRACK, -1, 0, chs->font_size, &af);
+    nrc = parse_track_list(rs, chs->grid_rows ? chs->grid_rows_len : 0, rowt, MAXTRACK, -1, 0, chs->font_size, &af, 0, 0, 0, 0);
     struct track autor;
     memset(&autor, 0, sizeof autor);
     autor.mink = autor.maxk = TK_AUTO;
     if (chs->grid_auto_rows) {
         struct track tt[4]; int a2;
-        if (parse_track_list(css_str(L->ss, chs->grid_auto_rows, chs->grid_auto_rows_len), chs->grid_auto_rows_len, tt, 4, -1, 0, chs->font_size, &a2) > 0) autor = tt[0];
+        if (parse_track_list(css_str(L->ss, chs->grid_auto_rows, chs->grid_auto_rows_len), chs->grid_auto_rows_len, tt, 4, -1, 0, chs->font_size, &a2, 0, 0, 0, 0) > 0) autor = tt[0];
     }
     while (nrc < sc->g->nrows && nrc < MAXTRACK) rowt[nrc++] = autor;
     while (nrc < 1 && nrc < MAXTRACK) rowt[nrc++] = autor;
@@ -1509,9 +1547,9 @@ void lay_lanes(struct wlayout* L, int bi, int32_t content_w, int32_t* content_h)
     int32_t gapr = wl_resolve(s->row_gap, inner_h > 0 ? inner_h : 0, 0);
     int af;
     const char* cs = s->grid_cols ? css_str(L->ss, s->grid_cols, s->grid_cols_len) : "";
-    g->ncols = parse_track_list(cs, s->grid_cols ? s->grid_cols_len : 0, g->cols, MAXTRACK, content_w, 0, fs, &af);
+    g->ncols = parse_track_list(cs, s->grid_cols ? s->grid_cols_len : 0, g->cols, MAXTRACK, content_w, 0, fs, &af, 0, 0, 0, 0);
     const char* rs = s->grid_rows ? css_str(L->ss, s->grid_rows, s->grid_rows_len) : "";
-    g->nrows = parse_track_list(rs, s->grid_rows ? s->grid_rows_len : 0, g->rows, MAXTRACK, inner_h, 0, fs, &af);
+    g->nrows = parse_track_list(rs, s->grid_rows ? s->grid_rows_len : 0, g->rows, MAXTRACK, inner_h, 0, fs, &af, 0, 0, 0, 0);
     struct track autoc;
     memset(&autoc, 0, sizeof autoc);
     autoc.mink = autoc.maxk = TK_AUTO;
@@ -1969,7 +2007,7 @@ void lay_lanes_intrinsic(struct wlayout* L, int bi, int32_t* mn, int32_t* mx) {
             const char* rs = s->grid_rows ? css_str(L->ss, s->grid_rows, s->grid_rows_len) : "";
             struct track rt[MAXTRACK];
             int afit = 0;
-            lanes = parse_track_list(rs, s->grid_rows ? s->grid_rows_len : 0, rt, MAXTRACK, -1, 0, fs, &afit);
+            lanes = parse_track_list(rs, s->grid_rows ? s->grid_rows_len : 0, rt, MAXTRACK, -1, 0, fs, &afit, 0, 0, 0, 0);
             if (lanes < 1) lanes = 1;
         }
         int32_t gapr = wl_resolve(s->row_gap, -1, 0);
@@ -2027,7 +2065,10 @@ void lay_lanes_intrinsic(struct wlayout* L, int bi, int32_t* mn, int32_t* mx) {
     }
     int af;
     const char* cs = s->grid_cols ? css_str(L->ss, s->grid_cols, s->grid_cols_len) : "";
-    g->ncols = parse_track_list(cs, s->grid_cols ? s->grid_cols_len : 0, g->cols, MAXTRACK, 0, 0, fs, &af);
+    // a definite available width (shrink-to-fit) drives auto-repeat counting
+    // (css-grid-1 7.1.4): the repetitions fill the definite size
+    int32_t av = L->b[bi].shrink_avail > 0 ? L->b[bi].shrink_avail : 0;
+    g->ncols = parse_track_list(cs, s->grid_cols ? s->grid_cols_len : 0, g->cols, MAXTRACK, av, 0, fs, &af, 0, 0, 0, 0);
     while (g->ncols < 1 && g->ncols < MAXTRACK) { g->cols[g->ncols].mink = g->cols[g->ncols].maxk = TK_AUTO; g->cols[g->ncols].minv = g->cols[g->ncols].maxv = 0; g->ncols++; }
     struct lbox* gb = &L->b[bi];
     g->nitems = 0;
@@ -2039,7 +2080,7 @@ void lay_lanes_intrinsic(struct wlayout* L, int bi, int32_t* mn, int32_t* mx) {
         g->items[g->nitems].r0 = g->items[g->nitems].r1 = 0;
         g->nitems++;
     }
-    size_columns(L, g, 0, 0, 1, mn, mx, s->margin_trim, 0);
+    size_columns(L, g, av, 0, 1, mn, mx, s->margin_trim, 0);
     w_free(g);
 }
 

@@ -1062,7 +1062,14 @@ int wdoc_update(struct wdoc* d) {
     // update on the SAME document. The nested pass would free the var blocks and the
     // layout the outer pass is still walking (var_find page fault on YouTube). Skip
     // the nested work and leave the dirty flags set so the outer pass is repeated.
-    if (d->updating) { d->style_dirty = 1; d->layout_dirty = 1; return 0; }
+    if (d->updating) {
+        d->style_dirty = 1; d->layout_dirty = 1;
+        if (d->updating == 2) {   // 2 = the painter owns the layout: exactly the case that used to be a use-after-free in wpaint
+            static int shown;
+            if (shown < 8) { shown++; w_log("[paint] layout forced under the painter: deferred (%d)\n", shown); }
+        }
+        return 0;
+    }
     d->updating = 1;
     // css animation clock: advance it on every update (any caller); a running animation
     // re-emits the DL so the interpolated overlay reaches the painter
@@ -1113,7 +1120,10 @@ void wdoc_paint_stale(struct wdoc* d, struct wsurf* s, int scroll_y) {
     d->env.image = paint_img;
     d->env.svg = paint_img_svg;
     d->env.ctx = d;
+    int prev_updating = d->updating;      // same rule as wdoc_paint: the items under the brush may not move
+    d->updating = 2;
     wpaint(d->L, s, scroll_y, &d->env);
+    d->updating = prev_updating;
 }
 
 long wdoc_last_painted_px;
@@ -1137,6 +1147,13 @@ void wdoc_paint(struct wdoc* d, struct wsurf* s, int scroll_y) {
     d->scroll_y = scroll_y;
     wdoc_update(d);
     if (!d->L) { ws_fill_rect(s, 0, 0, s->w, s->h, 0xFFFFFFFF); d->pc.valid = 0; return; }
+    // The painter owns the layout until it returns. The paint loop calls W_PROGRESS to keep video
+    // going, and the media service can run a page's media event handler, which can force a layout
+    // (offsetHeight and friends): a nested wdoc_update would free the very items this paint walks
+    // (the wild read hit wpaint). Defer it the way wdoc_update defers a nested pass; the dirty flags
+    // stay set and the next render does the work.
+    int prev_updating = d->updating;
+    d->updating = 2;   // 2 = painting: a forced layout now is logged and deferred
     d->env.ss = d->ss;
     d->env.d = d->d;
     d->env.image = paint_img;
@@ -1147,6 +1164,7 @@ void wdoc_paint(struct wdoc* d, struct wsurf* s, int scroll_y) {
         d->pc.valid = 0;
         wpaint(d->L, s, scroll_y, &d->env);
         wdoc_last_painted_px = (long)(s->cx1 - s->cx0) * (s->cy1 - s->cy0);
+        d->updating = prev_updating;
         return;
     }
     wpaint_dbg = wdoc_paint_check;
@@ -1192,6 +1210,7 @@ void wdoc_paint(struct wdoc* d, struct wsurf* s, int scroll_y) {
             w_free(ref);
         }
     }
+    d->updating = prev_updating;
 }
 
 int wdoc_hit(struct wdoc* d, int x, int y, int scroll_y, struct wdoc_hit* out) {

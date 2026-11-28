@@ -36,6 +36,7 @@
 #include "crypto/tls_client.h" // TLS_FAIL_*, tls_ticket_drop(), tls_response_complete()
 #include "crypto/rand.h"
 #include "web/wdoc.h"
+#include "web/layout.h"
 #include "web/pscan.h"
 #include "web/wdoc_int.h"
 #include "web/wjs.h"
@@ -271,6 +272,10 @@ static void run_job(struct job* j) {
     uint64_t t0 = prof_on ? prof_tsc() : 0;
     run_job_inner(j);
     PROF_END(PZ_JOB);
+    {   // damage check (sampled: the paint walk is the hot path and must not pay a full DL scan per job)
+        static uint32_t n;
+        if ((++n & 7u) == 0) wlay_check_all(j->op);
+    }
     if (prof_on) {
         int z = j->op == JOB_LOAD ? PZ_JLOAD : j->op == JOB_FETCH_DONE ? PZ_JFETCH : j->op == JOB_JS_RUN ? PZ_JJS :
                 j->op == JOB_JS_EVENT ? PZ_JEVENT : j->op == JOB_MEDIA ? PZ_JMEDIA : -1;

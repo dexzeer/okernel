@@ -29,6 +29,8 @@ int lb_new(struct wlayout* L, int node, const struct wstyle* st, int kind) {
     b->imin = b->imax = -1;
     b->abs_head = b->abs_next = -1;
     b->cbh = -1;
+    b->shrink_avail = -1;
+    b->ishrink = -1;
     b->mo_ok = 0;
     return i;
 }
@@ -604,7 +606,14 @@ void lay_intrinsic_content(struct wlayout* L, int bi, int32_t* mn, int32_t* mx) 
 
 int32_t lay_shrink_width(struct wlayout* L, int bi, int32_t avail) {
     int32_t mn, mx;
+    // auto-repeat track counting depends on the definite available width: a
+    // changed containing block width must recompute the cached intrinsics
+    // (css-grid-1 7.1.4)
+    if (L->b[bi].ishrink != avail) L->b[bi].imin = L->b[bi].imax = -1;
+    L->b[bi].ishrink = avail;
+    L->b[bi].shrink_avail = avail;
     lay_intrinsic(L, bi, &mn, &mx);
+    L->b[bi].shrink_avail = -1;
     int32_t w = mx < avail ? mx : avail;
     if (w < mn) w = mn;
     return w;
@@ -1467,12 +1476,13 @@ static void lay_box_impl(struct wlayout* L, int bi, int32_t avail, int32_t force
             int32_t rh = bb ? w_muldiv(W, 1000, s->aspect_ratio) : w_muldiv(W - extra_w, 1000, s->aspect_ratio) + extra_h;
             if (s->overflow_y != OV_VISIBLE || rh > H) H = rh;
         }
-        if (s->min_h.t == WL_LEN && (s->min_h.pct == 0 || b->cbh >= 0)) {
-            int32_t mn = wl_resolve(s->min_h, b->cbh >= 0 ? b->cbh : 0, 0) + (bb ? 0 : extra_h);
+        int32_t hpb = b->cbh >= 0 ? b->cbh : pct_height_basis(L, bi);
+        if (s->min_h.t == WL_LEN && (s->min_h.pct == 0 || hpb >= 0)) {
+            int32_t mn = wl_resolve(s->min_h, hpb >= 0 ? hpb : 0, 0) + (bb ? 0 : extra_h);
             if (H < mn) H = mn;
         }
-        if (s->max_h.t == WL_LEN && (s->max_h.pct == 0 || b->cbh >= 0)) {
-            int32_t mx = wl_resolve(s->max_h, b->cbh >= 0 ? b->cbh : 0, 0) + (bb ? 0 : extra_h);
+        if (s->max_h.t == WL_LEN && (s->max_h.pct == 0 || hpb >= 0)) {
+            int32_t mx = wl_resolve(s->max_h, hpb >= 0 ? hpb : 0, 0) + (bb ? 0 : extra_h);
             if (H > mx) H = mx;
         }
         if (H < extra_h) H = extra_h;
@@ -1662,12 +1672,72 @@ int wlay_scroll_info(const struct wlayout* L, int node, int32_t* sw, int32_t* sh
     return 1;
 }
 
+// Live layouts, so a sanity sweep can find the one a stray write damaged and name the engine job
+// that ran just before (the panic this replaced was a paint on a layout with a garbage ndi).
+#define LAY_REG_MAX 48
+static struct wlayout* lay_reg[LAY_REG_MAX];
+static int lay_reg_n;
+static void lay_reg_add(struct wlayout* L) {
+    if (lay_reg_n < LAY_REG_MAX) lay_reg[lay_reg_n++] = L;
+    else w_log("[lay] registry full\n");
+}
+static void lay_reg_del(const struct wlayout* L) {
+    for (int i = 0; i < lay_reg_n; i++) if (lay_reg[i] == L) { lay_reg[i] = lay_reg[--lay_reg_n]; return; }
+}
+
+int wlay_check_all(int op) {
+    int bad = 0;
+    for (int i = 0; i < lay_reg_n; i++) {
+        const struct wlayout* L = lay_reg[i];
+        const char* why = 0;
+        if (L->magic != WLAY_MAGIC) why = "magic";
+        else if (L->ndi < 0 || L->ndi > L->capdi || (L->ndi > 0 && !L->di)) why = "ndi";
+        else if (L->ndbg < 0 || L->ndbg > L->capdbg || (L->ndbg > 0 && !L->dbg)) why = "ndbg";
+        else if (L->nb < 0 || L->nb > L->capb || (L->nb > 0 && !L->b)) why = "nb";
+        else if (L->nfr < 0 || L->nfr > L->capfr || (L->nfr > 0 && !L->fr)) why = "nfr";
+        else if (L->node_box_n < 0 || L->node_box_n > (1 << 24) || (L->node_box_n > 0 && !L->node_box)) why = "node_box";
+        else if (!L->d) why = "dom";
+        else if (L->doc_h < 0 || L->doc_h > (1 << 30)) why = "doc_h";
+        else if (L->capb > (1 << 26) || L->capdi > (1 << 26) || L->capdbg > (1 << 26)) why = "cap";
+        if (!why) {   // a text run must index the layout's own text buffer: a garbage tl is what ran the painter off the direct map
+            for (int k = 0; k < L->ndi; k++) {
+                const struct ditem* d = &L->di[k];
+                if (d->kind != DI_TEXT && d->kind != DI_MARKS) continue;
+                if (d->ref < 0 || d->ref >= L->ndtx || !L->dtx) { why = "text ref"; break; }
+                const struct dtext* t = &L->dtx[d->ref];
+                if ((uint64_t)t->t0 + t->tl > (uint64_t)(L->text.len > 0 ? L->text.len : 0)) { why = "text slice"; break; }
+            }
+        }
+        if (!why) continue;
+        bad++;
+        if (bad <= 6)
+            w_log("[lay] CORRUPT %p why=%s op=%d d=%p nb=%d/%d ndi=%d/%d ndbg=%d/%d nfr=%d/%d doc_h=%d\n",
+                  (const void*)L, why, op, (const void*)L->d, L->nb, L->capb, L->ndi, L->capdi,
+                  L->ndbg, L->capdbg, L->nfr, L->capfr, L->doc_h);
+        if (why[0] == 't') {   // text ref / text slice: say which run
+            for (int k = 0; k < L->ndi && bad <= 6; k++) {
+                const struct ditem* d = &L->di[k];
+                if (d->kind != DI_TEXT && d->kind != DI_MARKS) continue;
+                if (d->ref < 0 || d->ref >= L->ndtx || !L->dtx) { w_log("[lay]   item %d ref %d ndtx %d\n", k, d->ref, L->ndtx); break; }
+                const struct dtext* t = &L->dtx[d->ref];
+                if ((uint64_t)t->t0 + t->tl > (uint64_t)(L->text.len > 0 ? L->text.len : 0)) {
+                    w_log("[lay]   item %d ref %d t0 %u tl %u text len %d\n", k, d->ref, t->t0, t->tl, L->text.len);
+                    break;
+                }
+            }
+        }
+    }
+    return bad;
+}
+
 // ---- driver ---------------------------------------------------------------------------
 
 struct wlayout* wlay_run(struct wdom* d, struct wstyleset* ss, int vw, int vh,
                          const struct wlay_images* imgs) {
     struct wlayout* L = (struct wlayout*)w_calloc(1, sizeof(struct wlayout));
     if (!L) return 0;
+    L->magic = WLAY_MAGIC;
+    lay_reg_add(L);
     L->d = d;
     L->ss = ss;
     L->imgs = imgs;
@@ -1777,8 +1847,18 @@ struct wlayout* wlay_run(struct wdom* d, struct wstyleset* ss, int vw, int vh,
     return L;
 }
 
+// A layout used after it was freed reads whatever took its block. The magic word turns that into
+// one log line naming the accessor instead of a wild pointer somewhere inside the painter.
+static int lay_ok(const struct wlayout* L, const char* who) {
+    if (L && L->magic == WLAY_MAGIC) return 1;
+    w_log("[lay] DEAD layout %p in %s\n", (const void*)L, who);
+    return 0;
+}
+
 void wlay_free(struct wlayout* L) {
     if (!L) return;
+    lay_reg_del(L);
+    L->magic = 0;
     w_free(L->b); w_free(L->fr); wbuf_free(&L->text); w_free(L->di); w_free(L->bord);
     w_free(L->dtx); w_free(L->dsh); w_free(L->dbg); w_free(L->rad); w_free(L->hits);
     w_free(L->node_box); w_free(L->fl); w_free(L->rank); w_free(L->ctr);
@@ -1786,20 +1866,27 @@ void wlay_free(struct wlayout* L) {
     w_free(L);
 }
 
-int wlay_doc_height(const struct wlayout* L) { return LU_ROUND(L->doc_h); }
-int wlay_doc_width(const struct wlayout* L) { return LU_ROUND(L->doc_w); }
-uint32_t wlay_canvas_bg(const struct wlayout* L) { return L->canvas_bg; }
-int wlay_items(const struct wlayout* L, const struct ditem** items) { *items = L->di; return L->ndi; }
-const struct dborder* wlay_border(const struct wlayout* L, int ref) { return &L->bord[ref]; }
-const struct dtext* wlay_text_ref(const struct wlayout* L, int ref) { return &L->dtx[ref]; }
-const struct dshadow* wlay_shadow(const struct wlayout* L, int ref) { return &L->dsh[ref]; }
-const struct dbgimg* wlay_bgimg(const struct wlayout* L, int ref) { return &L->dbg[ref]; }
-const int32_t* wlay_radii(const struct wlayout* L, int ref) { return L->rad[ref]; }
+int wlay_doc_height(const struct wlayout* L) { return lay_ok(L, "doc_height") ? LU_ROUND(L->doc_h) : 0; }
+int wlay_doc_width(const struct wlayout* L) { return lay_ok(L, "doc_width") ? LU_ROUND(L->doc_w) : 0; }
+uint32_t wlay_canvas_bg(const struct wlayout* L) { return lay_ok(L, "canvas_bg") ? L->canvas_bg : 0xFFFFFFFFu; }
+int wlay_items(const struct wlayout* L, const struct ditem** items) { *items = L ? L->di : 0; return lay_ok(L, "items") ? L->ndi : 0; }
+const struct dborder* wlay_border(const struct wlayout* L, int ref) { return lay_ok(L, "border") ? &L->bord[ref] : 0; }
+const struct dtext* wlay_text_ref(const struct wlayout* L, int ref) { return lay_ok(L, "text_ref") ? &L->dtx[ref] : 0; }
+const struct dshadow* wlay_shadow(const struct wlayout* L, int ref) { return lay_ok(L, "shadow") ? &L->dsh[ref] : 0; }
+// ref indexes dbg[]: it must be a display-list reference, never anything else (a wild index used to
+// fault inside the SVG painter on the font/ctx pointers of a bogus dbgimg)
+const struct dbgimg* wlay_bgimg(const struct wlayout* L, int ref) {
+    if (!lay_ok(L, "bgimg")) return 0;
+    if (ref < 0 || ref >= L->ndbg) { w_log("[lay] bgimg ref %d out of range (ndbg %d)\n", ref, L->ndbg); return 0; }
+    return &L->dbg[ref];
+}
+const int32_t* wlay_radii(const struct wlayout* L, int ref) { return lay_ok(L, "radii") ? L->rad[ref] : 0; }
 const char* wlay_text(const struct wlayout* L) { return L->text.p; }
 int wlay_hits(const struct wlayout* L, const struct dhit** hits) { *hits = L->hits; return L->nhits; }
 
 int wlay_node_rect(const struct wlayout* L, int node, int32_t* x, int32_t* y, int32_t* w, int32_t* h) {
     // node_box is sized for the DOM at layout time; scripts may have grown it since
+    if (!lay_ok(L, "node_rect")) return 0;
     if (node < 0 || node >= L->d->nn || node >= L->node_box_n) return 0;
     int b = L->node_box[node];
     if (b < 0) return 0;

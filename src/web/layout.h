@@ -92,6 +92,9 @@ struct wlayout;
 struct wlayout* wlay_run(struct wdom* d, struct wstyleset* ss, int vw, int vh,
                          const struct wlay_images* imgs);
 void wlay_free(struct wlayout* L);
+// Sanity sweep over every live layout; logs and counts the ones a stray write damaged. Called after
+// each engine job (op names the job that ran last), so a corruption has a witness.
+int  wlay_check_all(int op);
 
 int  wlay_doc_height(const struct wlayout* L);   // px
 int  wlay_doc_width(const struct wlayout* L);    // px

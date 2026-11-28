@@ -1,3 +1,7 @@
+// this cant be real
+// i cant believe my eyes (must be outta my mind)
+// i hate ye kanye i miss the old kanye
+
 #include "vga.h"
 #include "terminal.h"
 #include "gdt.h"

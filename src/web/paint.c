@@ -558,6 +558,7 @@ void wpaint(const struct wlayout* L, struct wsurf* s, int scroll_y, const struct
         }
         case DI_BGIMG: {
             const struct dbgimg* bgi = wlay_bgimg(L, d->ref);
+            if (!bgi) break;
             struct wdom* sdom = 0; const struct wstyleset* sss = 0; int sroot = -1;
             int is_svg = env && env->svg && env->svg(env->ctx, bgi->img, &sdom, &sss, &sroot);
             const struct wimg* im = !is_svg && env && env->image ? env->image(env->ctx, bgi->img) : 0;

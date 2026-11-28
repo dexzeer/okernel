@@ -1872,7 +1872,13 @@ static void lay_ifc_run(struct wlayout* L, int bi, int32_t content_w, int32_t* h
             struct lbox* ab = &L->b[a];
             ab->pax = rb->pax + cleft;
             ab->pay = rb->pay + ctop;
-            ab->cbh = -1;
+            // percentage heights of atomic inlines resolve against the height
+            // of the containing block (the IFC's parent), not the IFC itself
+            int32_t pch = -1;
+            int pc = rb->parent;
+            if (pc >= 0 && (L->b[pc].flags & BF_HEIGHT_DEF))
+                pch = L->b[pc].h - L->b[pc].b[0] - L->b[pc].b[2] - L->b[pc].p[0] - L->b[pc].p[2];
+            ab->cbh = pch;
             lay_box(L, a, content_w, -1, -1);
         } else if (items[i].kind == IT_FLOAT) {
             int fb = items[i].box;
