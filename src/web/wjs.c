@@ -2067,20 +2067,13 @@ void wjs_inject_scriptlets(struct wjs* js, const char* src, int len) {
 int wjs_free(struct wjs* js) {
     if (!js) return 1;
 #if defined(KERNEL) && KERNEL
-    extern int okai_in_engine(void);
-    if (okai_in_engine()) {
-        // ANY realm teardown while an engine task is on the stack is unsafe: a nested delivery
-        // (the pump's fetch_done path) can be running page code whose call chain crosses into this
-        // realm (widget refreshes free the challenge realm mid-verdict-processing). Deferring keeps
-        // the dead realm's code/heap alive for the task to finish; the doc+realm leak is bounded.
-        js->dead = 1;
-        return 0;
-    }
     if (js->in_run) {
-        // a slice is executing in (or suspended out of) this realm: freeing the realm now is a
-        // use-after-free the moment the engine resumes the task (frame navigation/teardown during
-        // the challenge's compute work did exactly that). Mark dead, keep everything allocated,
-        // and let the DOM teardown defer too. The realm leaks (bounded, one per occurrence).
+        // A slice is executing in (or suspended out of) THIS realm: freeing it now is a
+        // use-after-free the moment the engine resumes the task (frame navigation/teardown
+        // during the challenge's compute work did exactly that). Mark dead, keep everything
+        // allocated, and let the DOM teardown defer too; the realm leaks (bounded, one per
+        // occurrence). in_run stays > 0 across an await/suspension (wjs_run only decrements it
+        // when the task truly returns), so this alone also covers a task parked in the pump.
         js->dead = 1;
         return 0;
     }
