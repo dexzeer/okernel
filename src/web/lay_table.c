@@ -99,6 +99,19 @@ static int build_grid(struct wlayout* L, int bi, struct tstate* t) {
 static void column_widths(struct wlayout* L, int bi, struct tstate* t) {
     int nc = t->ncols;
     for (int i = 0; i < nc; i++) { t->cmin[i] = 0; t->cmax[i] = 0; t->cpct[i] = 0; t->cfix[i] = -1; t->cbp[i] = 0; }
+    // collapsed borders shared with the neighbour count half into each
+    // column (css2.1 17.6.1: the border is centred on the grid line)
+    int collapse = L->b[bi].st->border_collapse;
+    int32_t hb[MAXCOL + 1];                 // half of the collapsed border at each boundary
+    for (int i = 0; i <= nc; i++) hb[i] = 0;
+    if (collapse) {
+        for (int k = 0; k < t->ncells; k++) {
+            struct tcell* tc = &t->cells[k];
+            struct lbox* cb = &L->b[tc->box];
+            if (tc->col > 0) { int32_t v = cb->st->bw[3] / 2; if (v > hb[tc->col]) hb[tc->col] = v; }
+            if (tc->col + tc->cs < nc) { int32_t v = cb->st->bw[1] / 2; if (v > hb[tc->col + tc->cs]) hb[tc->col + tc->cs] = v; }
+        }
+    }
     // <col width> hints
     int ci = 0;
     for (int c = L->b[bi].first; c >= 0 && ci < nc; c = L->b[c].next) {
@@ -117,6 +130,12 @@ static void column_widths(struct wlayout* L, int bi, struct tstate* t) {
             if ((pass == 0) != (tc->cs == 1)) continue;
             int32_t mn, mx;
             lay_intrinsic(L, tc->box, &mn, &mx);
+            if (collapse) {                 // the intrinsic counts the full borders
+                mn -= hb[tc->col] + hb[tc->col + tc->cs];
+                mx -= hb[tc->col] + hb[tc->col + tc->cs];
+                if (mn < 0) mn = 0;
+                if (mx < mn) mx = mn;
+            }
             struct lbox* cb = &L->b[tc->box];
             const struct wlen* w = &cb->st->width;
             if (pass == 0) {
@@ -126,10 +145,12 @@ static void column_widths(struct wlayout* L, int bi, struct tstate* t) {
                 if (w->t == WL_LEN) {
                     if (w->pct) { if (w->pct > t->cpct[i]) t->cpct[i] = w->pct; }
                     else {
-                        int32_t fw = w->px + (cb->st->box_sizing == BX_BORDER ? 0 : cb->p[1] + cb->p[3] + cb->b[1] + cb->b[3]);
+                        int32_t fw = w->px + (cb->st->box_sizing == BX_BORDER ? 0 : cb->p[1] + cb->p[3])
+                            + (collapse ? hb[tc->col] + hb[tc->col + tc->cs] : cb->b[1] + cb->b[3]);
                         if (fw > t->cfix[i]) t->cfix[i] = fw;
                     }
-                    int32_t bp = cb->p[1] + cb->p[3] + cb->b[1] + cb->b[3];
+                    int32_t bp = cb->p[1] + cb->p[3]
+                        + (collapse ? hb[tc->col] + hb[tc->col + tc->cs] : cb->b[1] + cb->b[3]);
                     if (bp > t->cbp[i]) t->cbp[i] = bp;
                 }
             } else {
@@ -321,12 +342,19 @@ void lay_table(struct wlayout* L, int bi, int32_t avail, int32_t* w_out, int32_t
         struct lbox* rb = &L->b[t->rows[r]];
         if (rb->st->height.t == WL_LEN && !rb->st->height.pct) rowh[r] = rb->st->height.px;
     }
+    int collapse2 = b->st->border_collapse;
     for (int k = 0; k < t->ncells; k++) {
         struct tcell* tc = &t->cells[k];
         int c1 = tc->col + tc->cs;
         if (c1 > nc) c1 = nc;
         int32_t cw = colx[c1] - hs - colx[tc->col];
         struct lbox* cb = &L->b[tc->box];
+        // collapsed borders: the cell's border box covers the column plus its
+        // own half-borders sticking into the neighbours
+        if (collapse2) {
+            if (tc->col > 0) cw += cb->b[3] / 2;
+            if (c1 < nc) cw += cb->b[1] / 2;
+        }
         lb_resolve_box_sides(L, tc->box, cw);
         cb = &L->b[tc->box];
         cb->pax = b->pax + cleft + colx[tc->col];
@@ -458,9 +486,12 @@ void lay_table(struct wlayout* L, int bi, int32_t avail, int32_t* w_out, int32_t
         cb->x = cx - (L->b[t->rowgroup[tc->row]].x) - rb->x;
         cb->y = 0;
         if (collapse) {
-            // collapsed borders: neighbouring cells share the border line
-            if (tc->col > 0) { cb->x -= cb->b[3]; cb->w += cb->b[3]; }
-            if (tc->row > 0) { cb->y -= cb->b[0]; cb->h += cb->b[0]; }
+            // collapsed borders: vertically the rows keep their full border
+            // boxes and overlap on the shared line; horizontally the column
+            // width counts only the halves and the border is centred on the
+            // grid line
+            if (tc->col > 0 && cb->b[3] > 0) cb->x -= cb->b[3] / 2;
+            if (tc->row > 0 && cb->b[0] > 0) { cb->y -= cb->b[0]; cb->h += cb->b[0]; }
         }
         cb->lparent = rw;
         cb->pax = rb->pax + cb->x;
