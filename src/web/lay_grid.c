@@ -1451,9 +1451,12 @@ void lay_grid(struct wlayout* L, int bi, int32_t content_w, int32_t* content_h) 
         // a definite inline size and a ratio make the block size transferred:
         // stretch does not apply (css-sizing-4 5.1)
         int trh = cb->st->aspect_ratio > 0 && cb->st->width.t == WL_LEN && !(cb->st->contain & CT_SIZE);
+        // auto block margins absorb the free space, so the item does not stretch
+        int am0 = cb->st->margin[0].t == WL_AUTO, am2 = cb->st->margin[2].t == WL_AUTO;
+        int am1 = cb->st->margin[1].t == WL_AUTO, am3 = cb->st->margin[3].t == WL_AUTO;
         // a percentage height resolves against the (now definite) row area, which
         // equals the stretch size, so it stretches like an auto height
-        if ((as == AL_STRETCH || as == AL_NORMAL) && (cb->st->height.t != WL_LEN || cb->st->height.pct) && cb->kind != LB_REPLACED && !trh) {
+        if ((as == AL_STRETCH || as == AL_NORMAL) && !(am0 || am2) && (cb->st->height.t != WL_LEN || cb->st->height.pct) && cb->kind != LB_REPLACED && !trh) {
             int32_t want = ch - cb->m[0] - cb->m[2];
             if (want > cb->h) lay_box(L, gi->box, cw, cb->w, want);
             cb = &L->b[gi->box];
@@ -1486,9 +1489,20 @@ void lay_grid(struct wlayout* L, int bi, int32_t content_w, int32_t* content_h) 
                 grid_trim_item(L, g, s, gi);
             }
         }
+        // auto margins absorb the free space in the alignment context before
+        // align-self/justify-self are applied (css-align-3 5.2); with free
+        // space <= 0 they are 0 and the alignment applies
         int32_t ox = cb->m[3], oy = cb->m[0];
         int32_t fx = cw - cb->w - cb->m[1] - cb->m[3];
         int32_t fy = ch - cb->h - cb->m[0] - cb->m[2];
+        if (fx > 0 && (am1 || am3)) {
+            ox = (am1 && am3) ? fx / 2 : am3 ? fx : 0;
+            js = AL_START;
+        }
+        if (fy > 0 && (am0 || am2)) {
+            oy = (am0 && am2) ? fy / 2 : am0 ? fy : 0;
+            as = AL_START;
+        }
         if (js == AL_CENTER) ox += fx / 2;
         else if (js == AL_END || js == AL_RIGHT) ox += fx;
         if (as == AL_CENTER) oy += fy / 2;
