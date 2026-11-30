@@ -824,7 +824,7 @@ static const struct kw KW_ALIGN[] = {
     {"normal", AL_NORMAL}, {"start", AL_WM_START}, {"end", AL_WM_END}, {"flex-start", AL_START},
     {"flex-end", AL_END}, {"self-start", AL_WM_START}, {"self-end", AL_WM_END},
     {"center", AL_CENTER}, {"stretch", AL_STRETCH}, {"baseline", AL_BASELINE},
-    {"first baseline", AL_BASELINE}, {"last baseline", AL_BASELINE},
+    {"first baseline", AL_BASELINE}, {"last baseline", AL_LAST_BASELINE},
     {"space-between", AL_SPACE_BETWEEN}, {"space-around", AL_SPACE_AROUND},
     {"space-evenly", AL_SPACE_EVENLY}, {"auto", AL_AUTO}, {"left", AL_LEFT}, {"right", AL_RIGHT},
     {"safe center", AL_CENTER}, {"unsafe center", AL_CENTER}, {"safe end", AL_WM_END},

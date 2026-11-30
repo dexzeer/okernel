@@ -1340,6 +1340,46 @@ void lay_grid(struct wlayout* L, int bi, int32_t content_w, int32_t* content_h) 
         for (int r = gi->r0; r < gi->r1; r++) have += rowh[r];
         if (h > have) rowh[gi->r1 - 1] += h - have;
     }
+    // baseline self-alignment (css-align-3 8.3, css-grid-1 10.5): items of a
+    // row sharing 'baseline' align their shared first/last baselines; the
+    // shift can grow an auto row. Orthogonal items fall back to align-self.
+    int32_t bshift[MAXGI];
+    int8_t btype[MAXGI];
+    memset(btype, -1, sizeof btype);
+    for (int r = 0; r < nr; r++) {
+        int32_t topf = -0x7fffffff, topl = -0x7fffffff;
+        for (int k = 0; k < g->nitems; k++) {
+            struct gitem* gi = &g->items[k];
+            if (gi->r0 != r || gi->r1 != r + 1) continue;
+            struct lbox* cb = &L->b[gi->box];
+            const struct wstyle* is = cb->st;
+            if (is->wmode != s->wmode || cb->kind == LB_REPLACED) continue;
+            int a = is->align_self == AL_AUTO ? s->align_items : is->align_self;
+            if (a != AL_BASELINE && a != AL_LAST_BASELINE) continue;
+            if (a == AL_BASELINE ? cb->baseline < 0 : cb->last_baseline < 0) continue;
+            int32_t off = cb->m[0] + (a == AL_BASELINE ? cb->baseline : cb->last_baseline);
+            if (a == AL_BASELINE) { if (off > topf) topf = off; }
+            else if (off > topl) topl = off;
+        }
+        if (topf < -0x40000000 && topl < -0x40000000) continue;
+        int32_t grow = 0;
+        for (int k = 0; k < g->nitems; k++) {
+            struct gitem* gi = &g->items[k];
+            if (gi->r0 != r || gi->r1 != r + 1) continue;
+            struct lbox* cb = &L->b[gi->box];
+            const struct wstyle* is = cb->st;
+            int a = is->align_self == AL_AUTO ? s->align_items : is->align_self;
+            if ((a != AL_BASELINE && a != AL_LAST_BASELINE) || is->wmode != s->wmode || cb->kind == LB_REPLACED) continue;
+            int32_t rel = a == AL_BASELINE ? cb->baseline : cb->last_baseline;
+            int32_t top = a == AL_BASELINE ? topf : topl;
+            if (rel < 0) continue;
+            btype[k] = (int8_t)(a == AL_BASELINE ? 0 : 1);
+            bshift[k] = top - (cb->m[0] + rel);
+            int32_t need = bshift[k] + cb->h + cb->m[2];
+            if (need > grow) grow = need;
+        }
+        if (grow > rowh[r] && g->rows[r].maxk == TK_AUTO) rowh[r] = grow;
+    }
     // fr rows with a definite height
     if (inner_h >= 0) {
         int64_t frs = 0;
@@ -1493,6 +1533,10 @@ void lay_grid(struct wlayout* L, int bi, int32_t content_w, int32_t* content_h) 
         // align-self/justify-self are applied (css-align-3 5.2); with free
         // space <= 0 they are 0 and the alignment applies
         int32_t ox = cb->m[3], oy = cb->m[0];
+        if (btype[k] >= 0) {          // baseline-aligned: the shift sets the y
+            oy = bshift[k];
+            as = AL_START;
+        }
         int32_t fx = cw - cb->w - cb->m[1] - cb->m[3];
         int32_t fy = ch - cb->h - cb->m[0] - cb->m[2];
         if (fx > 0 && (am1 || am3)) {

@@ -85,7 +85,8 @@ enum { FW_NOWRAP, FW_WRAP, FW_WRAP_REV };
 enum { AL_NORMAL, AL_START, AL_END, AL_CENTER, AL_STRETCH, AL_BASELINE, AL_SPACE_BETWEEN,
        AL_SPACE_AROUND, AL_SPACE_EVENLY, AL_AUTO, AL_LEFT, AL_RIGHT,
        AL_WM_START, AL_WM_END,   // start / end of the writing mode, unlike flex-start / flex-end (AL_START / AL_END)
-       AL_FLOW_START, AL_FLOW_END };  // grid-lanes: follow the placement direction (flipped by fill-reverse)
+       AL_FLOW_START, AL_FLOW_END,  // grid-lanes: follow the placement direction (flipped by fill-reverse)
+       AL_LAST_BASELINE };
 // background-repeat: x | y << 2, each axis BGR_*
 enum { BGR_REPEAT, BGR_NO_REPEAT, BGR_SPACE, BGR_ROUND };
 enum { BG_REPEAT = 0, BG_REPEAT_X = 4, BG_REPEAT_Y = 1, BG_NO_REPEAT = 5 };
