@@ -1095,7 +1095,16 @@ void lay_grid(struct wlayout* L, int bi, int32_t content_w, int32_t* content_h) 
     const struct wstyle* s = gb->st;
     int32_t inner_h = (gb->flags & BF_HEIGHT_DEF) ? gb->h - gb->b[0] - gb->b[2] - gb->p[0] - gb->p[2] : -1;
     int32_t gapc = wl_resolve(s->column_gap, content_w, 0);
-    int32_t gapr = wl_resolve(s->row_gap, inner_h > 0 ? inner_h : 0, 0);
+    // a percentage row gap resolves against the content-box height; when the
+    // height is indefinite a definite min-height is the basis
+    int32_t hbasis = 0;
+    if (inner_h > 0) hbasis = inner_h;
+    else if (s->min_h.t == WL_LEN) {
+        hbasis = s->min_h.px;
+        if (s->box_sizing == BX_BORDER) hbasis -= gb->b[0] + gb->b[2] + gb->p[0] + gb->p[2];
+        if (hbasis < 0) hbasis = 0;
+    }
+    int32_t gapr = wl_resolve(s->row_gap, hbasis, 0);
     grid_place(L, bi, g, content_w, gapc, 0, 0, 0);
     int nc = g->ncols;
     // subgrid children (css-grid-2): collect them, place their items within
