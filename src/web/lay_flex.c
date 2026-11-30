@@ -14,6 +14,8 @@ struct fitem {
     int32_t cross;                   // border-box cross size
     int32_t line;
     int32_t mainpos, crosspos;
+    int8_t btype;                    // baseline self-alignment: 0 first, 1 last, -1 none
+    int32_t bshift;                  // border-box top offset within the line
 };
 
 static int32_t resolve_main_len(struct wlen l, int32_t basis, int def) {
@@ -81,6 +83,7 @@ void lay_flex(struct wlayout* L, int bi, int32_t content_w, int32_t* content_h) 
     for (int i = 0; i < n; i++) {
         struct fitem* it = &items[i];
         memset(it, 0, sizeof *it);
+        it->btype = -1;
         int c = order[i];
         it->box = c;
         lb_resolve_box_sides(L, c, content_w);
@@ -396,6 +399,63 @@ void lay_flex(struct wlayout* L, int bi, int32_t content_w, int32_t* content_h) 
             }
         }
     }
+    // baseline self-alignment (css-align-3 8.3): items of a line sharing
+    // 'baseline' align their shared first/last baseline; the shift can grow
+    // the line. Column flex: the cross axis is orthogonal, falls back.
+    // wrap-reverse: the line's cross axis is mirrored (align from the end).
+    if (row) {
+        int wrev = s->flex_wrap == FW_WRAP_REV;
+        for (int ln = 0; ln < nlines; ln++) {
+            int32_t topf = -0x7fffffff, topl = -0x7fffffff;
+            for (int i = line_start[ln]; i < line_start[ln + 1]; i++) {
+                struct fitem* it = &items[i];
+                struct lbox* cb = &L->b[it->box];
+                if (cb->kind == LB_REPLACED || cb->st->wmode != s->wmode) continue;
+                int al2 = cb->st->align_self == AL_AUTO ? s->align_items : cb->st->align_self;
+                if (al2 != AL_BASELINE && al2 != AL_LAST_BASELINE) continue;
+                if (it->auto_c0 || it->auto_c1) continue;   // auto margins win
+                if (al2 == AL_BASELINE ? cb->baseline < 0 : cb->last_baseline < 0) continue;
+                int32_t rel = al2 == AL_BASELINE ? cb->baseline : cb->last_baseline;
+                int32_t off = wrev ? it->crossm1 + (it->cross - rel)
+                                   : it->crossm0 + rel;
+                if (al2 == AL_BASELINE) { if (off > topf) topf = off; }
+                else if (off > topl) topl = off;
+            }
+            if (topf < -0x40000000 && topl < -0x40000000) continue;
+            int32_t grow = 0, maxd = 0;
+            for (int i = line_start[ln]; i < line_start[ln + 1]; i++) {
+                struct fitem* it = &items[i];
+                struct lbox* cb = &L->b[it->box];
+                if (cb->kind == LB_REPLACED || cb->st->wmode != s->wmode) continue;
+                int al2 = cb->st->align_self == AL_AUTO ? s->align_items : cb->st->align_self;
+                if (al2 != AL_BASELINE && al2 != AL_LAST_BASELINE) continue;
+                if (it->auto_c0 || it->auto_c1) continue;   // auto margins win
+                int32_t rel = al2 == AL_BASELINE ? cb->baseline : cb->last_baseline;
+                if (rel < 0) continue;
+                int32_t top = al2 == AL_BASELINE ? topf : topl;
+                it->btype = (int8_t)(al2 == AL_BASELINE ? 0 : 1);
+                if (wrev) {
+                    int32_t want = top + rel;
+                    if (want > grow) grow = want;
+                } else {
+                    it->bshift = top - rel;
+                    int32_t need = it->bshift + it->cross + it->crossm1;
+                    if (need > grow) grow = need;
+                }
+            }
+            if (wrev) maxd = (topf > topl ? topf : topl);
+            if (grow > line_cross[ln]) line_cross[ln] = grow;
+            if (wrev)
+                for (int i = line_start[ln]; i < line_start[ln + 1]; i++) {
+                    struct fitem* it = &items[i];
+                    struct lbox* cb = &L->b[it->box];
+                    if (it->btype < 0) continue;
+                    int al2 = cb->st->align_self == AL_AUTO ? s->align_items : cb->st->align_self;
+                    int32_t rel = al2 == AL_BASELINE ? cb->baseline : cb->last_baseline;
+                    it->bshift = line_cross[ln] - maxd - rel;
+                }
+        }
+    }
     // ---- container cross size / align-content ----
     int32_t total_cross = 0;
     for (int ln = 0; ln < nlines; ln++) total_cross += line_cross[ln];
@@ -495,11 +555,13 @@ void lay_flex(struct wlayout* L, int bi, int32_t content_w, int32_t* content_h) 
             int32_t lc = line_cross[ln];
             int32_t outer = it->cross + it->crossm0 + it->crossm1;
             int32_t off = 0;
+            // auto cross margins absorb the free space before any alignment
             if (it->auto_c0 && it->auto_c1) off = (lc - outer) / 2;
             else if (it->auto_c0) off = lc - outer;
+            else if (it->btype >= 0) off = it->bshift - it->crossm0;
             else if (al == AL_END) off = lc - outer;
             else if (al == AL_CENTER) off = (lc - outer) / 2;
-            if (s->flex_wrap == FW_WRAP_REV) off = lc - outer - off;
+            if (s->flex_wrap == FW_WRAP_REV && it->btype < 0) off = lc - outer - off;
             it->crosspos = line_off[ln] + off + it->crossm0;
             it->line = ln;
         }
