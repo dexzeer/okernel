@@ -64,6 +64,9 @@ uint32_t wdoc_background(struct wdoc* d);
 struct wdom* wdoc_dom(struct wdoc* d);
 // Mark the DOM changed (form typing, scripts): restyle + relayout next update.
 void wdoc_invalidate(struct wdoc* d);
+// A control's value changed (typing / checkbox): re-emit the display list only
+// (the box is unaffected), so a keystroke does not restyle + relayout the page.
+void wdoc_value_changed(struct wdoc* d);
 // The adblocker's hide rules are re-collected when the DOM changes
 // (called by the script mutation hooks in wjs.c; picked up by wdoc_update).
 void wdoc_ablock_touch(struct wdoc* d);
@@ -71,8 +74,12 @@ void wdoc_ablock_touch(struct wdoc* d);
 int  wdoc_anchor_y(struct wdoc* d, const char* frag);
 // Stylesheets not yet delivered (gate the first paint).
 int  wdoc_pending_css(struct wdoc* d);
-// 1 if any painted content is position:fixed (scroll must repaint fully).
+// 1 if any painted content is position:fixed (scroll must repaint those rects).
 int  wdoc_has_fixed(struct wdoc* d);
+// Outermost position:fixed boxes in viewport px (top-level fixed containers).
+// Returns the count written (at most max), 0 when none, -1 when too many to list.
+struct wdoc_frect { int x, y, w, h; };
+int  wdoc_fixed_rects(struct wdoc* d, struct wdoc_frect* out, int max);
 // Border box of a node in document px; 0 if it has no box.
 int  wdoc_node_rect(struct wdoc* d, int node, int* x, int* y, int* w, int* h);
 // the same box in LU (1/64 px), no rounding: getBoundingClientRect answers LayoutUnit-exact values

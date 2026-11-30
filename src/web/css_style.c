@@ -511,7 +511,49 @@ int css_set_add_sheet(struct wstyleset* ss, const char* text, int len, const cha
 
 int css_set_add_sheet_ex(struct wstyleset* ss, const char* text, int len, const char* base_url,
                          int before_idx, const char* media, int media_len) {
+    return css_set_add_sheet_enc(ss, text, len, base_url, before_idx, media, media_len, 0);
+}
+
+int css_set_add_sheet_enc(struct wstyleset* ss, const char* text, int len, const char* base_url,
+                          int before_idx, const char* media, int media_len, const char* enc) {
     if (ss->nsheets >= MAX_SHEETS) return -1;
+    const char* alloc_text = 0;
+    {   // charset: a BOM wins, then an ASCII @charset "label"; decode before parsing
+        const unsigned char* u = (const unsigned char*)text;
+        char label[64];
+        int have_label = 0;
+        if (len >= 3 && u[0] == 0xEF && u[1] == 0xBB && u[2] == 0xBF) { text += 3; len -= 3; }
+        else if (len >= 2 && ((u[0] == 0xFF && u[1] == 0xFE) || (u[0] == 0xFE && u[1] == 0xFF))) {
+            // the BOM decides (wcharset_decode reads it); no @charset override
+        } else if (len >= 10 && !memcmp(text, "@charset ", 9)) {
+            int i = 9;
+            while (i < len && (text[i] == ' ' || text[i] == '\t')) i++;
+            if (i < len && (text[i] == '"' || text[i] == '\'')) {
+                char q = text[i];
+                i++;
+                int n = 0;
+                while (i < len && text[i] != q && n < 63) label[n++] = text[i++];
+                if (i < len && text[i] == q) {
+                    i++;
+                    label[n] = 0;
+                    while (i < len && w_isspace((unsigned char)text[i])) i++;
+                    if (i < len && text[i] == ';') {
+                        i++;
+                        have_label = 1;
+                        text += i; len -= i;    // the @charset rule itself is not parsed
+                    }
+                }
+            }
+        }
+        if (have_label || (enc && !alloc_text) || (len > 0 && (unsigned char)text[0] >= 0x80)) {
+            int dl = 0;
+            const char* lab = have_label ? label : enc;
+            if (lab || (len > 0 && (unsigned char)text[0] >= 0x80)) {
+                char* dec = wcharset_decode(text, len, lab, &dl, 0, 0);
+                if (dec) { alloc_text = text = dec; len = dl; }
+            }
+        }
+    }
     {   // an XHTML <style> wraps its CSS in a CDATA section: only the XML parser would take that away
         int i0 = 0;
         while (i0 < len && w_isspace((unsigned char)text[i0])) i0++;
@@ -533,6 +575,7 @@ int css_set_add_sheet_ex(struct wstyleset* ss, const char* text, int len, const 
     while (b[n] && n < 255) { sh->base[n] = b[n]; n++; }
     sh->base[n] = 0;
     csheet_parse(sh, &ss->d->atoms, text, len);
+    if (alloc_text) w_free(alloc_text);
     int at = (before_idx < 0 || before_idx > ss->nsheets) ? ss->nsheets : before_idx;
     for (int i = ss->nsheets; i > at; i--) ss->sheets[i] = ss->sheets[i - 1];
     ss->sheets[at] = sh;
@@ -844,6 +887,7 @@ static int mq_len_px(const char* s, int len, int32_t* px_milli) {
 }
 
 static int mq_scripting;   // document scripting flag for the pass being evaluated
+static int mq_scheme = 1;  // prefers-color-scheme: 1 = dark (default), 0 = light
 
 static int mq_feature(const char* s, int len, int vw, int vh) {
     cv_trim(&s, &len);
@@ -902,7 +946,7 @@ static int mq_feature(const char* s, int len, int vw, int vh) {
     if (w_ieq(name, nl, "max-device-width")) return val && mq_len_px(val, vl, &px) && 1920000 <= px;
     if (w_ieq(name, nl, "orientation"))
         return val && (w_ieq(val, vl, "landscape") ? vw >= vh : vw < vh);
-    if (w_ieq(name, nl, "prefers-color-scheme")) return val && w_ieq(val, vl, "light");
+    if (w_ieq(name, nl, "prefers-color-scheme")) return val && w_ieq(val, vl, mq_scheme ? "dark" : "light");
     if (w_ieq(name, nl, "prefers-reduced-motion")) return !val || w_ieq(val, vl, "no-preference");
     if (w_ieq(name, nl, "prefers-reduced-transparency") || w_ieq(name, nl, "prefers-contrast") ||
         w_ieq(name, nl, "forced-colors") || w_ieq(name, nl, "inverted-colors"))
@@ -1013,6 +1057,9 @@ static int mq_eval(const char* s, int len, int vw, int vh) {
     }
     return count ? any : 1;
 }
+
+void css_set_color_scheme(int dark) { mq_scheme = dark ? 1 : 0; }
+int css_color_scheme(void) { return mq_scheme; }
 
 int css_media_eval(const char* q, int len, int vw, int vh, int scripting) {
     int saved = mq_scripting;
@@ -1611,6 +1658,102 @@ static void bg_image(struct cctx* c, const char* s, int len) {
     }
     struct wgrad g;
     if (parse_gradient(c, layer, ll, &g)) st->bg_grad = (int16_t)grad_add(c->ss, &g);
+}
+
+// ---- css <position> (background-position / object-position) -----------------
+// component = [left|right|center] [offset]? | [top|bottom] [offset]? | offset
+// offset = <length-percentage> | calc(...). Returns 1 when the value parsed.
+struct poscomp { const char* kw; int kwl; const char* off; int offl; };
+
+static int pos_is_offset(struct cctx* c, const char* s, int len, struct wlen* out) {
+    cv_trim(&s, &len);
+    if (!len) return 0;
+    if (w_ieq_prefix(s, len, "calc(")) return calc_eval(c, s, len, c->s->font_size, out, 0);
+    int32_t m; int u;
+    if (!cv_number(s, len, &m, &u)) return 0;
+    if (u < len && s[u] == '%') { out->px = 0; out->pct = m / 10; out->t = WL_LEN; return 1; }
+    if (u < len) {
+        int un = cv_unit(s + u, len - u);
+        if (un < 0) return 0;
+        *out = wl_px(unit_lu(c, m, un, c->s->font_size));
+        return 1;
+    }
+    // unitless: only 0 is a valid <length-percentage>
+    if (m == 0) { *out = wl_px(0); return 1; }
+    return 0;
+}
+
+static void pos_value(struct cctx* c, const struct poscomp* cp, struct wlen* o) {
+    if (w_ieq(cp->kw, cp->kwl, "left") || w_ieq(cp->kw, cp->kwl, "top")) {
+        if (cp->off) { struct wlen d; if (pos_is_offset(c, cp->off, cp->offl, &d)) { o->px = d.px; o->pct = d.pct; o->t = WL_LEN; } }
+        else *o = wl_px(0);
+    } else if (w_ieq(cp->kw, cp->kwl, "right") || w_ieq(cp->kw, cp->kwl, "bottom")) {
+        if (cp->off) { struct wlen d; if (pos_is_offset(c, cp->off, cp->offl, &d)) { o->px = -d.px; o->pct = 10000 - d.pct; o->t = WL_LEN; } }
+        else { o->px = 0; o->pct = 10000; o->t = WL_LEN; }
+    } else if (w_ieq(cp->kw, cp->kwl, "center")) {
+        o->px = 0; o->pct = 5000; o->t = WL_LEN;
+    } else {
+        struct wlen d;
+        if (cp->off && pos_is_offset(c, cp->off, cp->offl, &d)) { o->px = d.px; o->pct = d.pct; o->t = WL_LEN; }
+        else *o = wl_px(0);
+    }
+}
+
+// Parse the full <position> into out[0] (x) and out[1] (y). Missing axes = center.
+static int position_parse(struct cctx* c, const char* raw, int len, struct wlen out[2]) {
+    int pos = 0; const char* t; int tl;
+    struct poscomp comps[2];
+    int n = 0;
+    memset(comps, 0, sizeof comps);
+    while (cv_next(raw, len, &pos, &t, &tl)) {
+        struct wlen v;
+        if (w_ieq(t, tl, "left") || w_ieq(t, tl, "right") || w_ieq(t, tl, "top") ||
+            w_ieq(t, tl, "bottom") || w_ieq(t, tl, "center")) {
+            if (n >= 2) return 0;
+            comps[n].kw = t; comps[n].kwl = tl; comps[n].off = 0; comps[n].offl = 0;
+            if (!w_ieq(t, tl, "center")) {                 // center never takes an offset
+                int save = pos; const char* t2; int t2l;
+                if (cv_next(raw, len, &save, &t2, &t2l)) {
+                    int32_t m; int u;
+                    int isoff = w_ieq_prefix(t2, t2l, "calc(") ||
+                                (cv_number(t2, t2l, &m, &u) &&
+                                 (u < t2l ? (t2[u] == '%' || cv_unit(t2 + u, t2l - u) >= 0) : m == 0));
+                    if (isoff) { comps[n].off = t2; comps[n].offl = t2l; pos = save; }
+                }
+            }
+            n++;
+        } else if (pos_is_offset(c, t, tl, &v)) {
+            if (n >= 2) return 0;
+            comps[n].kw = 0; comps[n].kwl = 0; comps[n].off = t; comps[n].offl = tl;
+            n++;
+        } else return 0;
+    }
+    if (!n) return 0;
+    // axis kinds: 0 = bare length (horizontal), 1 = horizontal, 2 = vertical
+    int kind[2] = {0, 0};
+    for (int i = 0; i < n; i++) {
+        if (!comps[i].kw) kind[i] = 0;
+        else if (w_ieq(comps[i].kw, comps[i].kwl, "top") || w_ieq(comps[i].kw, comps[i].kwl, "bottom")) kind[i] = 2;
+        else if (w_ieq(comps[i].kw, comps[i].kwl, "left") || w_ieq(comps[i].kw, comps[i].kwl, "right")) kind[i] = 1;
+        else kind[i] = 3;                                    // center: either axis
+    }
+    if (n == 1) {
+        // a lone vertical keyword positions y (x = center); anything else is x
+        if (kind[0] == 2) { pos_value(c, &comps[0], &out[1]); out[0].px = 0; out[0].pct = 5000; out[0].t = WL_LEN; }
+        else { pos_value(c, &comps[0], &out[0]); out[1].px = 0; out[1].pct = 5000; out[1].t = WL_LEN; }
+        return 1;
+    }
+    // "top ..." / "center right ..." order: the vertical (or a leading center
+    // before a horizontal keyword) component belongs to y -> swap into x,y
+    int swap = n == 2 && ((kind[0] == 2 && kind[1] != 2) || (kind[0] == 3 && kind[1] == 1));
+    const struct poscomp* xp = &comps[swap ? 1 : 0];
+    const struct poscomp* yp = &comps[swap ? 0 : 1];
+    // x gets left/right/center/length; y gets top/bottom/center/length
+    if (xp->kw && (w_ieq(xp->kw, xp->kwl, "top") || w_ieq(xp->kw, xp->kwl, "bottom"))) return 0;
+    if (yp->kw && (w_ieq(yp->kw, yp->kwl, "left") || w_ieq(yp->kw, yp->kwl, "right"))) return 0;
+    pos_value(c, xp, &out[0]);
+    pos_value(c, yp, &out[1]);
+    return 1;
 }
 
 static void bg_pos_one(struct cctx* c, const char* s, int len, int axis) {
@@ -2779,13 +2922,9 @@ static void apply_decl(struct cctx* c, int p, const struct cdecl* d) {
     case P_BG_POS_X: {
         raw = draw_of(c, d, &len);
         // "background-position: x y" arrives here as one raw value
-        int q = 0; const char* t1; int t1l; const char* t2; int t2l;
-        if (cv_next(raw, len, &q, &t1, &t1l) && cv_next(raw, len, &q, &t2, &t2l)) {
-            int swap = w_ieq(t1, t1l, "top") || w_ieq(t1, t1l, "bottom") ||
-                       w_ieq(t2, t2l, "left") || w_ieq(t2, t2l, "right");
-            if (swap) { bg_pos_one(c, t2, t2l, 0); bg_pos_one(c, t1, t1l, 1); }
-            else { bg_pos_one(c, t1, t1l, 0); bg_pos_one(c, t2, t2l, 1); }
-        } else {
+        struct wlen pp[2];
+        if (position_parse(c, raw, len, pp)) { c->s->bg_pos[0] = pp[0]; c->s->bg_pos[1] = pp[1]; }
+        else {
             if (len && (w_ieq(raw, len, "top") || w_ieq(raw, len, "bottom"))) {
                 bg_pos_one(c, "center", 6, 0); bg_pos_one(c, raw, len, 1);
             } else {
@@ -3370,30 +3509,8 @@ static void apply_decl(struct cctx* c, int p, const struct cdecl* d) {
     }
     case P_OBJECT_POS: {
         raw = draw_of(c, d, &len);
-        int pos = 0; const char* t; int tl;
-        const char* tk[2]; int tkl[2]; int nt = 0;
-        while (nt < 2 && cv_next(raw, len, &pos, &t, &tl)) { tk[nt] = t; tkl[nt] = tl; nt++; }
-        if (!nt) break;
-        // keywords may come in either order ("top left", "bottom")
-        if (nt == 2 && (w_ieq(tk[0], tkl[0], "top") || w_ieq(tk[0], tkl[0], "bottom") || w_ieq(tk[1], tkl[1], "left") || w_ieq(tk[1], tkl[1], "right"))) {
-            const char* tt = tk[0]; int tn = tkl[0]; tk[0] = tk[1]; tkl[0] = tkl[1]; tk[1] = tt; tkl[1] = tn;
-        }
-        if (nt == 1 && (w_ieq(tk[0], tkl[0], "top") || w_ieq(tk[0], tkl[0], "bottom"))) { tk[1] = tk[0]; tkl[1] = tkl[0]; tk[0] = "center"; tkl[0] = 6; nt = 2; }
-        if (nt == 1) { tk[1] = "center"; tkl[1] = 6; nt = 2; }
-        for (int ax = 0; ax < 2; ax++) {
-            struct wlen* o = &s->object_pos[ax];
-            const char* f = tk[ax]; int fl = tkl[ax];
-            if (w_ieq(f, fl, "left") || w_ieq(f, fl, "top")) *o = wl_px(0);
-            else if (w_ieq(f, fl, "center")) { o->px = 0; o->pct = 5000; o->t = WL_LEN; }
-            else if (w_ieq(f, fl, "right") || w_ieq(f, fl, "bottom")) { o->px = 0; o->pct = 10000; o->t = WL_LEN; }
-            else {
-                int32_t m; int u;
-                if (cv_number(f, fl, &m, &u)) {
-                    if (u < fl && f[u] == '%') { o->px = 0; o->pct = m / 10; o->t = WL_LEN; }
-                    else { int un = u < fl ? cv_unit(f + u, fl - u) : U_PX; *o = wl_px(unit_lu(c, m, un < 0 ? U_PX : un, s->font_size)); }
-                }
-            }
-        }
+        struct wlen pp[2];
+        if (position_parse(c, raw, len, pp)) { s->object_pos[0] = pp[0]; s->object_pos[1] = pp[1]; }
         break;
     }
     case P_POINTER_EVENTS: if (d->kind == VK_KW) s->pointer_events_none = (uint8_t)d->a; break;

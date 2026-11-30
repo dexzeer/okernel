@@ -167,6 +167,7 @@
 #define T_lineargradient 161
 #define T_radialgradient 162
 #define T_stop 163
+#define T_pattern 255
 #define T_clippath 164
 #define T_mask 165
 #define T_text 166
@@ -251,6 +252,9 @@
 #define A_fill_rule 245
 #define A_offset 246
 #define A_stop_color 247
+#define A_patternunits 256
+#define A_patterncontentunits 257
+#define A_gradientunits 259
 #define A_preserveaspectratio 248
 #define A_xmlns 249
 #define A_version 250
@@ -265,7 +269,7 @@
 #define A_span T_span
 #define A_text T_text
 #define A_link T_link
-#define ATOM_KNOWN_COUNT 255
+#define ATOM_KNOWN_COUNT 260
 static const char* const atom_known_names[ATOM_KNOWN_COUNT] = {
     "",
     "a",
@@ -522,6 +526,11 @@ static const char* const atom_known_names[ATOM_KNOWN_COUNT] = {
     "poster",
     "encoding",
     "open",
+    "pattern",
+    "patternunits",
+    "patterncontentunits",
+    "patterntransform",
+    "gradientunits",
 };
 
 #endif

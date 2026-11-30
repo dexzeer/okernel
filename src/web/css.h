@@ -267,6 +267,8 @@ struct wstyleset;     // all sheets of a document + computed-style storage
 
 struct wstyleset* css_set_new(struct wdom* d);
 // Document URL: base for inline-style url() and presentational backgrounds.
+void css_set_color_scheme(int dark);   // prefers-color-scheme media feature: 1 = dark (default), 0 = light
+int  css_color_scheme(void);
 void css_set_doc_base(struct wstyleset* ss, const char* url);
 // Number of author sheets added so far.
 int  css_set_sheet_count(const struct wstyleset* ss);
@@ -284,6 +286,9 @@ void css_sheet_ref(struct wsheet* sh);
 void css_sheet_unref(struct wsheet* sh);
 int  css_set_add_sheet_ex(struct wstyleset* ss, const char* text, int len, const char* base_url,
                           int before_idx, const char* media, int media_len);
+// same, with an encoding label (a <link charset>); a BOM and an @charset rule win over it
+int  css_set_add_sheet_enc(struct wstyleset* ss, const char* text, int len, const char* base_url,
+                           int before_idx, const char* media, int media_len, const char* enc);
 // @import URLs discovered so far that have not been supplied yet; returns
 // count and fills urls (absolute) + the sheet index to insert each before.
 int  css_set_pending_imports(struct wstyleset* ss, char urls[][256], int* before, int max);

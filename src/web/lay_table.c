@@ -16,6 +16,7 @@ struct tstate {
     int32_t cmin[MAXCOL], cmax[MAXCOL];
     int32_t cpct[MAXCOL];   // 1/100 % (0 none)
     int32_t cfix[MAXCOL];   // fixed px width (LU, -1 none)
+    int32_t cbp[MAXCOL];    // first-row cell's horizontal border+padding (LU)
     int32_t colw[MAXCOL];
     int captions[16];
     int ncap;
@@ -97,7 +98,7 @@ static int build_grid(struct wlayout* L, int bi, struct tstate* t) {
 
 static void column_widths(struct wlayout* L, int bi, struct tstate* t) {
     int nc = t->ncols;
-    for (int i = 0; i < nc; i++) { t->cmin[i] = 0; t->cmax[i] = 0; t->cpct[i] = 0; t->cfix[i] = -1; }
+    for (int i = 0; i < nc; i++) { t->cmin[i] = 0; t->cmax[i] = 0; t->cpct[i] = 0; t->cfix[i] = -1; t->cbp[i] = 0; }
     // <col width> hints
     int ci = 0;
     for (int c = L->b[bi].first; c >= 0 && ci < nc; c = L->b[c].next) {
@@ -128,6 +129,8 @@ static void column_widths(struct wlayout* L, int bi, struct tstate* t) {
                         int32_t fw = w->px + (cb->st->box_sizing == BX_BORDER ? 0 : cb->p[1] + cb->p[3] + cb->b[1] + cb->b[3]);
                         if (fw > t->cfix[i]) t->cfix[i] = fw;
                     }
+                    int32_t bp = cb->p[1] + cb->p[3] + cb->b[1] + cb->b[3];
+                    if (bp > t->cbp[i]) t->cbp[i] = bp;
                 }
             } else {
                 int32_t have = 0, havex = 0;
@@ -231,7 +234,7 @@ void lay_table(struct wlayout* L, int bi, int32_t avail, int32_t* w_out, int32_t
             int nfree = 0;
             for (int i = 0; i < nc; i++) {
                 if (t->cfix[i] >= 0) { t->colw[i] = t->cfix[i]; used += t->colw[i]; }
-                else if (t->cpct[i]) { t->colw[i] = w_muldiv(cols_w, t->cpct[i], 10000); used += t->colw[i]; }
+                else if (t->cpct[i]) { t->colw[i] = w_muldiv(cols_w, t->cpct[i], 10000) + t->cbp[i]; used += t->colw[i]; }
                 else { t->colw[i] = -1; nfree++; }
             }
             int32_t rest = cols_w - used;
@@ -331,6 +334,17 @@ void lay_table(struct wlayout* L, int bi, int32_t avail, int32_t* w_out, int32_t
         cb->cbh = -1;
         lay_box(L, tc->box, cw, cw, -1);
         cb = &L->b[tc->box];
+        // a cell never paints beyond its column: the used padding shrinks
+        // (end side first, then start) so the border box fits
+        if (cb->w > cw) {
+            int32_t over = cb->w - cw;
+            int32_t cut1 = cb->p[3] < over ? cb->p[3] : over;
+            cb->p[3] -= cut1;
+            over -= cut1;
+            int32_t cut3 = cb->p[1] < over ? cb->p[1] : over;
+            cb->p[1] -= cut3;
+            cb->w = cw;
+        }
         if (cb->st->height.t == WL_LEN && !cb->st->height.pct) {
             int32_t hh = cb->st->height.px + (cb->st->box_sizing == BX_BORDER ? 0 : cb->p[0] + cb->p[2] + cb->b[0] + cb->b[2]);
             if (hh > cb->h) cb->h = hh;
@@ -347,16 +361,22 @@ void lay_table(struct wlayout* L, int bi, int32_t avail, int32_t* w_out, int32_t
         int32_t h = L->b[tc->box].h;
         if (h > have) rowh[r1 - 1] += h - have;
     }
-    // explicit table height: grow rows proportionally
+    // explicit table height: grow rows proportionally (height acts as a
+    // minimum; percentages resolve against the containing block like blocks')
+    int32_t extra_v = b->p[0] + b->p[2] + b->b[0] + b->b[2] + vs * (t->nrows + 1);
     {
         int32_t sum = vs * (t->nrows + 1);
         for (int r = 0; r < t->nrows; r++) sum += rowh[r];
-        if (s->height.t == WL_LEN && !s->height.pct && t->nrows > 0) {
-            int32_t want = s->height.px - (s->box_sizing == BX_BORDER ? extra : 0);
-            if (want > sum) {
-                int32_t add = (want - sum) / t->nrows;
-                for (int r = 0; r < t->nrows; r++) rowh[r] += add;
-            }
+        int32_t hwant = -1;                       // content-box minimum
+        if (s->height.t == WL_LEN && (s->height.pct == 0 || b->cbh >= 0))
+            hwant = wl_resolve(s->height, b->cbh >= 0 ? b->cbh : 0, 0) - (s->box_sizing == BX_BORDER ? extra_v : 0);
+        if (s->min_h.t == WL_LEN && (s->min_h.pct == 0 || b->cbh >= 0)) {
+            int32_t mh = wl_resolve(s->min_h, b->cbh >= 0 ? b->cbh : 0, 0) - (s->box_sizing == BX_BORDER ? extra_v : 0);
+            if (mh > hwant) hwant = mh;
+        }
+        if (hwant > 0 && t->nrows > 0 && hwant > sum) {
+            int32_t add = (hwant - sum) / t->nrows;
+            for (int r = 0; r < t->nrows; r++) rowh[r] += add;
         }
     }
     int32_t ry = grid_top + vs;
@@ -468,10 +488,25 @@ void lay_table(struct wlayout* L, int bi, int32_t avail, int32_t* w_out, int32_t
             L->b[c].sy = b->pay + ctop;
             lay_abs_register(L, c);
         }
-    int32_t th = y + b->p[0] + b->p[2] + b->b[0] + b->b[2];
-    if (s->height.t == WL_LEN && !s->height.pct) {
-        int32_t want = s->height.px + (s->box_sizing == BX_BORDER ? 0 : extra);
-        if (th < want) th = want;
+    int32_t pv = b->p[0] + b->p[2] + b->b[0] + b->b[2];
+    int32_t th = y + pv;                        // border-box height
+    if (s->height.t == WL_LEN && (s->height.pct == 0 || b->cbh >= 0)) {
+        int32_t want = wl_resolve(s->height, b->cbh >= 0 ? b->cbh : 0, 0) - (s->box_sizing == BX_BORDER ? pv : 0);
+        if (want > y) y = want;                 // height is a minimum for tables
+        th = y + pv;
+    }
+    // min-height beats max-height (like everywhere else); percentages resolve
+    // against the containing block; neither can shave padding+border off
+    if (s->max_h.t == WL_LEN && (s->max_h.pct == 0 || b->cbh >= 0)) {
+        int32_t mx = wl_resolve(s->max_h, b->cbh >= 0 ? b->cbh : 0, 0) - (s->box_sizing == BX_BORDER ? pv : 0);
+        if (mx < 0) mx = 0;
+        if (y > mx) y = mx;
+        th = y + pv;
+    }
+    if (s->min_h.t == WL_LEN && (s->min_h.pct == 0 || b->cbh >= 0)) {
+        int32_t mn = wl_resolve(s->min_h, b->cbh >= 0 ? b->cbh : 0, 0) - (s->box_sizing == BX_BORDER ? pv : 0);
+        if (y < mn) y = mn;
+        th = y + pv;
     }
     w_free(rowh);
     w_free(rowy);

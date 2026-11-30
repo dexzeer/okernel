@@ -2063,6 +2063,10 @@ static void lay_ifc_run(struct wlayout* L, int bi, int32_t content_w, int32_t* h
         }
         case IT_BR:
         finish_line(&c, npc, 2);
+        {   // clear: the lines after a <br clear=left|right|both> start below the floats it clears
+            const struct wstyle* bs = it->st;
+            if (bs && bs->clear != CLR_NONE) c.y = fl_clear_y(L, c.abs_top + c.y, bs->clear) - c.abs_top;
+        }
             L->bal_seg++;
             if (L->ifc_balancing) line_bounds(&c);       // the next paragraph has its own measure
             // open boxes persist through the break

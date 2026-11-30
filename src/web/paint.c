@@ -552,6 +552,14 @@ void wpaint(const struct wlayout* L, struct wsurf* s, int scroll_y, const struct
             break;
         }
         case DI_IMAGE: {
+            // an SVG image renders through its document so the viewBox's
+            // preserveAspectRatio governs (a viewBox-only svg letterboxes in
+            // a box of another aspect ratio; a raster would stretch)
+            struct wdom* sdom = 0; const struct wstyleset* sss = 0; int sroot = -1;
+            if (env && env->svg && env->svg(env->ctx, d->a, &sdom, &sss, &sroot) && sdom) {
+                wsvg_paint(s, sdom, sss, sroot, x, y, w, h, 0xFF000000, d->alpha);
+                break;
+            }
             const struct wimg* im = env && env->image ? env->image(env->ctx, d->a) : 0;
             if (im) wpaint_image(s, im, x, y, w, h, d->alpha);
             break;

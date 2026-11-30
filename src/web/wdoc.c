@@ -26,6 +26,7 @@ struct wres {
     uint8_t kind, state;
     int32_t order;          // CSS cascade order key
     char media[96];
+    char charset[32];       // RES_CSS: the <link charset> label (@charset/BOM win over it)
     int img;                // RES_IMG: image slot
     char* text;             // RES_CSS: sheet text kept for stylesheet rebuilds
     int tlen;
@@ -63,6 +64,7 @@ struct wdoc {
     struct wlayout* L;
     int vw, vh;
     int style_dirty, layout_dirty;
+    int dl_dirty;           // a control's value changed: re-emit the display list only (no restyle, no relayout)
     uint32_t layout_epoch;  // counts finished layouts (script observers re-measure when it moves)
     struct wpaint_cache pc; // what the last full paint left in the surface (damage-based repaint)
     struct wres* res;
@@ -163,6 +165,7 @@ char* wdoc_data_url(const char* url, int len, int* out_len, char* mime, int mime
 
 // ---- resources ---------------------------------------------------------------------
 
+static int cur_link_el = -1;      // collect_styles: the <link> whose sheet css_request is asked for (-1: an @import)
 static int res_add(struct wdoc* d, const char* url, int kind, int32_t order, const char* media, int mlen) {
     for (int i = 0; i < d->nres; i++)
         if (d->res[i].kind == kind && kind == RES_IMG && d->res[i].url && !strcmp(d->res[i].url, url)) return i;
@@ -175,6 +178,11 @@ static int res_add(struct wdoc* d, const char* url, int kind, int32_t order, con
     }
     struct wres* r = &d->res[d->nres];
     memset(r, 0, sizeof *r);
+    if (kind == RES_CSS && cur_link_el >= 0) {
+        int cl;
+        const char* cs = wdom_attr(d->d, cur_link_el, A_charset, &cl);
+        if (cs && cl > 0 && cl < 31) { memcpy(r->charset, cs, cl); if (getenv("WCSSDBG")) fprintf(stderr, "[css-enc] %s\n", r->charset); }
+    }
     int n = (int)strlen(url);
     r->url = (char*)w_malloc(n + 1);
     if (!r->url) return -1;
@@ -296,9 +304,12 @@ static void svg_free(struct wdimg* im) {
 }
 
 // Parse an SVG file again and keep it for vector painting; fills the intrinsic size and ratio
-static void svg_keep(struct wdimg* im, const char* bytes, int len) {
-    im->sw = im->sh = -1;
-    im->sratio = 0;
+static void svg_keep(struct wdoc* d, int slot, const char* bytes, int len) {
+    // The SVG's own style pass can pump the engine (W_PROGRESS), and the pump may
+    // grow d->img/d->res: never keep a struct wdimg pointer across css_compute_all.
+    d->img[slot].sw = -1;
+    d->img[slot].sh = -1;
+    d->img[slot].sratio = 0;
     struct wdom* dom = whtml_parse(bytes, len, "utf-8");
     if (!dom) return;
     int root = -1;
@@ -325,14 +336,22 @@ static void svg_keep(struct wdimg* im, const char* bytes, int len) {
         }
         if (k == 4 && v[2] > 0 && v[3] > 0) { vw = v[2]; vh = v[3]; }
     }
-    im->sw = w > 0 ? w / 1000 : -1;
-    im->sh = h > 0 ? h / 1000 : -1;
+    int32_t sw = w > 0 ? w / 1000 : -1;
+    int32_t sh = h > 0 ? h / 1000 : -1;
     int64_t rt = 0;
     if (w > 0 && h > 0) rt = w_div64((int64_t)w * 65536, h);      // width and height give the ratio; else the viewBox
     else if (vw > 0) rt = w_div64((int64_t)vw * 65536, vh);
-    im->sratio = rt > 0x7FFFFFFF ? 0x7FFFFFFF : (int32_t)rt;
+    int32_t sratio = rt > 0x7FFFFFFF ? 0x7FFFFFFF : (int32_t)rt;
     struct wstyleset* ss = css_set_new(dom);
-    if (!ss) { wdom_free(dom); return; }
+    if (!ss) {
+        struct wdimg* im = &d->img[slot];
+        im->sw = sw; im->sh = sh; im->sratio = sratio;
+        wdom_free(dom);
+        return;
+    }
+    // Publish the intrinsic size before the style pass: a nested paint may use the image
+    struct wdimg* im = &d->img[slot];
+    im->sw = sw; im->sh = sh; im->sratio = sratio;
     for (int i = dom->n[0].first; i >= 0; i = wdom_next(dom, i, 0)) {
         if (dom->n[i].type != WN_ELEM || dom->n[i].tag != T_style) continue;
         char buf[16384];
@@ -340,32 +359,35 @@ static void svg_keep(struct wdimg* im, const char* bytes, int len) {
         css_set_add_sheet(ss, buf, n, "", -1);
     }
     css_compute_all(ss, 300, 150);
+    // css_compute_all may have pumped the engine, which can realloc d->img
+    im = &d->img[slot];
     im->sdom = dom; im->sss = ss; im->sroot = root;
 }
 
 static void img_decode_into(struct wdoc* d, int slot, const char* bytes, int len) {
-    struct wdimg* im = &d->img[slot];
     int w = 0, h = 0;
     uint32_t* px = 0;
     if (len > 0 && looks_svg(bytes, len)) {
         int sc = svg_to_image(bytes, len, &w, &h, &px);
         if (sc) {
+            struct wdimg* im = &d->img[slot];
             im->px = px;
             im->w = w;
             im->h = h;
             im->svg_scale = sc;
             im->state = 1;
-            svg_keep(im, bytes, len);
-        } else im->state = 2;
+            svg_keep(d, slot, bytes, len);
+        } else d->img[slot].state = 2;
         return;
     }
     if (len > 0 && wimage_decode((const uint8_t*)bytes, len, MAX_IMG_DIM, &w, &h, &px)) {
+        struct wdimg* im = &d->img[slot];
         im->w = w;
         im->h = h;
         im->px = px;
         im->state = 1;
     } else {
-        im->state = 2;
+        d->img[slot].state = 2;
     }
 }
 
@@ -562,10 +584,9 @@ static int doc_clear(struct wdoc* d) {
 // CSS request: reuse a fetched sheet (stylesheet rebuilds), retarget a
 // pending one, or queue a new fetch.
 static void add_sheet_ordered(struct wdoc* d, const char* text, int len, const char* base, int32_t order,
-                              const char* media, int mlen);
+                              const char* media, int mlen, const char* enc);
 static void font_request(struct wdoc* d, const char* url, const char* family);
 static int rel_has(const char* rel, int rl, const char* word);
-static int cur_link_el = -1;      // collect_styles: the <link> whose sheet css_request is asked for (-1: an @import)
 
 // Tell the script realm that every <link rel=stylesheet> pointing at `url` has loaded (ok) or failed.
 static void link_events(struct wdoc* d, const char* url, int ok) {
@@ -588,7 +609,7 @@ static void css_request(struct wdoc* d, const char* url, int32_t order, const ch
         struct wres* r = &d->res[i];
         if (r->kind != RES_CSS || strcmp(r->url, url)) continue;
         if (r->state == RS_DONE) {
-            if (r->text) add_sheet_ordered(d, r->text, r->tlen, r->url, order, media, mlen);
+            if (r->text) add_sheet_ordered(d, r->text, r->tlen, r->url, order, media, mlen, r->charset[0] ? r->charset : 0);
             if (cur_link_el >= 0 && d->js) wjs_link_event(d->js, cur_link_el, 1);    // a link added after its sheet was fetched
         } else if (r->state == RS_FAILED) {
             if (cur_link_el >= 0 && d->js) wjs_link_event(d->js, cur_link_el, 0);
@@ -617,7 +638,7 @@ void wdoc_free(struct wdoc* d) {
 }
 
 static void add_sheet_ordered(struct wdoc* d, const char* text, int len, const char* base, int32_t order,
-                              const char* media, int mlen) {
+                              const char* media, int mlen, const char* enc) {
     int pos = 0;
     while (pos < d->nsheet && d->sheet_order[pos] <= order) pos++;
     if (d->nsheet >= d->capsheet) {
@@ -637,7 +658,7 @@ static void add_sheet_ordered(struct wdoc* d, const char* text, int len, const c
     for (int i = 0; i < d->nsc; i++)
         if (d->sc[i].h1 == h1 && d->sc[i].h2 == h2 && d->sc[i].len == len) { at = css_set_add_shared(d->ss, d->sc[i].sh, pos); break; }
     if (at < 0) {
-        at = css_set_add_sheet_ex(d->ss, text, len, base, pos, media, mlen);
+        at = css_set_add_sheet_enc(d->ss, text, len, base, pos, media, mlen, enc);
         if (at >= 0) {
             int slot;
             if (d->nsc < SHEET_CACHE_MAX) slot = d->nsc++;
@@ -710,7 +731,7 @@ static void collect_styles(struct wdoc* d) {
             int got = wdom_text_content(dom, el, buf, tl + 1);
             int ml;
             const char* media = wdom_attr(dom, el, A_media, &ml);
-            add_sheet_ordered(d, buf, got, d->base, idx * 1024, media, media ? ml : 0);
+            add_sheet_ordered(d, buf, got, d->base, idx * 1024, media, media ? ml : 0, 0);
             w_free(buf);
         } else if (tag == T_link) {
             int rl, hl;
@@ -807,7 +828,7 @@ static int doc_wants_scripts(struct wdoc* d) {
 // !important, so plain author CSS cannot override them.
 static void ablock_sheet_add(struct wdoc* d) {
     if (!d->ablock_css) return;
-    add_sheet_ordered(d, d->ablock_css, (int)strlen(d->ablock_css), 0, 0x7F000000, 0, 0);
+    add_sheet_ordered(d, d->ablock_css, (int)strlen(d->ablock_css), 0, 0x7F000000, 0, 0, 0);
 }
 
 // (Re)build the hide-rule CSS for the document: ablock_doc_css matches the
@@ -991,6 +1012,7 @@ void wdoc_fetch_done2(struct wdoc* d, int id, const char* bytes, int len, const 
                       const char* headers, const char* final_url) {
     if (id < 0 || id >= d->nres) return;
     struct wres* r = &d->res[id];
+    int img = r->img;       // remember the slot: decoding may realloc d->res/d->img
     int streamed = len == WDOC_STREAM_END && r->kind == RES_REQ;       // the body was delivered piece by piece
     int failed = !streamed && (len < 0 || !bytes);
     (void)ctype;
@@ -1018,9 +1040,9 @@ void wdoc_fetch_done2(struct wdoc* d, int id, const char* bytes, int len, const 
     if (failed) {
         r->state = RS_FAILED;
         if (r->kind == RES_CSS) link_events(d, r->url, 0);
-        if (r->kind == RES_IMG && r->img >= 0) {
-            d->img[r->img].state = 2;
-            if (d->js) wjs_image_done(d->js, r->img, 0);
+        if (r->kind == RES_IMG && img >= 0) {
+            d->img[img].state = 2;
+            if (d->js) wjs_image_done(d->js, img, 0);
         }
         return;
     }
@@ -1028,15 +1050,22 @@ void wdoc_fetch_done2(struct wdoc* d, int id, const char* bytes, int len, const 
     if (r->kind == RES_FONT) {
         if (len > 0 && wfont_register((const uint8_t*)bytes, len, r->media) >= 0) d->style_dirty = 1;
     } else if (r->kind == RES_CSS) {
+        // add_sheet_ordered can pump the engine and move d->res: keep the sheet identity in locals
+        char* url = r->url;
+        int32_t order = r->order;
+        char media[sizeof r->media];
+        memcpy(media, r->media, sizeof media);
         r->text = (char*)w_malloc(len + 1);
         if (r->text) { memcpy(r->text, bytes, len); r->text[len] = 0; r->tlen = len; }
-        add_sheet_ordered(d, bytes, len, r->url, r->order, r->media[0] ? r->media : 0, (int)strlen(r->media));
+        char enc[sizeof r->charset];
+        memcpy(enc, r->charset, sizeof enc);
+        add_sheet_ordered(d, bytes, len, url, order, media[0] ? media : 0, (int)strlen(media), enc[0] ? enc : 0);
         d->layout_dirty = 1;
-        link_events(d, r->url, 1);
-    } else if (r->img >= 0) {
-        img_decode_into(d, r->img, bytes, len);
+        link_events(d, url, 1);
+    } else if (img >= 0) {
+        img_decode_into(d, img, bytes, len);
         d->layout_dirty = 1;
-        if (d->js) wjs_image_done(d->js, r->img, d->img[r->img].state == 1);
+        if (d->js) wjs_image_done(d->js, img, d->img[img].state == 1);
     }
 }
 
@@ -1054,6 +1083,11 @@ void wdoc_set_viewport(struct wdoc* d, int w, int h) {
 }
 
 void wdoc_invalidate(struct wdoc* d) { d->style_dirty = 1; d->layout_dirty = 1; }
+
+// A form control's value changed (typing in a text field, a checkbox toggle):
+// only the drawn text/state differs, the box is sized by CSS + its size
+// attribute, so re-emit the display list without restyling or relaying out.
+void wdoc_value_changed(struct wdoc* d) { if (d) d->dl_dirty = 1; }
 
 int wdoc_update(struct wdoc* d) {
     if (!d->d) return 0;
@@ -1086,11 +1120,24 @@ int wdoc_update(struct wdoc* d) {
     if (d->styles_dirty) { d->styles_dirty = 0; rebuild_styles(d); }
     if (d->images_dirty) { d->images_dirty = 0; collect_images(d); }
     if (!d->ss) { d->updating = 0; return 0; }
+    // A control's value changed and nothing else: re-emit just the display list
+    // from the layout that is already there (typing in a field never changes the
+    // box geometry, so a restyle + relayout would be pure waste).
+    if (d->dl_dirty && !d->style_dirty && !d->layout_dirty && d->L) {
+        d->dl_dirty = 0;
+        lay_emit(d->L);
+        d->updating = 0;
+        return 1;
+    }
     if (!d->style_dirty && !d->layout_dirty && d->L) { d->updating = 0; return 0; }
     int t1 = wjs_now(), restyled = d->style_dirty;
     if (d->style_dirty) css_compute_all(d->ss, d->vw, d->vh);
     int t2 = wjs_now();
-    if (d->L) wlay_free(d->L);
+    // wlay_run pumps the engine (W_PROGRESS): a scripted doc_width/doc_height during it
+    // must see "no layout yet", never the layout we are about to free (a [lay] DEAD read).
+    struct wlayout* old = d->L;
+    d->L = 0;
+    if (old) wlay_free(old);
     d->L = wlay_run(d->d, d->ss, d->vw, d->vh, &d->li);
     d->layout_epoch++;
     int t3 = wjs_now();
@@ -1100,6 +1147,7 @@ int wdoc_update(struct wdoc* d) {
     d->updating = 0;
     d->style_dirty = 0;
     d->layout_dirty = 0;
+    d->dl_dirty = 0;                 // a full relayout re-emitted everything anyway
     return 1;
 }
 
@@ -1296,6 +1344,47 @@ int wdoc_has_fixed(struct wdoc* d) {
     return 0;
 }
 
+// The scroll path repaints these on top of a shifted surface: fixed boxes can
+// be nested text runs inside one container, so keep only the outermost ones.
+#define WDOC_FIXED_MAX 512
+int wdoc_fixed_rects(struct wdoc* d, struct wdoc_frect* out, int max) {
+    if (!out || max <= 0) return 0;
+    wdoc_update(d);
+    if (!d->L) return 0;
+    const struct ditem* it;
+    int n = wlay_items(d->L, &it);
+    struct wdoc_frect cand[WDOC_FIXED_MAX];
+    int nc = 0;
+    for (int i = 0; i < n; i++) {
+        if (!it[i].fixed) continue;
+        int x = LU_ROUND(it[i].x), y = LU_ROUND(it[i].y);
+        int w = LU_ROUND(it[i].x + it[i].w) - x;
+        int h = LU_ROUND(it[i].y + it[i].h) - y;
+        if (w <= 0 || h <= 0) continue;
+        if (nc >= WDOC_FIXED_MAX) return -1;
+        cand[nc].x = x; cand[nc].y = y; cand[nc].w = w; cand[nc].h = h;
+        nc++;
+    }
+    int no = 0;
+    for (int i = 0; i < nc; i++) {
+        long ai = (long)cand[i].w * cand[i].h;
+        int inside = 0;
+        for (int k = 0; k < nc; k++) {
+            if (k == i) continue;
+            long ak = (long)cand[k].w * cand[k].h;
+            if (ak < ai || (ak == ai && k > i)) continue;   // keep one of equal boxes
+            if (cand[i].x >= cand[k].x && cand[i].y >= cand[k].y &&
+                cand[i].x + cand[i].w <= cand[k].x + cand[k].w &&
+                cand[i].y + cand[i].h <= cand[k].y + cand[k].h) { inside = 1; break; }
+        }
+        if (!inside) {
+            if (no >= max) return -1;
+            out[no++] = cand[i];
+        }
+    }
+    return no;
+}
+
 int wdoc_node_rect(struct wdoc* d, int node, int* x, int* y, int* w, int* h) {
     wdoc_update(d);
     int32_t X, Y, W, H;
@@ -1353,8 +1442,7 @@ void wdoc_set_url(struct wdoc* d, const char* url) {
 void wdoc_dom_changed(struct wdoc* d, int what) {
     if (what & WDC_STYLE) d->styles_dirty = 1;
     if (what & WDC_IMG) d->images_dirty = 1;
-    d->style_dirty = 1;
-    d->layout_dirty = 1;
+    if (what & WDC_LAYOUT) { d->style_dirty = 1; d->layout_dirty = 1; }
 }
 
 static int fetchable(const char* url) {

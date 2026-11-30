@@ -401,6 +401,21 @@ void lay_flex(struct wlayout* L, int bi, int32_t content_w, int32_t* content_h) 
     for (int ln = 0; ln < nlines; ln++) total_cross += line_cross[ln];
     total_cross += gap_cross * (nlines - 1);
     int32_t container_cross = cross_size >= 0 ? cross_size : total_cross;
+    // An auto cross size can still be raised by min-height (min-width in a
+    // column): the used size is only applied after this layout, so account
+    // for it here or the items stay at the start of the shorter content box
+    // (Vector's tabs: min-height 32px with a 19px line box -> text sat high).
+    {
+        struct wlen minl = row ? s->min_h : s->min_w;
+        int32_t basis = row ? (fb->cbh >= 0 ? fb->cbh : 0) : content_w;
+        if (minl.t == WL_LEN && (minl.pct == 0 || basis >= 0)) {
+            int32_t mn = wl_resolve(minl, basis, 0);
+            int32_t extra = row ? (fb->b[0] + fb->b[2] + fb->p[0] + fb->p[2]) : (fb->b[1] + fb->b[3] + fb->p[1] + fb->p[3]);
+            int32_t inner = (s->box_sizing == BX_BORDER) ? mn - extra : mn;
+            if (inner > container_cross) container_cross = inner;
+        }
+    }
+    if (nlines == 1 && container_cross > line_cross[0]) line_cross[0] = container_cross;
     {
         int32_t free = container_cross - total_cross;
         int32_t start = 0, between = 0, rem = 0;
@@ -489,10 +504,14 @@ void lay_flex(struct wlayout* L, int bi, int32_t content_w, int32_t* content_h) 
             it->line = ln;
         }
     }
-    if (s->flex_wrap == FW_WRAP_REV) {
+    // the cross axis of a column flex is the inline axis: mirror for rtl
+    // (after the wrap-reverse mirror, which is also logical)
+    int cross_rev = !row && s->direction_rtl;
+    if (s->flex_wrap == FW_WRAP_REV) cross_rev = !cross_rev;
+    if (cross_rev) {
         for (int i = 0; i < n; i++) {
             struct fitem* it = &items[i];
-            it->crosspos = container_cross - (it->crosspos - it->crossm0) - it->cross - it->crossm1 + it->crossm0;
+            it->crosspos = container_cross - it->crosspos - it->cross;
         }
     }
     int32_t final_main = main_size >= 0 ? main_size : main_extent;

@@ -584,7 +584,9 @@ static void map_pt(const struct gctx* g, const struct xf* t, int32_t x, int32_t 
     int32_t sy = w_muldiv(ty, g->px * WR_ONE, g->f->upem);
     if (g->synth) sx += (sy * 54) >> 8; // ~12 degree oblique
     *X = g->ox + sx;
-    *Y = g->oy - sy;
+    // vertical grid-fitting (what browsers' hinting does): glyph edges snap
+    // to the pixel grid so text boxes land on whole rows in reftests
+    *Y = g->oy - ((sy + WR_ONE / 2) & ~(WR_ONE - 1));
 }
 
 #define MAXPTS 1024
@@ -787,6 +789,9 @@ static struct gent* glyph_get(int fi, int synth, int px, uint32_t gid, int phase
         int32_t sx1 = w_muldiv(xmax, px * WR_ONE, f->upem);
         int32_t sy0 = w_muldiv(ymin, px * WR_ONE, f->upem);
         int32_t sy1 = w_muldiv(ymax, px * WR_ONE, f->upem);
+        // match the vertical grid-fitting applied to the outline points
+        sy0 = (sy0 + WR_ONE / 2) & ~(WR_ONE - 1);
+        sy1 = (sy1 + WR_ONE / 2) & ~(WR_ONE - 1);
         if (synth) { sx0 += (sy0 * 54) >> 8; sx1 += (sy1 * 54) >> 8; }
         left = (sx0 >> WR_SHIFT) - 1;
         int right = ((sx1 + WR_ONE - 1) >> WR_SHIFT) + 2;

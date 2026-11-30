@@ -621,10 +621,15 @@ static void emit_replaced(struct wlayout* L, int bi) {
                 if (s->object_fit == OF_NONE) sc = 1000;
                 dw = w_muldiv(PX(b->iw), sc, 1000);
                 dh = w_muldiv(PX(b->ih), sc, 1000);
-                dx = cx + wl_resolve(s->object_pos[0], cw - dw, 0);
-                dy = cy + wl_resolve(s->object_pos[1], ch - dh, 0);
             }
-            int clip = s->object_fit == OF_COVER || s->object_fit == OF_NONE || s->object_fit == OF_SCALE_DOWN;
+            // object-position applies to every fit (fill included: the leftover is
+            // 0 there, so only length offsets can move the image)
+            dx = cx + wl_resolve(s->object_pos[0], cw - dw, 0);
+            dy = cy + wl_resolve(s->object_pos[1], ch - dh, 0);
+            // the object is always painted inside the content box (cover/none
+            // scale beyond it, fill + object-position can offset it out)
+            int clip = s->object_fit == OF_COVER || s->object_fit == OF_NONE || s->object_fit == OF_SCALE_DOWN ||
+                       dx < cx || dy < cy || dx + dw > cx + cw || dy + dh > cy + ch;
             if (clip) di_add(L, DI_CLIP, cx, cy, cw, ch, 0);
             int k = di_add(L, DI_IMAGE, dx, dy, dw, dh, 0xFF000000);
             if (k >= 0) L->di[k].a = b->img;
@@ -1085,8 +1090,22 @@ void lay_emit(struct wlayout* L) {
     L->rank_n = 0;
     L->rank = (int32_t*)w_malloc((size_t)(L->nb + 1) * sizeof(int32_t));
     if (L->rank) memset(L->rank, 0, (size_t)(L->nb + 1) * sizeof(int32_t));
+    // Reset every display-list side array so a re-emit (a control's value
+    // changed: no restyle/relayout, only the drawn text differs) rebuilds the
+    // list from the same boxes instead of appending on top of the last one.
+    // The text the layout phase produced (up to dl_text_base) stays; only the
+    // emit-time appended text (field values, ellipses, alt) is dropped.
     L->ndi = 0;
+    L->nbord = 0;
+    L->ndtx = 0;
+    L->ndsh = 0;
+    L->ndbg = 0;
+    L->nrad = 0;
+    L->nhits = 0;
+    L->text.len = L->dl_text_base;
     L->alpha = 255;
     L->fixed_ctx = 0;
+    L->poff_x = L->poff_y = 0;     // same starting transform state the first emit ran with
+    L->psx = L->psy = 65536;
     emit_layer(L, L->root, 0);
 }

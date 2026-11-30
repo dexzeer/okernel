@@ -458,7 +458,64 @@ static void build_points(struct pbuf* p, const char* s, int len, int close) {
 
 // ---- fill / stroke -------------------------------------------------------------
 
-struct sfill { struct wsurf* s; uint32_t color; const void* grad; };
+struct sfill { struct wsurf* s; uint32_t color; const void* grad; uint8_t ka; };
+
+// pattern tile: the bitmap holds the tile rect rasterized in device space
+// (its top-left device corner is ox,oy, size tw x th); a device point is
+// mapped back into pattern-user space (inverse of the linear part a..d),
+// wrapped modulo the user-space tile size (pw16, ph16) and mapped forward to
+// the bitmap (+ex,ey 24.8 = -min corner)
+struct svgpat {
+    int32_t ox, oy; int32_t tw, th; uint32_t* px;
+    int32_t a, b, c, d;        // linear part (16.16)
+    int32_t ex, ey;            // bitmap offset (24.8)
+    int32_t pw16, ph16;        // user-space tile size (16.16)
+};
+
+static uint32_t pat_sample(const struct svgpat* g, int32_t x, int32_t y) {
+    // sample at the pixel center: (x - ox) + 0.5 in 24.8
+    int32_t lx = (x - g->ox) * 256 + 128, ly = (y - g->oy) * 256 + 128;
+    int64_t det = (int64_t)g->a * g->d - (int64_t)g->b * g->c;
+    if (!det) det = 1;
+    int64_t u16, v16;
+    if (!g->b && !g->c) {
+        u16 = (int64_t)lx * (1LL << 24) / g->a;
+        v16 = (int64_t)ly * (1LL << 24) / g->d;
+    } else {
+        u16 = ((int64_t)g->d * lx - (int64_t)g->b * ly) * (1LL << 24) / det;
+        v16 = (-(int64_t)g->c * lx + (int64_t)g->a * ly) * (1LL << 24) / det;
+    }
+    int64_t tx16 = u16 % g->pw16, ty16 = v16 % g->ph16;
+    if (tx16 < 0) tx16 += g->pw16;
+    if (ty16 < 0) ty16 += g->ph16;
+    int32_t tx = (int32_t)((((int64_t)g->a * tx16 + (int64_t)g->b * ty16) >> 24) + g->ex) >> 8;
+    int32_t ty = (int32_t)((((int64_t)g->c * tx16 + (int64_t)g->d * ty16) >> 24) + g->ey) >> 8;
+    if (tx < 0) tx = 0;
+    if (ty < 0) ty = 0;
+    if (tx >= g->tw) tx = g->tw - 1;
+    if (ty >= g->th) ty = g->th - 1;
+    return g->px[(uint32_t)ty * (uint32_t)g->tw + (uint32_t)tx];
+}
+
+static void span_pat(void* ctx, int y, int x, int len, const uint8_t* cov) {
+    struct sfill* f = (struct sfill*)ctx;
+    struct wsurf* s = f->s;
+    if (y < s->cy0 || y >= s->cy1) return;
+    const struct svgpat* g = (const struct svgpat*)f->grad;
+    unsigned ca = f->color >> 24;
+    uint32_t* row = s->px + y * s->stride;
+    for (int i = 0; i < len; i++) {
+        int xx = x + i;
+        if (xx < s->cx0 || xx >= s->cx1 || !cov[i]) continue;
+        uint32_t col = pat_sample(g, xx, y);
+        unsigned ga = col >> 24;
+        if (!ga) continue;
+        row[xx] = ws_blend(row[xx], col | (f->color & 0xFF000000), (cov[i] * ga * ca + 127) / 255 / 255);
+    }
+}
+// set while a pattern tile is being rasterized: fills then keep straight alpha
+static int span_keep_alpha;
+
 static void span_blend(void* ctx, int y, int x, int len, const uint8_t* cov) {
     struct sfill* f = (struct sfill*)ctx;
     struct wsurf* s = f->s;
@@ -468,6 +525,24 @@ static void span_blend(void* ctx, int y, int x, int len, const uint8_t* cov) {
     for (int i = 0; i < len; i++) {
         int xx = x + i;
         if (xx < s->cx0 || xx >= s->cx1 || !cov[i]) continue;
+        if (f->ka) {
+            // into a pattern tile: src over dst in straight alpha (the page
+            // sampler treats the tile pixel's own alpha as the coverage)
+            unsigned sa = (cov[i] * ca + 127) / 255;
+            uint32_t dst = row[xx];
+            unsigned da = dst >> 24;
+            if (!sa) continue;
+            if (!da) { row[xx] = ((sa * (f->color >> 24 & 255) / 255) << 24) | (f->color & 0xFFFFFF); continue; }
+            unsigned oa = sa + (da * (255 - sa) + 127) / 255;
+            unsigned sr = (f->color >> 16 & 255) * sa / 255, dr = (dst >> 16 & 255) * da / 255;
+            unsigned sg = (f->color >> 8 & 255) * sa / 255, dg = (dst >> 8 & 255) * da / 255;
+            unsigned sb = (f->color & 255) * sa / 255, db = (dst & 255) * da / 255;
+            unsigned or_ = sr + (dr * (255 - sa) + 127) / 255;
+            unsigned og = sg + (dg * (255 - sa) + 127) / 255;
+            unsigned ob = sb + (db * (255 - sa) + 127) / 255;
+            row[xx] = (oa << 24) | ((or_ * 255 / oa) << 16) | ((og * 255 / oa) << 8) | (ob * 255 / oa);
+            continue;
+        }
         row[xx] = ws_blend(row[xx], f->color, (cov[i] * ca + 127) / 255);
     }
 }
@@ -524,19 +599,20 @@ static void span_grad(void* ctx, int y, int x, int len, const uint8_t* cov) {
     }
 }
 
-static void fill_pbuf_g(struct wsurf* s, const struct pbuf* p, uint32_t color, int evenodd, const struct svggrad* g) {
+static void fill_pbuf_g(struct wsurf* s, const struct pbuf* p, uint32_t color, int evenodd,
+                        const struct svggrad* g, const struct svgpat* pat) {
     if (!sr_ready) { wr_init(&SR); sr_ready = 1; }
     wr_reset(&SR);
     for (int i = 0; i < p->n; i++) {
         if (p->start[i]) wr_move(&SR, p->x[i], p->y[i]);
         else wr_line(&SR, p->x[i], p->y[i]);
     }
-    struct sfill f = { s, color, (void*)g };
-    wr_fill(&SR, s->cx0, s->cy0, s->cx1, s->cy1, evenodd, g ? span_grad : span_blend, &f);
+    struct sfill f = { s, color, g ? (void*)g : (void*)pat, (uint8_t)span_keep_alpha };
+    wr_fill(&SR, s->cx0, s->cy0, s->cx1, s->cy1, evenodd, g ? span_grad : pat ? span_pat : span_blend, &f);
 }
 
 static void fill_pbuf(struct wsurf* s, const struct pbuf* p, uint32_t color, int evenodd) {
-    fill_pbuf_g(s, p, color, evenodd, 0);
+    fill_pbuf_g(s, p, color, evenodd, 0, 0);
 }
 
 static void quad_seg(int32_t x0, int32_t y0, int32_t x1, int32_t y1, int32_t hw) {
@@ -567,7 +643,7 @@ static void stroke_pbuf(struct wsurf* s, const struct pbuf* p, uint32_t color, i
         // round joins
         if (hw >= 192) wr_ellipse(&SR, p->x[i], p->y[i], hw, hw);
     }
-    struct sfill f = { s, color };
+    struct sfill f = { s, color, 0, (uint8_t)span_keep_alpha };
     wr_fill(&SR, s->cx0, s->cy0, s->cx1, s->cy1, 0, span_blend, &f);
 }
 
@@ -586,6 +662,7 @@ static uint32_t paint_of(const struct wstyle* st, int stroke, struct wdom* d, in
             id[n] = 0;
             int g = wdom_find_id(d, id);
             if (g >= 0) {
+                if (d->n[g].tag == T_pattern) { *none = 0; return 0xFF000000; }   // a pattern fill paints (pat_of builds the tile)
                 for (int c2 = d->n[g].first; c2 >= 0; c2 = d->n[c2].next) {
                     if (d->n[c2].type != WN_ELEM || d->n[c2].tag != T_stop) continue;
                     char col[64];
@@ -700,6 +777,80 @@ static int grad_of(struct sctx* c, struct wdom* d, int gdef, int el, struct mat 
     return 1;
 }
 
+// build a device-space pattern tile from a <pattern> def (userSpaceOnUse
+// content; the tile rect in user space maps through the element matrix)
+static int pat_of(struct sctx* c, struct wdom* d, int def, int el, struct mat m, struct svgpat* out) {
+    if (d->n[def].tag != T_pattern) return 0;
+    int32_t bbx = 0, bby = 0, bbw = 0, bbh = 0;
+    int ul;
+    const char* uu = wdom_attr(d, def, A_patternunits, &ul);
+    int obj = uu && w_ieq(uu, ul, "objectBoundingBox");
+    if (obj) {
+        local_bbox(d, el, &bbx, &bby, &bbw, &bbh);
+        if (bbw <= 0 || bbh <= 0) { bbw = c->bx; bbh = c->by; }
+    }
+    // x/y/width/height: fractions of the bbox (objectBoundingBox) or user units
+    #define PCOORD(atom, dflt_frac) (obj ? (int32_t)((int64_t)(atom == A_x ? bbx : bby) + (int64_t)w_muldiv(attr_num(d, def, atom, dflt_frac * 65536, 65536), (atom == A_x ? bbw : bbh), 65536)) : attr_num(d, def, atom, dflt_frac * 65536, (atom == A_x || atom == A_width) ? c->bx : c->by))
+    int32_t px = PCOORD(A_x, 0), py = PCOORD(A_y, 0);
+    int32_t pw = PCOORD(A_width, 0), ph = PCOORD(A_height, 0);
+    #undef PCOORD
+    // tile rect in device pixels: all four corners through the matrix (24.8)
+    int32_t x0 = INT32_MAX, y0 = INT32_MAX, x1 = INT32_MIN, y1 = INT32_MIN;
+    for (int ci = 0; ci < 4; ci++) {
+        int32_t cu = px + ((ci & 1) ? pw : 0), cv = py + ((ci & 2) ? ph : 0);
+        int32_t cx = (int32_t)(((int64_t)m.a * cu + (int64_t)m.c * cv) >> 24) + (m.e >> 8);
+        int32_t cy = (int32_t)(((int64_t)m.b * cu + (int64_t)m.d * cv) >> 24) + (m.f >> 8);
+        if (cx < x0) x0 = cx;
+        if (cx > x1) x1 = cx;
+        if (cy < y0) y0 = cy;
+        if (cy > y1) y1 = cy;
+    }
+    int32_t tw = (x1 - x0) >> 8, th = (y1 - y0) >> 8;   // 24.8 -> pixels
+    if (tw < 0) tw = -tw;
+    if (th < 0) th = -th;
+    if (tw < 1 || th < 1) return 0;
+    if (tw > 4096) tw = 4096;              // pathological tiles: clip the raster
+    if (th > 4096) th = 4096;
+    uint32_t* pxs = (uint32_t*)w_malloc((size_t)tw * (size_t)th * 4);
+    if (!pxs) return 0;
+    for (int i = 0; i < tw * th; i++) pxs[i] = 0;
+    struct wsurf ts;
+    ts.w = tw; ts.h = th; ts.stride = tw; ts.px = pxs;
+    ts.cx0 = 0; ts.cy0 = 0; ts.cx1 = tw; ts.cy1 = th;
+    // the pattern's children paint in user space with the matrix's linear
+    // part, shifted so the transformed tile rect's min corner lands at the
+    // bitmap origin (a flip mirrors the content into the box)
+    int32_t minx24 = x0 < x1 ? x0 : x1, miny24 = y0 < y1 ? y0 : y1;
+    struct mat tm = m;
+    tm.e = ((m.e >> 8) - minx24) << 8;
+    tm.f = ((m.f >> 8) - miny24) << 8;
+    struct sctx pc;
+    pc.s = &ts;
+    pc.d = c->d;
+    pc.ss = c->ss;
+    pc.current = c->current;
+    pc.alpha = c->alpha;
+    pc.depth = 0;
+    pc.bx = c->bx;
+    pc.by = c->by;
+    span_keep_alpha = 1;
+    for (int k = d->n[def].first; k >= 0; k = d->n[k].next) {
+        if (d->n[k].type != WN_ELEM) continue;
+        render_el(&pc, k, tm, 0);
+    }
+    span_keep_alpha = 0;
+    out->ox = (minx24 + 128) >> 8;         // device pixels (24.8 -> px)
+    out->oy = (miny24 + 128) >> 8;
+    out->a = m.a; out->b = m.b; out->c = m.c; out->d = m.d;
+    out->ex = (m.e >> 8) - minx24;
+    out->ey = (m.f >> 8) - miny24;
+    out->pw16 = pw;
+    out->ph16 = ph;
+    out->tw = tw;
+    out->th = th;
+    out->px = pxs;
+    return 1;
+}
 
 static void render_children(struct sctx* c, int el, struct mat m) {
     for (int k = c->d->n[el].first; k >= 0; k = c->d->n[k].next)
@@ -892,6 +1043,8 @@ static void render_el(struct sctx* c, int el, struct mat m, int in_use) {
         uint32_t fc = paint_of(st, 0, d, el, &none);
         struct svggrad gr;
         int hasg = 0;
+        struct svgpat pat;
+        int hasp = 0;
         {
             int vl2;
             const char* v2 = wdom_attr(d, el, A_fill, &vl2);
@@ -901,7 +1054,10 @@ static void render_el(struct sctx* c, int el, struct mat m, int in_use) {
                 for (int i2 = 5; i2 < vl2 && v2[i2] != ')' && n2 < 63; i2++) id2[n2++] = v2[i2];
                 id2[n2] = 0;
                 int g2 = wdom_find_id(d, id2);
-                if (g2 >= 0) hasg = grad_of(c, d, g2, el, m, &gr);
+                if (g2 >= 0) {
+                    hasg = grad_of(c, d, g2, el, m, &gr);
+                    if (!hasg) hasp = pat_of(c, d, g2, el, m, &pat);
+                }
             }
         }
         int evenodd = 0;
@@ -910,11 +1066,12 @@ static void render_el(struct sctx* c, int el, struct mat m, int in_use) {
         if (fr && w_ieq(fr, fl, "evenodd")) evenodd = 1;
         if (!none && t != T_line && t != T_polyline) {
             uint32_t a = (fc >> 24) * c->alpha / 255 * opacity_attr(d, el, A_fill_opacity) / 255;
-            if (a) fill_pbuf_g(c->s, &p, (a << 24) | (fc & 0xFFFFFF), evenodd, hasg ? &gr : 0);
+            if (a) fill_pbuf_g(c->s, &p, (a << 24) | (fc & 0xFFFFFF), evenodd, hasg ? &gr : 0, hasp ? &pat : 0);
         } else if (!none && t == T_polyline) {
             uint32_t a = (fc >> 24) * c->alpha / 255;
-            if (a) fill_pbuf_g(c->s, &p, (a << 24) | (fc & 0xFFFFFF), evenodd, hasg ? &gr : 0);
+            if (a) fill_pbuf_g(c->s, &p, (a << 24) | (fc & 0xFFFFFF), evenodd, hasg ? &gr : 0, hasp ? &pat : 0);
         }
+        if (hasp) w_free(pat.px);
         uint32_t sc = paint_of(st, 1, d, el, &none);
         if (!none) {
             // stroke width in user units -> device (scale by the matrix's x scale)
