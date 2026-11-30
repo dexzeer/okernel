@@ -541,6 +541,24 @@ static void size_columns(struct wlayout* L, struct gstate* g, int32_t content_w,
         int32_t a, z;
         lay_intrinsic(L, gi->box, &a, &z);
         struct lbox* cb = &L->b[gi->box];
+        // a replaced item with a ratio and a definite row transfers the row
+        // size to the inline axis (css-sizing-4 5.1) when stretch alignment
+        // applies to its used size
+        int32_t trr = lay_replaced_ratio(L, gi->box);
+        if (cb->kind == LB_REPLACED && trr > 0 &&
+            cb->st->width.t != WL_LEN && cb->st->height.t != WL_LEN &&
+            !(cb->st->contain & CT_SIZE) && gi->r1 - gi->r0 == 1 &&
+            g->rows[gi->r0].maxk == TK_FIXED) {
+            int as = cb->st->align_self == AL_AUTO ? AL_NORMAL : cb->st->align_self;
+            if ((as == AL_STRETCH || as == AL_NORMAL) &&
+                !(cb->st->margin[0].t == WL_AUTO || cb->st->margin[2].t == WL_AUTO)) {
+                int32_t rsz = g->rows[gi->r0].maxk == TK_FIXED ? (g->rows[gi->r0].minv > g->rows[gi->r0].maxv ? g->rows[gi->r0].minv : g->rows[gi->r0].maxv) : 0;
+                int32_t extra = wl_resolve(cb->st->padding[1], 0, 0) + wl_resolve(cb->st->padding[3], 0, 0) + cb->st->bw[1] + cb->st->bw[3];
+                int32_t tw = w_muldiv(rsz, trr, 1000) + extra;
+                if (tw > a) a = tw;
+                if (tw > z) z = tw;
+            }
+        }
         // margin-trim: the first/last column item's adjoining margin does
         // not count toward the track size
         int32_t m1px = (cb->st->margin[1].t == WL_LEN && !cb->st->margin[1].pct) ? cb->st->margin[1].px : 0;
@@ -1394,7 +1412,9 @@ void lay_grid(struct wlayout* L, int bi, int32_t content_w, int32_t* content_h) 
         // a definite inline size and a ratio make the block size transferred:
         // stretch does not apply (css-sizing-4 5.1)
         int trh = cb->st->aspect_ratio > 0 && cb->st->width.t == WL_LEN && !(cb->st->contain & CT_SIZE);
-        if ((as == AL_STRETCH || as == AL_NORMAL) && cb->st->height.t != WL_LEN && cb->kind != LB_REPLACED && !trh) {
+        // a percentage height resolves against the (now definite) row area, which
+        // equals the stretch size, so it stretches like an auto height
+        if ((as == AL_STRETCH || as == AL_NORMAL) && (cb->st->height.t != WL_LEN || cb->st->height.pct) && cb->kind != LB_REPLACED && !trh) {
             int32_t want = ch - cb->m[0] - cb->m[2];
             if (want > cb->h) lay_box(L, gi->box, cw, cb->w, want);
             cb = &L->b[gi->box];
