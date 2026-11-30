@@ -65,9 +65,10 @@ static int parse_track(const char* s, int len, struct track* t, int32_t fs) {
 
 // A <fixed-size> track: fixed/pct breadth, minmax(fixed, anything), or fit-content(fixed).
 static int fixed_track(const struct track* t) {
-    if (t->maxk != TK_FIXED && t->maxk != TK_PCT && t->maxk != TK_FR && t->maxk != TK_FITC) return 0;
+    if (t->mink == TK_FIXED || t->mink == TK_PCT) return 1;   // minmax(<fixed-breadth>, anything)
     if (t->maxk == TK_FITC) return 1;               // fit-content(<fixed-breadth>)
-    return t->mink == TK_FIXED || t->mink == TK_PCT || t->mink == TK_FR;
+    if (t->maxk != TK_FIXED && t->maxk != TK_PCT && t->maxk != TK_FR) return 0;
+    return 0;
 }
 
 // Parse a track list into tracks (expanding repeat()).
@@ -515,6 +516,7 @@ static int grid_place(struct wlayout* L, int bi, struct gstate* g, int32_t conte
         }
     }
     while (g->nrows < used_rows && g->nrows < MAXTRACK) g->rows[g->nrows++] = autor;
+    fprintf(stderr, "[place] ncols=%d nrows=%d nitems=%d first=%d\n", g->ncols, g->nrows, g->nitems, gb->first);
     return g->ncols;
 }
 
@@ -526,6 +528,29 @@ static int sg_is_child(const struct gsize_ctx* sx, int box) {
     for (int i = 0; sx && i < sx->nsc; i++)
         if (sx->scs[i].box == box && sx->scs[i].subc && sx->scs[i].pinned) return 1;
     return 0;
+}
+
+// re-run the "stretch auto tracks" pass after auto-fit collapse: the free
+// space is recomputed against the non-collapsed tracks' window only
+static void stretch_cols(struct wlayout* L, struct gstate* g, int32_t content_w, int32_t gapc) {
+    int nc = g->ncols;
+    int nnc = 0, nauto = 0;
+    int32_t sum = 0;
+    for (int i = 0; i < nc; i++) {
+        if (g->coll_c[i]) continue;
+        sum += g->cols[i].size;
+        nnc++;
+        if (g->cols[i].maxk == TK_AUTO) nauto++;
+    }
+    int32_t free = content_w - sum - gapc * W_MAX(nnc - 1, 0);
+    fprintf(stderr, "[stretch] cw=%d gap=%d nnc=%d nauto=%d sum=%d free=%d\n", content_w, gapc, nnc, nauto, sum, free);
+    fprintf(stderr, "[stretch] cw=%d gap=%d nnc=%d nauto=%d sum=%d free=%d\n", content_w, gapc, nnc, nauto, sum, free);
+    if (free <= 0 || !nauto) return;
+    int32_t each = free / nauto, rem = free - each * nauto;
+    for (int i = 0; i < nc; i++) if (g->cols[i].maxk == TK_AUTO && !g->coll_c[i]) g->cols[i].size += each;
+    if (rem > 0)
+        for (int i = 0; i < nc; i++) if (g->cols[i].maxk == TK_AUTO && !g->coll_c[i]) { g->cols[i].size += rem; break; }
+    return;
 }
 
 static void size_columns(struct wlayout* L, struct gstate* g, int32_t content_w, int32_t gap, int intrinsic_max,
@@ -1171,14 +1196,19 @@ void lay_grid(struct wlayout* L, int bi, int32_t content_w, int32_t* content_h) 
             memset(usedt, 0, sizeof usedt);
             for (int k = 0; k < g->nitems; k++)
                 for (int c = g->items[k].c0; c < g->items[k].c1 && c < nc; c++) usedt[c] = 1;
-            for (int i = st; i < st + cnt && i < nc; i++) if (!usedt[i]) { g->coll_c[i] = 1; g->cols[i].size = 0; }
+            int collapsed = 0;
+            for (int i = st; i < st + cnt && i < nc; i++) if (!usedt[i]) { g->coll_c[i] = 1; g->cols[i].size = 0; collapsed++; }
+            // stretch: collapsed tracks are removed from the window including
+            // their gutters, so the remaining auto tracks still fill the container
+            if (collapsed) stretch_cols(L, g, content_w, gapc);
         }
         if (g->af_r) {
             int st = g->af_r / 4096 - 1, cnt = g->af_r % 4096;
             memset(usedt, 0, sizeof usedt);
             for (int k = 0; k < g->nitems; k++)
                 for (int r = g->items[k].r0; r < g->items[k].r1 && r < nr; r++) usedt[r] = 1;
-            for (int i = st; i < st + cnt && i < nr; i++) if (!usedt[i]) { g->coll_r[i] = 1; g->rows[i].size = 0; }
+            int collapsed = 0;
+            for (int i = st; i < st + cnt && i < nr; i++) if (!usedt[i]) { g->coll_r[i] = 1; g->rows[i].size = 0; collapsed++; }
         }
     }
     // justify-content: distribute the non-collapsed tracks in the inline axis
