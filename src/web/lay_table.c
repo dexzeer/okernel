@@ -551,8 +551,11 @@ void lay_table(struct wlayout* L, int bi, int32_t avail, int32_t* w_out, int32_t
         L->b[cap].lparent = bi;
         y += L->b[cap].h + L->b[cap].m[0] + L->b[cap].m[2];
     }
-    // abs children of the table / groups / rows (a display:table-cell with
-    // position:absolute is skipped by the grid and lays out as a block)
+    // abs cells/rows/groups: the grid skips them, so nothing else registers
+    // them; their static position is the table content origin (a row's own
+    // origin for abs cells). An ordinary cell's abs children belong to the
+    // cell's own block layout — its static position is computed there;
+    // registering them here would pin them to the table origin instead.
     for (int c = b->first; c >= 0; c = L->b[c].next) {
         if (L->b[c].flags & BF_ABS) {
             L->b[c].sx = b->pax + cleft;
@@ -560,7 +563,6 @@ void lay_table(struct wlayout* L, int bi, int32_t avail, int32_t* w_out, int32_t
             lay_abs_register(L, c);
             continue;
         }
-        if (L->b[c].fc != FC_ROWGROUP) continue;
         for (int r = L->b[c].first; r >= 0; r = L->b[r].next) {
             if (L->b[r].flags & BF_ABS) {
                 L->b[r].sx = b->pax + cleft;
@@ -569,10 +571,17 @@ void lay_table(struct wlayout* L, int bi, int32_t avail, int32_t* w_out, int32_t
                 continue;
             }
             if (L->b[r].fc != FC_ROW) continue;
+            int rowidx = -1;
+            for (int q = 0; q < t->nrows; q++) if (t->rows[q] == r) { rowidx = q; break; }
+            // abs cells: the grid skips them, so nothing else registers
+            // them (an abs cell computes display:block like any other abs
+            // box, so its fc is FC_FLOW). An ordinary cell's abs children
+            // belong to the cell's own block layout — its static position
+            // is computed there; registering here would pin the table origin.
             for (int cc = L->b[r].first; cc >= 0; cc = L->b[cc].next)
                 if (L->b[cc].flags & BF_ABS) {
                     L->b[cc].sx = b->pax + cleft;
-                    L->b[cc].sy = b->pay + ctop;
+                    L->b[cc].sy = b->pay + ctop + grid_top + (rowidx >= 0 ? rowy[rowidx] : 0);
                     lay_abs_register(L, cc);
                 }
         }
@@ -604,3 +613,4 @@ void lay_table(struct wlayout* L, int bi, int32_t avail, int32_t* w_out, int32_t
     *w_out = tw;
     *h_out = th;
 }
+
