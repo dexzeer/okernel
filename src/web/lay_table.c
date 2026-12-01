@@ -551,13 +551,32 @@ void lay_table(struct wlayout* L, int bi, int32_t avail, int32_t* w_out, int32_t
         L->b[cap].lparent = bi;
         y += L->b[cap].h + L->b[cap].m[0] + L->b[cap].m[2];
     }
-    // abs children of the table / groups
-    for (int c = b->first; c >= 0; c = L->b[c].next)
+    // abs children of the table / groups / rows (a display:table-cell with
+    // position:absolute is skipped by the grid and lays out as a block)
+    for (int c = b->first; c >= 0; c = L->b[c].next) {
         if (L->b[c].flags & BF_ABS) {
             L->b[c].sx = b->pax + cleft;
             L->b[c].sy = b->pay + ctop;
             lay_abs_register(L, c);
+            continue;
         }
+        if (L->b[c].fc != FC_ROWGROUP) continue;
+        for (int r = L->b[c].first; r >= 0; r = L->b[r].next) {
+            if (L->b[r].flags & BF_ABS) {
+                L->b[r].sx = b->pax + cleft;
+                L->b[r].sy = b->pay + ctop;
+                lay_abs_register(L, r);
+                continue;
+            }
+            if (L->b[r].fc != FC_ROW) continue;
+            for (int cc = L->b[r].first; cc >= 0; cc = L->b[cc].next)
+                if (L->b[cc].flags & BF_ABS) {
+                    L->b[cc].sx = b->pax + cleft;
+                    L->b[cc].sy = b->pay + ctop;
+                    lay_abs_register(L, cc);
+                }
+        }
+    }
     int32_t pv = b->p[0] + b->p[2] + b->b[0] + b->b[2];
     int32_t th = y + pv;                        // border-box height
     if (s->height.t == WL_LEN && (s->height.pct == 0 || b->cbh >= 0)) {
