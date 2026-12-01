@@ -334,6 +334,31 @@ void lay_table(struct wlayout* L, int bi, int32_t avail, int32_t* w_out, int32_t
         y += L->b[cap].h + L->b[cap].m[0] + L->b[cap].m[2];
     }
     int32_t grid_top = y;
+    // the first row group's border-top participates in the collapsed outer
+    // boundary at the top of the grid (css2.1 17.6.1); the rows start below it
+    int32_t gshift = 0, gcellmax = 0, gcellmaxb = 0;
+    struct lbox* gfirst = 0;
+    if (b->st->border_collapse) {
+        for (int k = 0; k < t->ncells; k++)
+            if (t->cells[k].row == 0 && L->b[t->cells[k].box].st->bw[0] > gcellmax) gcellmax = L->b[t->cells[k].box].st->bw[0];
+        for (int c = b->first; c >= 0; c = L->b[c].next)
+            if (L->b[c].fc == FC_ROWGROUP) { gfirst = &L->b[c]; break; }
+        // the group's border only moves the rows when it beats the cells'
+        if (gfirst && gfirst->st->bw[0] > gcellmax) gshift = gfirst->st->bw[0];
+    }
+    // and the last group's border-bottom at the bottom boundary
+    int32_t gbshift = 0;
+    struct lbox* glast = 0;
+    if (b->st->border_collapse) {
+        for (int c = b->first; c >= 0; c = L->b[c].next)
+            if (L->b[c].fc == FC_ROWGROUP) glast = &L->b[c];
+        if (glast) {
+            for (int k = 0; k < t->ncells; k++)
+                if (t->cells[k].row == t->nrows - 1 && L->b[t->cells[k].box].st->bw[2] > gcellmaxb) gcellmaxb = L->b[t->cells[k].box].st->bw[2];
+            if (glast->st->bw[2] > gcellmaxb) gbshift = glast->st->bw[2];
+        }
+    }
+    grid_top += gshift;
     // lay out cells at their widths
     int32_t* rowh = (int32_t*)w_calloc(t->nrows + 1, sizeof(int32_t));
     int32_t* rowy = (int32_t*)w_calloc(t->nrows + 1, sizeof(int32_t));
@@ -412,6 +437,7 @@ void lay_table(struct wlayout* L, int bi, int32_t avail, int32_t* w_out, int32_t
     rowy[t->nrows] = ry;
     int32_t grid_bottom = t->nrows ? ry : grid_top;
     // position row groups / rows (geometry for backgrounds)
+    int32_t ry0 = 0;
     for (int r = 0; r < t->nrows; r++) {
         int g = t->rowgroup[r], rw = t->rows[r];
         struct lbox* gb = &L->b[g];
@@ -420,18 +446,27 @@ void lay_table(struct wlayout* L, int bi, int32_t avail, int32_t* w_out, int32_t
             int r_end = r;
             while (r_end + 1 < t->nrows && t->rowgroup[r_end + 1] == g) r_end++;
             gb->x = cleft + hs;
-            gb->y = ctop + rowy[r];
             gb->w = colx[nc] - 2 * hs;
             if (gb->w < 0) gb->w = 0;
-            gb->h = rowy[r_end] + rowh[r_end] - rowy[r];
+            int32_t gy = ctop + rowy[r];
+            int32_t gh = rowy[r_end] + rowh[r_end] - rowy[r];
+            if (gfirst == gb && gshift > 0) { gy -= gshift; gh += gshift; }
+            if (glast == gb && gbshift > 0) gh += gbshift;
+            gb->y = gy;
+            gb->h = gh;
             gb->lparent = bi;
             gb->pax = b->pax + gb->x;
             gb->pay = b->pay + gb->y;
             gb->flags |= BF_LAID;
             for (int i = 0; i < 4; i++) { gb->m[i] = 0; gb->p[i] = 0; gb->b[i] = 0; }
+            // group borders only paint where they win the collapsed boundary
+            // (a cell border ties beat the group's: cell > group)
+            if (gfirst == gb && gshift > 0 && gfirst->st->bw[0] > gcellmax) gb->b[0] = gshift;
+            if (glast == gb && gbshift > 0 && glast->st->bw[2] > gcellmaxb) gb->b[2] = gbshift;
+            ry0 = rowy[r];
         }
         rb->x = 0;
-        rb->y = rowy[r] - (gb->y - ctop);
+        rb->y = rowy[r] - ry0;
         rb->w = gb->w;
         rb->h = rowh[r];
         rb->lparent = g;
@@ -490,15 +525,19 @@ void lay_table(struct wlayout* L, int bi, int32_t avail, int32_t* w_out, int32_t
             // boxes and overlap on the shared line; horizontally the column
             // width counts only the halves and the border is centred on the
             // grid line
+            if (tc->row == 0 && gshift > 0 && gcellmax < gshift) cb->b[0] = 0;
             if (tc->col > 0 && cb->b[3] > 0) cb->x -= cb->b[3] / 2;
             if (tc->row > 0 && cb->b[0] > 0) { cb->y -= cb->b[0]; cb->h += cb->b[0]; }
+            // row 0: the outer boundary (this cell's or the first group's
+            // wider border) sits above the shifted grid top
+            if (tc->row == 0 && gshift > 0) { cb->y -= cb->b[0]; cb->h += cb->b[0]; }
         }
         cb->lparent = rw;
         cb->pax = rb->pax + cb->x;
         cb->pay = rb->pay + cb->y;
-        if (b->baseline < 0 && tc->row == 0 && cb->baseline >= 0) b->baseline = ctop + rowy[0] + cb->baseline;
+        if (b->baseline < 0 && tc->row == 0 && cb->baseline >= 0) b->baseline = ctop + rowy[0] + cb->baseline - (collapse && tc->row == 0 && gshift > 0 ? cb->b[0] : 0);
     }
-    y = grid_bottom;
+    y = grid_bottom + gbshift;
     // captions (bottom)
     for (int k = 0; k < t->ncap; k++) {
         int cap = t->captions[k];
