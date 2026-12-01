@@ -102,10 +102,10 @@ static void unit_tests(void) {
     css_set_add_sheet_ex(SS, "#lm{color:red}", 14, 0, -1, "(prefers-color-scheme: dark)", 28);
     css_set_add_sheet_ex(SS, "#lm{background:blue}", 20, 0, -1, "screen and (min-width: 100px)", 29);
     css_compute_all(SS, 1280, 800);
-    s = S("lm"); CHECK(s && s->color == 0xFF000000 && s->bg_color == 0xFF0000FF, "sheet media gating (%08x %08x)", s ? s->color : 0, s ? s->bg_color : 0);
+    s = S("lm"); CHECK(s && s->color == 0xFFFF0000 && s->bg_color == 0xFF0000FF, "sheet media gating (%08x %08x)", s ? s->color : 0, s ? s->bg_color : 0);
 
     load("<p id=m>x</p>", "@media (max-width: 600px){#m{color:red}} @media screen and (min-width:1000px){#m{color:blue}}"
-         "@media print{#m{background:red}} @media (width >= 1200px) and (prefers-color-scheme: light){#m{font-weight:900}}"
+         "@media print{#m{background:red}} @media (width >= 1200px) and (prefers-color-scheme: dark){#m{font-weight:900}}"
          "@media not print{#m{font-style:italic}}");
     s = S("m"); CHECK(s && s->color == 0xFF0000FF && s->bg_color == 0 && s->font_weight == 900 && s->font_style == 1, "media queries");
 
