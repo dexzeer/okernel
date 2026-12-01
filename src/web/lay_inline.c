@@ -149,6 +149,7 @@ struct piece {
     uint8_t kind, brk;           // brk: a line break is allowed after this piece
     uint8_t trim;                // trailing collapsible space (hangs, not drawn)
     uint8_t hang;                // starts with an ideographic space: preserved in every white-space mode, never trimmed
+    uint8_t no_lb7;              // split by overflow-wrap: may start a line even when LB7 forbids it
     int32_t item;
     uint32_t t0, tl;
     int32_t w;
@@ -674,6 +675,10 @@ static int lb_alt_open(uint32_t c) {
 
 static int lb_no_before(uint32_t c) {
     if (lb_alt_open(c) == 2) return 1;
+    // UAX 14 LB7: no break before BA (the tailorable space separators);
+    // the ideographic space is treated like them (it matches the WPT
+    // reference renderings of the break-spaces families)
+    if (c == 0x1680 || c == 0x3000 || (c >= 0x2000 && c <= 0x2006) || (c >= 0x2008 && c <= 0x200A) || c == 0x205F) return 1;
     static const uint32_t R[] = {
         0x21, 0x21, 0x29, 0x29, 0x2C, 0x2C, 0x2E, 0x2F, 0x3A, 0x3B, 0x3F, 0x3F, 0x5D, 0x5D, 0x7D, 0x7D,   // ASCII ! ) , . / : ; ? ] }
         0xA0, 0xA0, 0x2060, 0x2060, 0x202F, 0x202F, 0x2007, 0x2007, 0x2011, 0x2011,                          // GL, WJ
@@ -1499,6 +1504,26 @@ line_tail:
 // the continuing-open list from the line's own pieces, so boxes opened on
 // earlier lines must be re-seeded. We keep them in c->open before the call.
 
+// UAX 14 LB7: a piece whose first character forbids a break before it
+// cannot start a line: the boundary in front of it is not an opportunity
+static int piece_may_start(struct ifc* c, int i) {
+    if (i < 0 || i >= npc) return 1;
+    if (PC[i].no_lb7) return 1;                    // overflow-wrap split: the chunk boundary is authoritative
+    uint32_t cp;
+    int n = w_utf8_dec(c->L->text.p + PC[i].t0, (int)PC[i].tl, &cp);
+    return n <= 0 || !lb_no_before(cp);
+}
+
+// last boundary <= from whose next piece may start a line (-1)
+static int last_valid_brk(struct ifc* c, int from) {
+    for (int j = from; j >= 0; j--) {
+        if (!PC[j].brk) continue;
+        if (j + 1 < npc && !piece_may_start(c, j + 1)) continue;
+        return j;
+    }
+    return -1;
+}
+
 static void break_at(struct ifc* c, int k, int forced) {
     struct wlayout* L0 = c->L;
     // a break after a soft hyphen shows the hyphen
@@ -1548,7 +1573,7 @@ static void break_at(struct ifc* c, int k, int forced) {
     c->last_brk = -1;
     for (int i = 0; i < npc; i++) {
         c->used += PC[i].w;
-        if (PC[i].brk) c->last_brk = i;
+        if (PC[i].brk && piece_may_start(c, i + 1)) c->last_brk = i;
     }
 }
 
@@ -1579,6 +1604,13 @@ static void add_piece(struct ifc* c, const struct piece* np, int breakable_befor
             }
         }
         break;
+    }
+    // pushing a piece that cannot start a line invalidates the boundary
+    // right before it; retreat to the last valid one
+    if (c->last_brk == npc - 1 && npc > 0) {
+        uint32_t cp;
+        int n = w_utf8_dec(c->L->text.p + np->t0, (int)np->tl, &cp);
+        if (n > 0 && lb_no_before(cp)) c->last_brk = last_valid_brk(c, npc - 2);
     }
     int k = pc_push();
     if (k < 0) return;
@@ -1996,6 +2028,7 @@ static void lay_ifc_run(struct wlayout* L, int bi, int32_t content_w, int32_t* h
                         sp.tl = q - s0;
                         sp.w = w;
                         sp.brk = 1;
+                        sp.no_lb7 = 1;
                         add_piece(&c, &sp, 0);
                         if (q < qe) break_at(&c, npc - 1, 0);
                     }
