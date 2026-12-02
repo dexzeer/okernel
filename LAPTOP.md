@@ -2,8 +2,8 @@
 
 `make laptop` builds `kanarchy-laptop.iso` (about 33 MB): one image with a boot menu, made for a laptop with a
 PS/2 keyboard and touchpad and a 1366x768 panel. It boots both ways: **UEFI** (32-bit and 64-bit firmware: the image
-carries `BOOTIA32.EFI` and `BOOTX64.EFI`) and legacy BIOS. Nothing here has run on real hardware yet; the first goal
-is to find out what that machine is.
+carries `BOOTIA32.EFI` and `BOOTX64.EFI`) and legacy BIOS. It was brought up on the reference Cherry Trail laptop
+below; on a different machine, start with the hardware-report entries to find out what it is.
 
 ## Putting it on a USB stick (or a CD)
 
@@ -35,7 +35,11 @@ On a UEFI machine the menu starts on entry 1b by itself after 30 seconds.
    It prints the CPU and the graphics chip by itself. Photograph the screen. Then type these commands and
    photograph each result: `pci`, `memmap`, `acpi`, and `pcidump 0:2.0` (the Intel graphics chip, if `pci` lists it
    as 00:02.0). `all` prints everything (Page Up / Page Down scroll).
-2. **Desktop 1366x768** - the real thing at the panel's size. Try this second.
+2. **Desktop 1366x768** - the real thing at the panel's size. Try this second. The Intel
+   driver takes the scanout at boot: the panel shows the kernel's own buffer and the mouse
+   pointer is drawn by the GPU. `2i` below is the old path if anything looks wrong.
+2i. **Desktop 1366x768, Intel scanout off** (`noi915`) - the old bootloader-framebuffer path,
+   if entry 2 ever shows a broken picture.
 2m. **Desktop 1366x768, touchpad scan off** - the same as 2 without the touchpad hunt (see below), in case 2 hangs at boot.
 2n. **Desktop 1366x768, USB and touchpad drivers off** - the same as 2 with both drivers off, in case 2 and 2m hang.
    A **USB mouse** (any ordinary mouse, trackball or wireless receiver, also behind a USB 2 hub) works in the desktop
@@ -69,7 +73,7 @@ moving, using the keyboard) and of `touchpad`; if `touchpad` says "NOT WORKING",
   (Synaptics SYNA3602) works since 2026-10-11 (moves the pointer; polled at 100 Hz, it starts 1.5 s after boot; starting at tick 0 left it answering only garbage, so the driver also restarts it when that happens),
   and so does a USB mouse (also behind a hub). Scrolling, taps and clicks are implemented but their feel is untuned.
   USB keyboards are not supported.
-* Wi-Fi: the built-in chip (Realtek RTL8821CE, PCIe) has a driver since 2026-10-12 that has not run on the real hardware yet: type `wifi start` and then `wifi status` (details: `wifi log`). A Realtek USB Wi-Fi stick (8811CU / 8821CU) works too: type `wifigui`
+* Wi-Fi: a Realtek USB Wi-Fi stick (8811CU / 8821CU) works: type `wifigui`
   (or `wifi` for the text commands), turn it on, pick a network, enter the password; the browser then reaches the internet (WPA2 networks only).
 * No hard disk access and no sound codecs tested.
 * The kernel needs an x86-64 CPU; 256 MB of RAM or more. Under UEFI the memory map of the firmware is used (holes

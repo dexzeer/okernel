@@ -118,6 +118,7 @@ struct wlayout {
     struct lfrag* fr;
     int nfr, capfr;
     struct wbuf text;             // processed text
+    int dl_text_base;             // text.len when the layout phase ended: emit appends beyond it, a re-emit resets to it
     struct ditem* di;
     int ndi, capdi;
     struct dborder* bord;

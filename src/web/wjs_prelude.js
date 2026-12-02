@@ -379,8 +379,8 @@ const ShadowRoot = sub('ShadowRoot', DocumentFragment, function ShadowRoot(host,
     accessor(P, 'childElementCount', function () { return this._host.childElementCount; });
     accessor(P, 'textContent', function () { return this._host.textContent; }, function (v) { this._host.textContent = v; });
     accessor(P, 'isConnected', function () { return this._host.isConnected; });
-    accessor(P, 'ownerDocument', function () { return this._host.ownerDocument; });
-    accessor(P, 'activeElement', function () { return this._host.ownerDocument.activeElement; });
+    accessor(P, 'ownerDocument', function () { return (this._host && this._host.ownerDocument) || document; });
+    accessor(P, 'activeElement', function () { const d = (this._host && this._host.ownerDocument) || document; return d.activeElement; });
     hidden(P, 'getRootNode', function () { return this; });
     hidden(P, 'contains', function (n) { return n === this._host || this._host.contains(n); });
     hidden(P, 'getElementById', function (id) { return this._host.querySelector('#' + cssEscape(String(id))); });
@@ -9717,6 +9717,37 @@ function sibDocProxy(which, elnode, epoch) {
     SIBDOCS.set(key, doc);
     return doc;
 }
+// A same-origin ancestor's Location: DDG's /post3.html redirect helper assigns parent.location.href.
+// The assignment travels through the shell (W.frameNavigate), which resolves the ancestor slot and
+// re-checks the origin; it is never a raw cross-realm write.
+function frameLocURL(w, v) {
+    const s = String(v);
+    try {
+        const a = ancEntry(w._kind === 1 ? 1 : 0);
+        if (a && a.url && a.url !== 'about:blank') return new URL(s, a.url).href;
+    } catch (e) { /* leave the URL as written */ }
+    return s;
+}
+function remoteLocation(w) {
+    if (w._loc) return w._loc;
+    const which = w._kind === 1 ? 2 : 1;     // shell: 1 = parent, 2 = top
+    const anc = () => ancEntry(w._kind === 1 ? 1 : 0);
+    const nav = (v, repl) => {
+        const a = anc();
+        if (!a || !a.origin || a.origin !== location.origin) w._blocked('location');
+        if (!W.frameNavigate(frameLocURL(w, v), !!repl, which)) w._blocked('location');
+    };
+    const loc = {
+        get href() { const a = anc(); return a && a.url ? a.url : ''; },
+        set href(v) { nav(v, false); },
+        assign(v) { nav(v, false); },
+        replace(v) { nav(v, true); },
+        reload() { const a = anc(); nav(a && a.url ? a.url : location.href, true); },
+        toString() { return this.href; }
+    };
+    hidden(w, '_loc', loc);
+    return loc;
+}
 class RemoteWindow {
     constructor(tok, kind, node, origin) {
         if (tok !== REMOTE_TOKEN) illegal();
@@ -9780,7 +9811,12 @@ class RemoteWindow {
     get top() { return FRAME_DEPTH > 0 ? remoteWindow(1, null) : G; }
     get opener() { return null; }
     get frames() { return framesRemote(this); }
-    get location() { return this._blocked('location'); }
+    get location() {
+        // same-origin ancestors can navigate themselves from this frame (DDG's post3 helper);
+        // anything else keeps the spec's SecurityError
+        if ((this._kind === 0 || this._kind === 1) && remoteSameOrigin(this)) return remoteLocation(this);
+        return this._blocked('location');
+    }
     get document() {
         // same-origin frames expose their document through the bridge; everything else stays blocked
         if (this._kind === 2 && this._node && typeof this._node.getAttribute === 'function') {
@@ -10984,7 +11020,11 @@ accessor(G, 'screenX', () => 0);
 accessor(G, 'screenY', () => 0);
 accessor(G, 'screenLeft', () => 0);
 accessor(G, 'screenTop', () => 0);
-accessor(G, 'event', () => CUR_EVENTS.length ? CUR_EVENTS[CUR_EVENTS.length - 1] : null);
+// window.event is the event currently being dispatched (innermost, for nested dispatch), and
+// undefined — NOT null — when nothing is dispatching. React's getEventPriority does
+// `void 0===window.event?16:Xt(e.type)`; a null return fails that check and it dereferences
+// null.type. Chrome leaves window.event undefined outside dispatch.
+accessor(G, 'event', () => CUR_EVENTS.length ? CUR_EVENTS[CUR_EVENTS.length - 1] : void 0);
 Object.setPrototypeOf(G, Window.prototype);
 defineHandlers(G);
 if (FRAME_DEPTH > 0) {          // an <iframe> document: its parent and top windows are other realms

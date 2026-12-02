@@ -5,6 +5,8 @@
 #include "memory.h"
 #include "string.h"
 
+extern uint32_t tick_count;
+
 #define TV_MAX 4
 #define TV_FG 0xD8DEE9
 #define TV_BG 0x10131A
@@ -15,6 +17,9 @@ struct tv {
     char* text;
     uint32_t len;
     uint32_t top;                // first visible (wrapped) line
+    int32_t anim_target;         // smooth-wheel goal (wrapped line)
+    uint32_t anim_tick;          // tick of the last easing step
+    int animating;
     int cols, rows;              // the grid the wrap was made for
 };
 static struct tv tvs[TV_MAX] = { { -1 }, { -1 }, { -1 }, { -1 } };
@@ -122,6 +127,7 @@ void textview_close(int win) {
 }
 
 static void scroll(struct tv* t, int lines) {
+    t->animating = 0;
     if (lines < 0 && (uint32_t)(-lines) > t->top) t->top = 0;
     else t->top += (uint32_t)lines;                           // draw() clamps the end
     draw(t);
@@ -142,7 +148,37 @@ void textview_key(int win, char c) {
 
 void textview_wheel(int win, int notches) {
     struct tv* t = find(win);
-    if (t) scroll(t, notches * 3);
+    if (!t) return;
+    int32_t target = (t->animating ? t->anim_target : (int32_t)t->top) + notches * 3;
+    if (target < 0) target = 0;
+    t->anim_target = target;
+    if (target == (int32_t)t->top) { t->animating = 0; return; }
+    if (!t->animating) t->anim_tick = tick_count;
+    t->animating = 1;
+}
+
+// One easing step per 10 ms tick: a third of the remaining lines, at least one.
+void textview_tick(void) {
+    for (int i = 0; i < TV_MAX; i++) {
+        struct tv* t = &tvs[i];
+        if (t->win < 0 || !t->animating) continue;
+        if ((int)(tick_count - t->anim_tick) < 1) continue;
+        t->anim_tick = tick_count;
+        struct window* w = window_get(t->win);
+        if (!w || !w->content) { t->animating = 0; continue; }
+        int rows = w->content_h - 1;
+        uint32_t total = line_count(t, w->content_w);
+        int32_t maxtop = total > (uint32_t)rows ? (int32_t)(total - (uint32_t)rows) : 0;
+        if (t->anim_target > maxtop) t->anim_target = maxtop;
+        if (t->anim_target < 0) t->anim_target = 0;
+        int32_t dy = t->anim_target - (int32_t)t->top;
+        if (!dy) { t->animating = 0; continue; }
+        int32_t step = dy / 3;
+        if (!step) step = dy > 0 ? 1 : -1;
+        t->top = (uint32_t)((int32_t)t->top + step);
+        draw(t);
+        if ((int32_t)t->top == t->anim_target) t->animating = 0;
+    }
 }
 
 void textview_redraw_if_resized(void) {

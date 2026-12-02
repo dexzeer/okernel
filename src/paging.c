@@ -235,6 +235,16 @@ void* paging_map(phys_t phys_addr) {
 
 void* paging_map_mmio(phys_t phys_addr, uint64_t len) { return map_range(phys_addr, len, P_PWT | P_PCD); }
 
+// A write-combining mapping of RAM the display engine scans out of: display
+// fetches do NOT snoop the CPU cache, so through the cached direct map the
+// panel shows stale lines until evictions happen to deliver them (2026-12-02
+// laptop: the i915 scanout "dribbled" typed text at ~5 fps). The aperture path
+// is WC for exactly this reason. Without a PAT this falls back to uncached —
+// correct, just slow.
+void* paging_map_wc(phys_t phys_addr, uint64_t len) {
+    return map_range(phys_addr, len, pat_init() ? P_PWT : (P_PWT | P_PCD));
+}
+
 // A scratch 4MB window that can be re-pointed at any 4MB-aligned physical block, to read device registers in address space nobody has mapped
 // (hunting for an ACPI-mode controller). paging_probe_window(0) unmaps it again.
 void* paging_probe_window(phys_t phys4mb) {

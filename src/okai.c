@@ -35,6 +35,7 @@
 #include "crypto/certverify.h" // CV_ERR_* for the warning-page reason line
 #include "crypto/tls_client.h" // TLS_FAIL_*, tls_ticket_drop(), tls_response_complete()
 #include "crypto/rand.h"
+#include "web/css.h"
 #include "web/wdoc.h"
 #include "web/layout.h"
 #include "web/pscan.h"
@@ -63,6 +64,7 @@ static uint32_t okai_last_tick = 0;
 #define CHROME_PX (CHROME_TAB_H + CHROME_TOOL_H) // chrome band above the page, px
 #define SCROLL_STEP 48       // j/k/arrows
 #define WHEEL_STEP  80       // per wheel notch
+#define SCROLL_TICKS 18      // ~180 ms glide; time-based, not 1/3 per tick
 #define CSS_WAIT_TICKS 300   // first paint waits at most 3s for stylesheets
 #define IMG_RENDER_TICKS 150 // image arrivals repaint at most every 1.5s
 #define RENDER_BG_MAX_TICKS 500 // ...and a background render never waits more than 5s
@@ -125,7 +127,8 @@ int okai_in_engine(void) { return in_engine; }   // TEMP probe: js_stack_sample 
 static uint64_t pump_calls, pump_cycles;   // TEMP probe: mid-script pump cost
 
 enum { JOB_LOAD, JOB_FETCH_DONE, JOB_PAINT, JOB_PAINT_STALE, JOB_HIT, JOB_RECT, JOB_ANCHOR, JOB_INFLATE, JOB_LINKS,
-       JOB_JS_RUN, JOB_JS_EVENT, JOB_ELEM_AT, JOB_FREE, JOB_MEDIA, JOB_JS_MESSAGE, JOB_FETCH_HEAD, JOB_FETCH_DATA };
+       JOB_JS_RUN, JOB_JS_EVENT, JOB_ELEM_AT, JOB_FREE, JOB_MEDIA, JOB_JS_MESSAGE, JOB_FETCH_HEAD, JOB_FETCH_DATA,
+       JOB_FIXED };
 
 struct job {
     int op;
@@ -150,6 +153,8 @@ struct job {
     int button, key;          // JOB_JS_EVENT
     struct wjs_rect* rects;   // JOB_MEDIA: frames that changed (page px), count in nrects
     int nrects;
+    struct wdoc_frect* fr;    // JOB_FIXED: fixed boxes (viewport px), capacity in nrects, count in nfr
+    int nfr;
 };
 
 static void job_entry(void* p) {
@@ -216,6 +221,9 @@ static void job_entry(void* p) {
         break;
     case JOB_HIT:
         j->result = wdoc_hit(j->doc, j->x, j->y, j->scroll, j->hit);
+        break;
+    case JOB_FIXED:
+        j->nfr = wdoc_fixed_rects(j->doc, j->fr, j->nrects);
         break;
     case JOB_RECT:
         j->result = wdoc_node_rect(j->doc, j->id, &j->x, &j->y, &j->w, &j->h);
@@ -1226,6 +1234,9 @@ static long long okai_epoch(void) { return time(0); }
 // defaults to HTTPS. The home/internal scheme and other schemes are untouched.
 static void okai_normalize_https(const char* in, char* out, int outlen) {
     while (*in == ' ') in++;
+    // our internal scheme passes through untouched: "okai:544" must not look
+    // like host:port and grow an https:// prefix
+    if (!memcmp(in, "okai:", 5)) { scopy(out, in, outlen); return; }
     int has_scheme = 0;
     for (int i = 0; in[i] && in[i] != '/'; i++) {
         if (in[i] == ':') { has_scheme = 1; break; }
@@ -1574,6 +1585,10 @@ static void okai_tab_reset(struct okai_tab* T) {
     T->url[0] = 0;
     T->title[0] = 0;
     T->scroll_y = 0;
+    T->scroll_target = 0;
+    T->scroll_anim = 0;
+    T->scroll_start = 0;
+    T->scroll_start_tick = 0;
     T->content_height = 0;
     T->is_https = 0;
     T->focused_node = -1;
@@ -1601,7 +1616,12 @@ int okai_switch_tab(int id, int tab) {
     if (id < 0 || id >= okai_count) return -1;
     struct okai* b = &okais[id];
     if (tab < 0 || tab >= b->tab_count || tab == b->active_tab) return -1;
+    struct okai_tab* old = okai_tab_of(b);
+    old->scroll_anim = 0;
+    old->scroll_target = old->scroll_y;
     b->active_tab = tab;
+    b->tabs[tab].scroll_anim = 0;
+    b->tabs[tab].scroll_target = b->tabs[tab].scroll_y;
     b->focus_slot = -1;
     b->chrome_dirty = 1;
     okai_render_content(id);
@@ -1755,6 +1775,54 @@ static void load_home(int id, int tab) {
     serial_puts("[br] home rendered\n");
 }
 
+// Built-in status pages (owner request): okai:iwantacoffee answers 418, okai:544
+// answers the owner's own HTTP 544 "response too small". Plain one-liner text;
+// the status code is the tab title; the address bar keeps the okai: URL.
+static void load_status_page(int id, int slot, int code, const char* msg) {
+    struct okai_tab* T = &okais[id].tabs[slot];
+    static char h[512];
+    int n = 0;
+    char num[16];
+    int k = 0;
+    int v = code;
+    char rev[8];
+    int rl = 0;
+    while (v) { rev[rl++] = (char)('0' + v % 10); v /= 10; }
+    while (rl) num[k++] = rev[--rl];
+    num[k] = 0;
+    n = html_put(h, n, sizeof h, "<!DOCTYPE html><html><head><meta charset=utf-8><title>");
+    n = html_put(h, n, sizeof h, num);
+    n = html_put(h, n, sizeof h, "</title></head><body><p>");
+    n = html_put(h, n, sizeof h, msg);
+    n = html_put(h, n, sizeof h, "</p></body></html>");
+    tab_reset_load(T);
+    T->is_https = 0;
+    tab_load_html(id, slot, h, n, "utf-8", 0);
+    T->load_state = 1;
+    scopy(T->title, num, sizeof T->title);
+    if (okais[id].active_tab == slot) {
+        window_set_title(okais[id].win_id, T->title);
+        okais[id].chrome_dirty = 1;
+    }
+    request_render(T, 0);
+    if (okais[id].active_tab == slot) okai_render_content(id);
+    serial_printf("[okai] status page: %d for %s\n", code, T->url);
+}
+
+static int status_page_of(const char* url, int* code, const char** msg) {
+    if (!strcmp(url, "okai:iwantacoffee")) {
+        *code = 418;
+        *msg = "oops, i always liked tea more";
+        return 1;
+    }
+    if (!strcmp(url, "okai:544")) {
+        *code = 544;
+        *msg = "hey so we tried getting you a girlfriend but didnt get enough bytes gtfo";
+        return 1;
+    }
+    return 0;
+}
+
 // Error pages are ordinary documents (rendered by the engine like any page).
 static void show_error(int id, int tab) {
     struct okai_tab* T = &okais[id].tabs[tab];
@@ -1903,14 +1971,71 @@ static void surf_of(struct okai* b, struct wsurf* s) {
     ws_reset_clip(s);
 }
 
+// Fixed boxes do not move with the page surface. After a band blit, repaint
+// just those boxes at the new scroll so they stay put without a full render.
+// Returns 0 when the page has too much fixed content and needs the old path.
+#define FIXED_REPAINT_MAX 32
+static int scroll_fixed_repaint(int id, int ny) {
+    struct okai* b = &okais[id];
+    struct okai_tab* T = okai_tab_of(b);
+    if (!T->doc || !b->page_px) return 1;
+    struct wdoc_frect fr[FIXED_REPAINT_MAX];
+    struct job fj;
+    memset(&fj, 0, sizeof fj);
+    fj.op = JOB_FIXED;
+    fj.doc = T->doc;
+    fj.fr = fr;
+    fj.nrects = FIXED_REPAINT_MAX;
+    run_job(&fj);
+    int n = fj.nfr;
+    if (n == 0) return 1;
+    if (n < 0) return 0;
+    long area = 0;
+    for (int i = 0; i < n; i++) {
+        int x0 = fr[i].x < 0 ? 0 : fr[i].x;
+        int y0 = fr[i].y < 0 ? 0 : fr[i].y;
+        int x1 = fr[i].x + fr[i].w; if (x1 > b->page_w) x1 = b->page_w;
+        int y1 = fr[i].y + fr[i].h; if (y1 > b->page_h) y1 = b->page_h;
+        if (x1 > x0 && y1 > y0) area += (long)(x1 - x0) * (y1 - y0);
+    }
+    if (area <= 0) return 1;
+    if (area > (long)b->page_w * b->page_h / 2) return 0;   // a dialog-sized fixed layer: full paint
+    for (int i = 0; i < n; i++) {
+        int x0 = fr[i].x < 0 ? 0 : fr[i].x;
+        int y0 = fr[i].y < 0 ? 0 : fr[i].y;
+        int x1 = fr[i].x + fr[i].w; if (x1 > b->page_w) x1 = b->page_w;
+        int y1 = fr[i].y + fr[i].h; if (y1 > b->page_h) y1 = b->page_h;
+        if (x1 <= x0 || y1 <= y0) continue;
+        struct wsurf s;
+        surf_of(b, &s);
+        s.cx0 = x0; s.cy0 = y0; s.cx1 = x1; s.cy1 = y1;
+        struct job pj;
+        memset(&pj, 0, sizeof pj);
+        pj.op = JOB_PAINT;
+        pj.doc = T->doc;
+        pj.surf = &s;
+        pj.scroll = ny;
+        run_job(&pj);
+    }
+    return 1;
+}
+
+static int in_render;   // an engine pump may re-enter here from inside wdoc_paint
 void okai_render_content(int id) {
     if (id < 0 || id >= MAX_OKAIS) return;
     struct okai* b = &okais[id];
     if (b->win_id < 0) return;
     struct okai_tab* T = okai_tab_of(b);
+    if (in_render) {                                   // let the outer paint finish: a nested paint presents a half-cleared surface (black flash)
+        static int deferred;
+        if ((++deferred & 31) == 1) serial_printf("[okai] nested render deferred %d\n", deferred);
+        request_render(T, 0);
+        return;
+    }
+    in_render = 1;
     int pw, ph;
     T->render_pending = 0;
-    if (!page_geom(b, 0, 0, &pw, &ph) || !ensure_surface(b, pw, ph)) return;
+    if (!page_geom(b, 0, 0, &pw, &ph) || !ensure_surface(b, pw, ph)) { in_render = 0; return; }
     struct wsurf s;
     surf_of(b, &s);
     uint32_t t0 = tick_count;
@@ -1920,6 +2045,7 @@ void okai_render_content(int id) {
         T->content_height = 0;
         window_set_content_bg_rgb(b->win_id, 0xFFFFFF);
         window_set_dirty(b->win_id);
+        in_render = 0;
         return;
     }
     struct job j;
@@ -1983,6 +2109,7 @@ void okai_render_content(int id) {
             T->links_hash = (uint32_t)j.result;
         }
     }
+    in_render = 0;
 }
 
 // Repaint the window from the existing page surface (no engine work).
@@ -1993,13 +2120,7 @@ void okai_blit_content(int id) {
 
 // Scroll the active tab to document y = ny. Small moves shift the surface
 // and repaint only the exposed band.
-static uint64_t rdtsc64(void) {
-    uint32_t lo, hi;
-    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
-    return ((uint64_t)hi << 32) | lo;
-}
-
-static void scroll_to(int id, int ny) {
+static void scroll_apply(int id, int ny) {
     struct okai* b = &okais[id];
     struct okai_tab* T = okai_tab_of(b);
     if (!T->doc || !b->page_px) return;
@@ -2011,10 +2132,10 @@ static void scroll_to(int id, int ny) {
     int dy = ny - T->scroll_y;
     if (!dy) return;
     int ady = dy < 0 ? -dy : dy;
-    uint64_t c0 = rdtsc64();
     PROF_BEGIN(PZ_SCROLL);
     T->js_scroll_evt = 1;
-    if (T->has_fixed || ady >= ph * 3 / 4 || T->render_pending) {
+    int fixed = T->has_fixed;
+    if (ady >= ph * 3 / 4 || T->render_pending) {
         T->scroll_y = ny;
         okai_render_content(id);
         PROF_END(PZ_SCROLL);
@@ -2034,10 +2155,76 @@ static void scroll_to(int id, int ny) {
     j.surf = &s;
     j.scroll = ny;
     run_job(&j);
+    if (fixed && !scroll_fixed_repaint(id, ny)) {
+        T->scroll_y = ny;
+        okai_render_content(id);
+    }
     window_set_dirty(b->win_id);
     lazy_view(T, ph);
     PROF_END(PZ_SCROLL);
-    serial_printf("[okai] scroll dy=%d in %dkcyc\n", dy, (int)((rdtsc64() - c0) >> 10));
+    serial_printf("[okai] scroll dy=%d\n", dy);
+}
+
+// Any direct scroll (JS scrollTo, a scrollbar jump, navigation) wins over an
+// easing animation and leaves the tab settled on its new position.
+static void scroll_to(int id, int ny) {
+    struct okai_tab* T = okai_tab_of(&okais[id]);
+    T->scroll_anim = 0;
+    scroll_apply(id, ny);
+    T->scroll_target = T->scroll_y;
+}
+
+// Ease-out cubic on a 0..256 scale, over a fixed wall-clock window: a wheel
+// burst settles in ~180 ms no matter how many events arrived.
+static int okai_scroll_ease(uint32_t elapsed) {
+    if (elapsed >= SCROLL_TICKS) return 256;
+    int p = (int)(elapsed * 256u / SCROLL_TICKS);
+    int q = 256 - p;
+    return 256 - (q * q * q >> 16);
+}
+
+// Start (or retarget) a smooth scroll. A wheel burst adds to the goal, so
+// several notches glide as one movement instead of landing individually.
+static void scroll_anim_to(int id, int ny) {
+    struct okai* b = &okais[id];
+    struct okai_tab* T = okai_tab_of(b);
+    if (!T->doc || !b->page_px) return;
+    int maxs = T->content_height - b->page_h;
+    if (maxs < 0) maxs = 0;
+    if (ny > maxs) ny = maxs;
+    if (ny < 0) ny = 0;
+    T->scroll_target = ny;
+    if (ny == T->scroll_y) { T->scroll_anim = 0; return; }
+    if (T->render_pending) { scroll_to(id, ny); return; }
+    T->scroll_start = T->scroll_y;
+    T->scroll_start_tick = tick_count;
+    T->scroll_anim = 1;
+}
+
+// One easing step per 10 ms tick. scroll_apply shifts the cached surface and
+// repaints only the exposed band, so every step is a few rows of pixels.
+static void scroll_anim_step(int id) {
+    struct okai* b = &okais[id];
+    struct okai_tab* T = okai_tab_of(b);
+    if (!T->scroll_anim) return;
+    if (!T->doc || !b->page_px) { T->scroll_anim = 0; return; }
+    uint32_t elapsed = tick_count - T->scroll_start_tick;
+    if ((int)elapsed < 1) return;
+    int maxs = T->content_height - b->page_h;
+    if (maxs < 0) maxs = 0;
+    if (T->scroll_target > maxs) T->scroll_target = maxs;
+    if (T->scroll_target < 0) T->scroll_target = 0;
+    if (T->render_pending) { scroll_to(id, T->scroll_target); return; }
+    int total = T->scroll_target - T->scroll_start;
+    int want = T->scroll_target;
+    if (elapsed < SCROLL_TICKS)
+        want = T->scroll_start + total * okai_scroll_ease(elapsed) / 256;
+    if (want == T->scroll_y) {
+        if (elapsed >= SCROLL_TICKS) T->scroll_anim = 0;
+        return;
+    }
+    scroll_apply(id, want);
+    if (elapsed >= SCROLL_TICKS || T->scroll_y == T->scroll_target) T->scroll_anim = 0;
 }
 
 // ---- fetch driver ------------------------------------------------------------------
@@ -2154,9 +2341,6 @@ static void frames_sync(int bi, int slot) {
     int keep[OKAI_SLOTS];
     memset(keep, 0, sizeof keep);
     int made = 0;
-#if 1
-    serial_printf("[okai] [fssync] slot=%d depth=%d doc=%p\n", slot, depth, (void*)P->doc);
-#endif
     for (int n = 0; n < d->nn; n++) {
         if (d->n[n].type != WN_ELEM || !is_tag(d, n, T_iframe) || !node_attached(d, n)) continue;
         static char url[OKAI_URL_LEN];
@@ -2381,6 +2565,44 @@ static void scroll_slot(int id, int slot, int ny) {
     if (ny != F->scroll_y) { F->scroll_y = ny; F->js_scroll_evt = 1; request_render(F, 0); }
 }
 
+// Keyboard/wheel scroll: both top documents and iframes ease toward the goal.
+// An iframe repaints into its own bitmap each step, which is small enough to
+// stay smooth.
+static void scroll_slot_anim(int id, int slot, int ny) {
+    if (!slot_is_frame(slot)) { scroll_anim_to(id, ny); return; }
+    struct okai_tab* F = &okais[id].tabs[slot];
+    int maxs = F->content_height - F->fh;
+    if (maxs < 0) maxs = 0;
+    if (ny > maxs) ny = maxs;
+    if (ny < 0) ny = 0;
+    F->scroll_target = ny;
+    if (ny == F->scroll_y) { F->scroll_anim = 0; return; }
+    F->scroll_start = F->scroll_y;
+    F->scroll_start_tick = tick_count;
+    F->scroll_anim = 1;
+}
+
+static void frame_scroll_step(int id, int slot) {
+    struct okai_tab* F = &okais[id].tabs[slot];
+    if (!F->scroll_anim) return;
+    uint32_t elapsed = tick_count - F->scroll_start_tick;
+    if ((int)elapsed < 1) return;
+    int maxs = F->content_height - F->fh;
+    if (maxs < 0) maxs = 0;
+    if (F->scroll_target > maxs) F->scroll_target = maxs;
+    if (F->scroll_target < 0) F->scroll_target = 0;
+    int total = F->scroll_target - F->scroll_start;
+    int want = F->scroll_target;
+    if (elapsed < SCROLL_TICKS)
+        want = F->scroll_start + total * okai_scroll_ease(elapsed) / 256;
+    if (want != F->scroll_y) {
+        F->scroll_y = want;
+        F->js_scroll_evt = 1;
+        request_render(F, 0);
+    }
+    if (elapsed >= SCROLL_TICKS || F->scroll_y == F->scroll_target) F->scroll_anim = 0;
+}
+
 // Frame documents that are due to paint.
 static void frames_render_due(int bi) {
     struct okai* b = &okais[bi];
@@ -2394,6 +2616,11 @@ static int start_main_fetch(int id, int tab) {
     struct okai* b = &okais[id];
     struct okai_tab* T = &b->tabs[tab];
     if (okai_is_home(T->url)) { load_home(id, tab); return 1; }
+    int sp_code; const char* sp_msg;
+    if (status_page_of(T->url, &sp_code, &sp_msg)) {
+        load_status_page(id, tab, sp_code, sp_msg);
+        return 1;
+    }
     if (!strcmp(T->url, "about:blank")) {
         static const char ab_html[] = "<!doctype html><html><head></head><body></body></html>";
         tab_load_html(id, tab, ab_html, (int)sizeof(ab_html) - 1, "utf-8", 1);   // scripting on: the parent stages content and scripts into it
@@ -2886,6 +3113,7 @@ static void frame_push_siblings(int bi, int slot) {
             struct okai_tab* PP = &b->tabs[ps];
             if (!PP->doc) continue;
             url_origin(PP->url, an[na].origin, sizeof an[na].origin);
+            scopy(an[na].url, PP->url, sizeof an[na].url);
             an[na].epoch = (int)PP->load_tick;
             an[na].doc = PP->doc;
             na++;
@@ -3041,9 +3269,28 @@ static void js_apply(int id, int tab, int flags) {
     }
     if (flags & WJS_NAV) {
         static char u[OKAI_URL_LEN];
-        int rep = 0;
-        if (wjs_take_nav(js, u, sizeof u, &rep) && (active || frame) && T->load_state == 1) {
-            if (!strncmp(u, "#submit:", 8)) {
+        int rep = 0, nav_frame = 0;
+        if (wjs_take_nav(js, u, sizeof u, &rep, &nav_frame) && (active || frame) && T->load_state == 1) {
+            int dst = tab;
+            if (nav_frame) {
+                // A same-origin frame set parent.location / top.location (DDG's /post3.html
+                // redirect helper does exactly this). Only the shell knows the target slot,
+                // so resolve it here and re-check that both documents share an origin.
+                dst = nav_frame == 1 ? T->parent_slot : T->top_tab;
+                char o1[160], o2[160];
+                if (dst == tab || dst < 0 || dst >= OKAI_SLOTS || !b->tabs[dst].doc || b->tabs[dst].load_state != 1) dst = -1;
+                if (dst >= 0) {
+                    url_origin(T->url, o1, sizeof o1);
+                    url_origin(b->tabs[dst].url, o2, sizeof o2);
+                    if (strcmp(o1, o2)) dst = -1;
+                }
+                if (dst < 0) serial_printf("[okai] cross-frame navigation refused -> %s\n", u);
+                else {
+                    serial_printf("[okai] frame navigation -> %s\n", u);
+                    nav_ctx_set(b->tabs[dst].url, 1);
+                    navigate_slot(id, dst, u, !rep && !slot_is_frame(dst));
+                }
+            } else if (!strncmp(u, "#submit:", 8)) {
                 int f = 0, btn = 0, neg = 0, k = 8;
                 while (u[k] >= '0' && u[k] <= '9') f = f * 10 + (u[k++] - '0');
                 if (u[k] == ':') k++;
@@ -3120,14 +3367,18 @@ static void js_pump(void) {
                 }
             }
             if (!js) continue;
-            {   // Turnstile widget frames: once the realm has spent ~2 s of CPU (its bootstrap,
-                // async challenge script and rendered UI fit in that), park it. Its challenge
-                // hooks would otherwise burn 40-360 s of CPU per task and make the whole page
-                // stutter; the bridge does the attestation instead, the rendered widget UI
-                // stays (its css spinner keeps animating through the animation clock) and the
-                // parked realm just idles.
-                if (slot_is_frame(ti) && T->frame_used && strstr(T->url, "challenges.cloudflare.com") &&
-                    T->js_ms_spent > 2000) {
+            {   // Turnstile + reCAPTCHA widget frames: once the realm has spent ~2 s of CPU (its
+                // bootstrap, async challenge script and rendered UI fit in that), park it. The
+                // challenge hooks would otherwise burn 40-360 s of CPU per task and make the
+                // whole page stutter (clicking the reCAPTCHA box froze the desktop 10-20 s);
+                // the bridge does the attestation instead, the rendered widget UI stays and
+                // the parked realm just idles.
+                if (slot_is_frame(ti) && T->frame_used && T->js_ms_spent > 2000 &&
+                    (strstr(T->url, "challenges.cloudflare.com") ||
+                     strstr(T->url, "recaptcha/api2/anchor") ||
+                     strstr(T->url, "recaptcha/enterprise/anchor") ||
+                     strstr(T->url, "recaptcha/api2/bframe") ||
+                     strstr(T->url, "recaptcha/enterprise/bframe"))) {
                     T->js_next_tick = tick_count + 1000;
                     continue;
                 }
@@ -3191,6 +3442,22 @@ static int vid_flush_pending;
 static char vid_text[80];
 void okai_vidfps_set(int on) { vid_overlay_on = on; }
 int okai_vidfps_get(void) { return vid_overlay_on; }
+// prefers-color-scheme flipped (shell `scheme`): restyle every live document
+// (tabs and frame slots) — eval_mqs reruns on the next style pass, so marking
+// the docs dirty is all the engine needs.
+void okai_set_color_scheme(int dark) {
+    css_set_color_scheme(dark);
+    for (int i = 0; i < MAX_OKAIS; i++) {
+        struct okai* b = &okais[i];
+        if (b->win_id < 0) continue;
+        for (int s = 0; s < OKAI_SLOTS; s++) {
+            struct okai_tab* T = &b->tabs[s];
+            if (!T->doc) continue;
+            wdoc_invalidate(T->doc);
+            if (s == b->active_tab) request_render(T, 0);
+        }
+    }
+}
 void okai_note_flush(void) { if (vid_flush_pending) { vid_flush_pending = 0; vid_scr++; } }
 static void vid_put(char* d, int* n, const char* s) { while (*s && *n < 78) d[(*n)++] = *s++; d[*n] = 0; }
 static void vid_putu(char* d, int* n, uint32_t v) {
@@ -3514,6 +3781,7 @@ void okai_poll_deliveries(void) {
 // that is already built, and the anim tick only advances a clock and re-runs layout —
 // no page JS, so nothing nests beyond what the pump's fetch deliveries already do.
 void okai_bg_render(void) {
+    if (in_render) return;   // never nest a paint (or a present) under the painter
     for (int bi = 0; bi < MAX_OKAIS; bi++) {
         struct okai* b = okai_get(bi);
         if (!b) continue;
@@ -3601,6 +3869,16 @@ void okai_poll(void) {
             if (wdoc_anim_step(T2->doc)) request_render(T2, 0);
         }
     }
+    // Smooth scrolling: ease the active tab toward its wheel/key target. Runs
+    // before the coalesced render so a frame shows the newest position.
+    for (int bi = 0; bi < MAX_OKAIS; bi++) {
+        struct okai* b = okai_get(bi);
+        if (!b) continue;
+        struct okai_tab* T = okai_tab_of(b);
+        if (T->scroll_anim) scroll_anim_step(bi);
+        for (int s = OKAI_MAX_TABS; s < OKAI_SLOTS; s++)
+            if (b->tabs[s].frame_used && b->tabs[s].scroll_anim) frame_scroll_step(bi, s);
+    }
     // Coalesced renders (active tabs only; others render on switch).
     for (int bi = 0; bi < MAX_OKAIS; bi++) {
         struct okai* b = okai_get(bi);
@@ -3643,9 +3921,9 @@ int okai_open(const char* url) {
     b->tabs[0].anim_w = 0;
     b->tabs[0].closing = 0;
 
-    // One browser window, maximized to the work area on open (NOT fullscreen:
-    // keeps its border/chrome and stays draggable/resizable like any window).
-    int win = window_create("okai", 0, 0, SCREEN_W, SCREEN_H - TASKBAR_H);
+    // One browser window, full-screen on open. The dock is an overlay, so it
+    // floats over the bottom of the page instead of reserving a strip.
+    int win = window_create("okai", 0, 0, SCREEN_W, SCREEN_H);
     if (win < 0) return -1;
     window_set_close_button(win, 1);
     window_set_minimize_button(win, 1);
@@ -3726,7 +4004,12 @@ static void navigate_slot(int id, int slot, const char* url, int push) {
     T->focused_node = -1;
     b->chrome_dirty = 1;
     serial_printf("[okai] navigate %s%s\n", frame ? "(frame) " : "", T->url);
-    if (okai_is_home(T->url)) load_home(id, slot);
+    if (okai_is_home(T->url)) { load_home(id, slot); return; }
+    int sp_code; const char* sp_msg;
+    if (status_page_of(T->url, &sp_code, &sp_msg)) {
+        load_status_page(id, slot, sp_code, sp_msg);
+        return;
+    }
     // otherwise okai_poll starts the fetch; the old page stays visible
     // until the new one arrives.
 }
@@ -3994,7 +4277,7 @@ static void activate_control(int id, struct okai_tab* T, int node) {
         else wdom_set_attr(d, node, A_checked, "", 0);
         serial_printf("[okai] toggle node=%d checked=%d\n", node, wdom_has_attr(d, node, A_checked));
         set_focus(id, T, node);
-        wdoc_invalidate(T->doc);
+        wdoc_value_changed(T->doc);   // the check mark is display-only (the box is fixed 13x13)
         request_render(T, 0);
         js_event(id, T, node, "input", 0, 0, 0, 0);
         js_event(id, T, node, "change", 0, 0, 0, 0);
@@ -4014,7 +4297,7 @@ static void activate_control(int id, struct okai_tab* T, int node) {
         if (sel >= 0) wdom_remove_attr(d, sel, A_selected);
         if (next >= 0) wdom_set_attr(d, next, A_selected, "", 0);
         set_focus(id, T, node);
-        wdoc_invalidate(T->doc);
+        wdoc_value_changed(T->doc);   // the shown option is display-only (the box is the widest option)
         request_render(T, 0);
         js_event(id, T, node, "input", 0, 0, 0, 0);
         js_event(id, T, node, "change", 0, 0, 0, 0);
@@ -4105,33 +4388,6 @@ static int tab_click(int id, int slot, int x, int y, int mx, int my) {
             return tab_click(id, s, x - dx, y - ry, mx, my);
         }
     }
-#if 1
-    for (int s = OKAI_MAX_TABS; s < OKAI_SLOTS; s++) {
-        struct okai_tab* F = &b->tabs[s];
-        if (!F->frame_used || F->parent_slot != slot) continue;
-        int dx, dy, dw, dh, fixed;
-        int ok = wdoc_video_dest(T->doc, F->parent_node, &dx, &dy, &dw, &dh, &fixed);
-        {
-            int islot = wdoc_img_node_slot(T->doc, F->parent_node);
-            int iw = 0, ih = 0, ist = -1;
-            if (islot >= 0) wdoc_img_info(T->doc, F->parent_node, &iw, &ih, &ist);
-            serial_printf("[okai] [frclick] slot=%d used=%d fp=%d dest=%d pnode=%d imgslot=%d ist=%d %dx%d rect=%d,%d %dx%d fx=%d (click %d,%d)\n",
-                          s, F->frame_used, F->first_paint, ok, F->parent_node, islot, ist, iw, ih, dx, dy, dw, dh, fixed, x, y);
-        }
-        if (ok) {
-            struct wdoc* fd = b->tabs[s].doc;
-            wdoc_docstat(fd);
-            struct job e;
-            memset(&e, 0, sizeof e);
-            e.op = JOB_ELEM_AT;
-            e.doc = fd;
-            e.x = x;
-            e.y = y;
-            run_job(&e);
-            serial_printf("[okai] [frclick] slot=%d elem_at(%d,%d)=%d\n", s, x, y, e.result);
-        }
-    }
-#endif
 static struct wdoc_hit hit;
     struct job j;
     memset(&j, 0, sizeof j);
@@ -4158,7 +4414,6 @@ static struct wdoc_hit hit;
             run_job(&j);
             target = j.result;
         }
-        serial_printf("[okai] [clickjs] slot=%d target=%d ls=%d\n", slot, target, T->load_state);   // TEMP probe
         if (target >= 0) {
             struct wdoc* before = T->doc;
             js_event(id, T, target, "pointerdown", x, y, 0, 0);
@@ -4168,7 +4423,19 @@ static struct wdoc_hit hit;
             int prevented = js_event(id, T, target, "click", x, y, 0, 0);
             if (T->doc != before || T->load_state != 1) return 1;   // a handler navigated
             if (prevented) {
-                serial_printf("[okai] click default prevented by script (node=%d)\n", target);
+                struct wdom* dd = wdoc_dom(T->doc);
+                int tl = 0, hl = 0;
+                const char* tn = dd ? wdom_tag_name(dd, target, &tl) : 0;
+                const char* hh = dd ? wdom_attr(dd, target, A_href, &hl) : 0;
+                char tagb[32], hrefb[512], txt[160];
+                int tn2 = tl < (int)sizeof tagb - 1 ? tl : (int)sizeof tagb - 1;
+                int hn2 = hl < (int)sizeof hrefb - 1 ? hl : (int)sizeof hrefb - 1;
+                memcpy(tagb, tn ? tn : "", (size_t)(tn ? tn2 : 0)); tagb[tn ? tn2 : 0] = 0;
+                memcpy(hrefb, hh ? hh : "", (size_t)(hh ? hn2 : 0)); hrefb[hh ? hn2 : 0] = 0;
+                txt[0] = 0;
+                if (dd) wdom_text_content(dd, target, txt, sizeof txt);
+                serial_printf("[okai] click default prevented by script (node=%d tag=%s href=%s text=%s)\n",
+                              target, tagb, hrefb, txt);
                 return 1;
             }
         }
@@ -4269,7 +4536,7 @@ static void edit_field(struct okai_tab* T, char c) {
         }
     } else if (l < (int)sizeof cur - 1) cur[l++] = c;
     wdom_set_attr(d, n, A_value, cur, l);
-    wdoc_invalidate(T->doc);
+    wdoc_value_changed(T->doc);   // typing only changes the drawn text, not the box: no restyle/relayout
     request_render(T, 2);
 }
 
@@ -4356,13 +4623,13 @@ void okai_handle_key(int id, char c) {
     } else if (c == '\t') {
         focus_next(id, T);
     } else if (c == 'j' || c == '\n' || c == '\x10') {
-        scroll_slot(id, kslot, T->scroll_y + SCROLL_STEP);
+        scroll_slot_anim(id, kslot, T->scroll_y + SCROLL_STEP);
     } else if (c == 'k' || c == '\x11') {
-        scroll_slot(id, kslot, T->scroll_y - SCROLL_STEP);
+        scroll_slot_anim(id, kslot, T->scroll_y - SCROLL_STEP);
     } else if (c == ' ' || c == '\x04') { // space / Page Down
-        scroll_slot(id, kslot, T->scroll_y + ((slot_is_frame(kslot) ? T->fh : b->page_h) > 120 ? (slot_is_frame(kslot) ? T->fh : b->page_h) - 80 : 40));
+        scroll_slot_anim(id, kslot, T->scroll_y + ((slot_is_frame(kslot) ? T->fh : b->page_h) > 120 ? (slot_is_frame(kslot) ? T->fh : b->page_h) - 80 : 40));
     } else if (c == '\x12') {             // Page Up
-        scroll_slot(id, kslot, T->scroll_y - ((slot_is_frame(kslot) ? T->fh : b->page_h) > 120 ? (slot_is_frame(kslot) ? T->fh : b->page_h) - 80 : 40));
+        scroll_slot_anim(id, kslot, T->scroll_y - ((slot_is_frame(kslot) ? T->fh : b->page_h) > 120 ? (slot_is_frame(kslot) ? T->fh : b->page_h) - 80 : 40));
     } else if (c == 'r') {
         okai_nav_reload(id);
     } else if (c == 'b') {
@@ -4377,7 +4644,7 @@ void okai_handle_mouse_scroll(int id, int dy) {
     if (b->win_id < 0) return;
     struct okai_tab* T = okai_tab_of(b);
     serial_printf("[okai] wheel dy=%d old_scroll=%d\n", dy, T->scroll_y);
-    scroll_to(id, T->scroll_y + dy * WHEEL_STEP);
+    scroll_anim_to(id, (T->scroll_anim ? T->scroll_target : T->scroll_y) + dy * WHEEL_STEP);
 }
 
 // The iframe of document `slot` under viewport point (x, y): its slot (the point becomes frame coordinates), or -1.
@@ -4411,7 +4678,7 @@ void okai_handle_wheel_at(int id, int dy, int mx, int my) {
                 int maxs = F->content_height - F->fh;
                 if (maxs > 0 && ((dy > 0 && F->scroll_y < maxs) || (dy < 0 && F->scroll_y > 0))) {
                     serial_printf("[okai] wheel in frame %d dy=%d old_scroll=%d\n", chain[k], dy, F->scroll_y);
-                    scroll_slot(id, chain[k], F->scroll_y + dy * WHEEL_STEP);
+                    scroll_slot_anim(id, chain[k], (F->scroll_anim ? F->scroll_target : F->scroll_y) + dy * WHEEL_STEP);
                     return;
                 }
             }
@@ -4521,6 +4788,7 @@ int okai_wants_cpu(void) {
                 else return 1;
             }
             // page JS with work due right now (js_pump runs it every iteration): the active tab and its frames
+            if (slot_is_active(b, t) && RT->scroll_anim) timed = 1;   // smooth scroll frame due
             if (slot_is_active(b, t) && RT->doc && RT->load_state == 1 && !RT->closing) {
                 struct wjs* js = wdoc_js(RT->doc);
                 if (js && wjs_next_due(js) == 0) return 1;

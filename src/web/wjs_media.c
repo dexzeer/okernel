@@ -343,9 +343,24 @@ static void media_tick_realm(struct wjs* js) {
             dx = s->dest_x; dy = s->dest_y; dw = s->dest_w; dh = s->dest_h; fixed = s->dest_fixed;
             if (dw != f->w || dh != f->h) continue;
         } else {
-            if (!wdoc_video_dest(js->doc, s->node, &dx, &dy, &dw, &dh, &fixed)) { s->dest_ok = 0; continue; }
+            if (!wdoc_video_dest(js->doc, s->node, &dx, &dy, &dw, &dh, &fixed)) {
+                s->dest_ok = 0;
+                static uint32_t last_dbg;
+                if ((uint32_t)wjs_now() - last_dbg > 2000) {
+                    last_dbg = (uint32_t)wjs_now();
+                    w_log("[vpresent] no dest doc=%p node=%d frame=%dx%d\n", (void*)js->doc, s->node, f->w, f->h);
+                }
+                continue;
+            }
             s->dest_ok = 1; s->dest_x = dx; s->dest_y = dy; s->dest_w = dw; s->dest_h = dh; s->dest_fixed = fixed;
-            if (dw != f->w || dh != f->h) continue;
+            if (dw != f->w || dh != f->h) {
+                static uint32_t last_sz;
+                if ((uint32_t)wjs_now() - last_sz > 2000) {
+                    last_sz = (uint32_t)wjs_now();
+                    w_log("[vpresent] size mismatch node=%d dest=%dx%d frame=%dx%d\n", s->node, dw, dh, f->w, f->h);
+                }
+                continue;
+            }
         }
         pend.px = f->px; pend.w = f->w; pend.h = f->h; pend.x = dx; pend.y = dy; pend.fixed = fixed; pend.doc = js->doc;
         pend_valid = 1;

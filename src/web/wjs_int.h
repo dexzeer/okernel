@@ -90,6 +90,7 @@ struct wjs {
     int next_block, next_defer;
     int current_script;      // node of the executing script, -1
     int current_index;       // index into sc[] of the executing parser script
+    int in_eval;             // 1 while a top-level script/module ojs_eval is on the C stack (see interrupt_cb)
     struct wjs_mod* mods;
     int nmod, capmod;
     char* importmap;         // raw "imports" JSON object text (or NULL)
@@ -114,6 +115,7 @@ struct wjs {
     // requests from script
     char* nav_url;
     int nav_replace;
+    int nav_frame;            // WJS_NAV target: 0 = this document, 1 = parent, 2 = top
     int scroll_req;          // -1 none
     int focus_req;           // node, -1 none
     int focus_set;

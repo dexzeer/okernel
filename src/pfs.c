@@ -91,7 +91,6 @@ void pfs_init_recovery(void) {
 }
 
 void pfs_init(void) {
-    fs_install_persist(pfs_sync_file, pfs_delete_file);
     if (!ata_init()) {
         serial_puts("[pfs] no disk — VFS only (files lost on reboot)\n");
         return;
@@ -131,6 +130,7 @@ void pfs_init(void) {
         char name[33];
         for (int k = 0; k < 32; k++) name[k] = (char)e.name[k];
         name[32] = 0;
+        if (e.flags & 1) { fs_mkdir(name); loaded++; continue; }   // a directory node
         if (e.size > PFS_FILE_MAX) continue;
         static uint8_t file_buf[PFS_FILE_MAX];
         uint32_t got = 0;
@@ -146,16 +146,22 @@ void pfs_init(void) {
         fs_write(name, file_buf, (int)got);
         loaded++;
     }
-    serial_printf("[pfs] mounted: %d files hydrated\n", loaded);
+    fs_install_persist(pfs_sync_file, pfs_delete_file);   // after hydrate: rebuilds don't re-sync
+    serial_printf("[pfs] mounted: %d objects hydrated\n", loaded);
 }
 
 int pfs_mounted(void) { return mounted; }
 
 int pfs_sync_file(const char *name) {
     if (!mounted || !name || !name[0]) return 0;
-    int size = fs_get_size(name);
-    if (size < 0) return -1;
-    if ((uint32_t)size > PFS_FILE_MAX) size = PFS_FILE_MAX;
+    int is_dir = fs_is_dir(name);
+    int size;
+    if (is_dir) size = 0;
+    else {
+        size = fs_get_size(name);
+        if (size < 0) return -1;
+        if ((uint32_t)size > PFS_FILE_MAX) size = PFS_FILE_MAX;
+    }
     struct pfs_super sb;
     if (sb_read(&sb) || !sb_valid(&sb)) return -1;
     // Find existing entry (free its run first) or a free slot.
@@ -218,6 +224,7 @@ int pfs_sync_file(const char *name) {
     while (name[i] && i < 31) { e.name[i] = (uint8_t)name[i]; i++; }
     e.size = (uint32_t)size;
     e.start = start;
+    e.flags = is_dir ? 1u : 0u;
     if (entry_write(slot, &e)) return -1;
     // Re-count files (cheap, table is 16 entries).
     uint32_t nf = 0;

@@ -41,13 +41,14 @@ try:
         bad = [l for l in lines if l.strip() != WORD]
         print(f"    {phase}: {good}/{rounds} intact  bad={bad[:4]}", flush=True)
         ok = ok and good == rounds
-    # Global hotkey: a new terminal window appears (taskbar gains a button).
-    n0 = [int(x) for x in re.findall(r"\[taskbar\] layout n=(\d+)", vm.serial())]
+    # Global hotkey: a new terminal window appears (the window-open animation
+    # logs one line per new window; the taskbar no longer logs layout changes).
+    w0 = vm.serial().count("[winfx] open win=")
     vm.mon("sendkey ctrl-alt-t", 0.3)
     time.sleep(2)
-    n1 = [int(x) for x in re.findall(r"\[taskbar\] layout n=(\d+)", vm.serial())]
-    hot = bool(n1) and (not n0 or n1[-1] > n0[-1])
-    print(f"    ctrl-alt-t: {'PASS' if hot else 'FAIL'}  layout {n0[-1:]} -> {n1[-1:]}", flush=True)
+    w1 = vm.serial().count("[winfx] open win=")
+    hot = w1 > w0
+    print(f"    ctrl-alt-t: {'PASS' if hot else 'FAIL'}  windows {w0} -> {w1}", flush=True)
     ok = ok and hot
     # ...and the new (focused) terminal takes typing.
     mark = len(vm.serial())

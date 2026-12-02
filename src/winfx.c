@@ -103,7 +103,7 @@ void winfx_shadow(int id, int rx, int ry, int rw, int rh, int inside) {
     if (x0 < 0) x0 = 0;
     if (y0 < 0) y0 = 0;
     if (x1 > SCREEN_W) x1 = SCREEN_W;
-    if (y1 > SCREEN_H - TASKBAR_H) y1 = SCREEN_H - TASKBAR_H;
+    if (y1 > SCREEN_H) y1 = SCREEN_H;
     if (x0 >= x1 || y0 >= y1) return;
     uint32_t* bb = graphics_get_buffer();
     int cx0 = win->x, cx1 = win->x + win->w, cy0 = win->y + SH_DY, cy1 = win->y + win->h + SH_DY;
@@ -206,7 +206,7 @@ struct anim {
 static struct anim A;
 static uint8_t pending[MAX_WINDOWS];
 static int snapshotting;
-static int work_bottom(void) { return SCREEN_H - TASKBAR_H; }
+static int work_bottom(void) { return SCREEN_H; }
 
 int winfx_hides(int id) {
     if (snapshotting) return 0;

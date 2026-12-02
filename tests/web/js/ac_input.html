@@ -1,0 +1,22 @@
+<!doctype html>
+<html><head><style>
+ body{margin:0;font:16px sans-serif;background:#fff;color:#222}
+ #q{width:520px;height:30px;margin:40px;font-size:18px}
+ #sug{margin:8px 40px;background:#f6f6f6}
+ #sug div{padding:6px;border-bottom:1px solid #ddd}
+</style></head><body>
+<input id=q placeholder="search">
+<div id=sug></div>
+<script>
+// Mimic DuckDuckGo's homepage: every input event rebuilds a suggestion list
+// (innerHTML), which is real DOM + layout work, then the page settles.
+var q = document.getElementById('q');
+var sug = document.getElementById('sug');
+q.addEventListener('input', function () {
+    var v = q.value;
+    var html = '';
+    for (var i = 0; i < 8; i++) html += '<div>suggestion ' + i + ': ' + v + '</div>';
+    sug.innerHTML = v ? html : '';
+});
+</script>
+</body></html>

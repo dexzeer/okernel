@@ -1,6 +1,8 @@
 #include "graphics.h"
+#include "lapic.h"
 #include "simd.h"
 #include "display.h"
+#include "i915.h"
 #include "cursor.h"
 #include "memory.h"
 #include "memlayout.h"
@@ -372,6 +374,7 @@ void graphics_init(uint32_t mboot_phys) {
     // the 0-4M LOW identity window (see kernel_main). Offsets from struct
     // mboot_info above: flags@0, pitch@96, addr@88.
     uint32_t flags = *(volatile uint32_t*)(uintptr_t)(mboot_phys + 0);
+    int gop_scanout = 0;                // the i915 backend owns the scanout: no bootloader framebuffer at all
 
     // VIDEO DIAG (2026-09-07): log the full multiboot framebuffer block so
     // the next agent can see what GRUB actually set (addr/pitch/w/h/bpp).
@@ -399,9 +402,19 @@ void graphics_init(uint32_t mboot_phys) {
         mw = GFX_TEST_W; mh = GFX_TEST_H; mp = GFX_TEST_W * 4; mbpp = 32; mtype = 1;
         *(volatile uint32_t*)(uintptr_t)(mboot_phys + 96) = mp;
 #endif
+        uint32_t gop_w = 0, gop_h = 0;
         if (mtype == 1 && mbpp == 32 && mw >= 640 && mh >= 480 && mw <= SCREEN_W_MAX && mh <= SCREEN_H_MAX &&
             mp >= mw * 4) {
             gfx_w = (int)mw; gfx_h = (int)mh;
+        } else if (i915_gop_ready(&gop_w, &gop_h) && gop_w >= 640 && gop_h >= 480 &&
+                   gop_w <= SCREEN_W_MAX && gop_h <= SCREEN_H_MAX) {
+            // The bootloader gave us no usable framebuffer, but the firmware's
+            // GOP pipeline is still alive: adopt the panel's mode and let the
+            // i915 backend scan out of our own pages (see i915.c).
+            gfx_w = (int)gop_w; gfx_h = (int)gop_h;
+            gop_scanout = 1;
+            serial_printf("[gfx] bootloader framebuffer unusable (%dx%d bpp=%d type=%d) - adopting the i915 GOP scanout %ux%u\n",
+                          mw, mh, mbpp, mtype, gop_w, gop_h);
         } else {
             // Not a 32-bit linear framebuffer (a text mode, or 16/24 bits): drawing 1920x1080 pixels into it would scribble over
             // memory. Say so where the screen can show it (VGA text) and stop.
@@ -418,7 +431,11 @@ void graphics_init(uint32_t mboot_phys) {
     clip_x0 = 0; clip_y0 = 0; clip_x1 = SCREEN_W; clip_y1 = SCREEN_H;
     dirty_ylo = SCREEN_H; dirty_yhi = 0;
 
-    if (flags & (1 << 12)) {
+    if (gop_scanout) {
+        framebuffer = 0;                        // the i915 backend owns the scanout: no bootloader buffer at all
+        fb_pitch = 0;
+        serial_printf("[gfx] no bootloader framebuffer: the i915 backend must claim the scanout\n");
+    } else if (flags & (1 << 12)) {
         framebuffer = paging_fb_ptr();          // mapped by paging_init, write-combining
         fb_pitch = *(volatile uint32_t*)(uintptr_t)(mboot_phys + 96);
         serial_printf("[gfx] framebuffer at %lx pitch=%d\n", paging_fb_phys(), fb_pitch);
@@ -428,7 +445,15 @@ void graphics_init(uint32_t mboot_phys) {
     }
     serial_printf("[gfx] screen %dx%d pitch %d\n", SCREEN_W, SCREEN_H, (int)fb_pitch);
 
-    backbuffer = (uint32_t*)kmalloc(SCREEN_W * SCREEN_H * sizeof(uint32_t));
+    // Page-rounded plus 64 pages of black tail, AND page-ALIGNED: the i915 takeover maps the
+    // backbuffer into the GTT one PTE per 4K page (phys & 0xFFFFF000), so a misaligned base shifts
+    // every page by (phys & 0xFFF) bytes — kmalloc's 16-byte alignment made some boots black
+    // (0x20200010) and others work by luck. Over-allocate one page and round the pointer up.
+    // The backbuffer is never freed, so the offset raw pointer is harmless.
+    {
+        uint8_t* raw = kmalloc(((SCREEN_W * SCREEN_H * sizeof(uint32_t) + 4095) / 4096 + 64 + 1) * 4096);
+        backbuffer = (uint32_t*)(((uintptr_t)raw + 4095) & ~(uintptr_t)4095);
+    }
     dx0 = (int16_t*)kmalloc(SCREEN_H * sizeof(int16_t));
     dx1 = (int16_t*)kmalloc(SCREEN_H * sizeof(int16_t));
     if (!backbuffer || !dx0 || !dx1) {
@@ -441,10 +466,63 @@ void graphics_init(uint32_t mboot_phys) {
 
     // A GPU display backend replaces the framebuffer copy when one is present
     // (virtio-gpu in a VM, the Intel integrated GPU on real hardware).
-    disp = vgpu_probe(backbuffer, SCREEN_W, SCREEN_H);
-    if (!disp) disp = i915_probe(backbuffer, SCREEN_W, SCREEN_H);
+    int vh = SCREEN_H;
+    disp = vgpu_probe(backbuffer, SCREEN_W, &vh);
+    if (disp && vh != SCREEN_H) {
+        // The virtio-gpu scanout was sized to the host window's drawing area
+        // (same width/stride as the backbuffer). Shrink the desktop to match so
+        // the window is 1:1 instead of a scaled or pillarboxed view.
+        gfx_h = vh;
+        clip_y0 = 0; clip_y1 = SCREEN_H;
+        dirty_ylo = SCREEN_H; dirty_yhi = 0;
+        serial_printf("[gfx] desktop follows host window: %dx%d\n", SCREEN_W, SCREEN_H);
+    }
+    // 2026-12-02: the register-level takeover is OFF. Every boot that flipped the plane to our own
+    // GTT pages ended black on the laptop (all register readbacks correct); the GOP path — flush
+    // straight into the aperture — is the only path that ever displayed, so we stay on it and kill
+    // the white bottom line at its true source instead (the stolen-FB tail paint below).
+    // if (!disp) disp = i915_probe(backbuffer, SCREEN_W, SCREEN_H);
+    // for (int i = 0; !disp && i < 5; i++) {
+    //     if (framebuffer) *(volatile uint32_t*)framebuffer = 0;
+    //     i915_wake_poke();
+    //     pit_delay_us(50000);
+    //     disp = i915_probe(backbuffer, SCREEN_W, SCREEN_H);
+    //     if (disp) serial_printf("[gfx] i915 display block came alive after %d00 ms: taking over\n", i + 1);
+    // }
+    if (!disp && framebuffer) {
+        // The panel over-fetches past the last FB row (768) into the stolen framebuffer's tail
+        // (pitch 5504 × 768 rows ends at +4.2 MB; the stolen region is 8 MB) — those bytes are
+        // garbage there and show as the white bottom line. Paint them black through the aperture
+        // window: plain RAM behind the scanout, no GTT or plane register involved.
+        uint32_t pw = fb_pitch / 4;
+        uint32_t* fbp = (uint32_t*)(uintptr_t)framebuffer;
+        for (int y = SCREEN_H; y < SCREEN_H + 32; y++) {
+            uint32_t* row = fbp + (uint32_t)y * pw;
+            for (uint32_t x = 0; x < pw; x++) row[x] = 0;
+        }
+        serial_printf("[gfx] painted %d stolen-FB tail rows black (pitch %d)\n", 32, (int)fb_pitch);
+    }
     serial_printf("[gfx] display backend: %s\n", disp ? disp->name : "GRUB framebuffer");
     cursor_set_display(disp);
+    // The i915 scanout takeover at boot (2026-12-02, proven on the real panel:
+    // the desktop scans out of the kernel's own write-combined buffer, the
+    // stride register untouched, the hardware cursor driven from the mouse
+    // IRQ). The bootloader's framebuffer stays as the `flip gop` fallback, and
+    // `noi915` (laptop GRUB entry 2i) turns the whole thing off.
+    if (!disp && framebuffer) {
+        int noi915 = 0;
+        if (flags & (1u << 2)) {
+            const volatile char* cl = (const volatile char*)(uintptr_t)*(volatile uint32_t*)(uintptr_t)(mboot_phys + 16);
+            for (int i = 0; i < 240 && cl[i]; i++)
+                if ((i == 0 || cl[i - 1] == ' ') && cl[i] == 'n' && cl[i + 1] == 'o' && cl[i + 2] == 'i' &&
+                    cl[i + 3] == '9' && cl[i + 4] == '1' && cl[i + 5] == '5' && (!cl[i + 6] || cl[i + 6] == ' '))
+                    noi915 = 1;
+        }
+        if (!noi915 && i915_boot_takeover() == 0) {
+            serial_puts("[gfx] i915 scanout takeover: the panel scans our own buffer (noi915 = the old path)\n");
+            cursor_set_display(i915_cursor_backend());
+        }
+    }
 }
 
 void graphics_set_clip(int x, int y, int w, int h) {
@@ -1033,6 +1111,71 @@ void graphics_fill(uint32_t color) {
 uint8_t* graphics_fb_base(void) { return framebuffer; }
 uint64_t graphics_fb_phys(void) { return paging_fb_phys(); }
 int graphics_fb_pitch(void) { return (int)fb_pitch; }
+
+// ---- the kernel's own 5504-strided scanout (the i915 `flip take` backend) ----
+// The panel's ACTIVE stride is hard-latched at the GOP's 5504 (2026-12-02: plane
+// enable, regs written while disabled, and a full PIPE toggle all failed to move
+// it — the desktop sheared 40 bytes per row every time). So the scanout memory we
+// own is allocated at the panel's stride and fed by the normal flush path: same
+// fb_present copy, same cursor blend, same pitch — just our memory instead of the
+// bootloader's. `flip gop` points back at the bootloader's framebuffer.
+static uint32_t* scanbuf = 0;                 // 0 = not allocated
+static uint8_t* scanbuf_gop_fb = 0;           // the bootloader framebuffer, saved while the scanout is in use
+static uint64_t scanbuf_phys = 0;             // V2P of the page-aligned allocation (NOT of the WC alias!)
+
+int graphics_scanout_alloc(void) {
+    if (scanbuf) return 0;
+    scanbuf_gop_fb = framebuffer;             // restore target for scanout_use(0)
+    // same shape as the backbuffer: page-aligned, content + 64 pages of black tail
+    uint64_t bytes = (uint64_t)SCREEN_W * SCREEN_H * sizeof(uint32_t) + 64 * 4096;
+    uint8_t* raw = kmalloc((((size_t)SCREEN_W * SCREEN_H * sizeof(uint32_t) + 4095) / 4096 + 64 + 1) * 4096);
+    if (!raw) return -1;
+    uint32_t* aligned = (uint32_t*)(((uintptr_t)raw + 4095) & ~(uintptr_t)4095);
+    scanbuf_phys = V2P((uintptr_t)aligned);   // captured from the DIRECT-MAP pointer: V2P of the WC
+                                              // alias below returns 0 (v2p_addr has no meaning there),
+                                              // which pointed the plane's PTEs at physical 0 = the kernel
+                                              // image as pixels (2026-12-02: "dense static" after `flip take`)
+    // WRITE-COMBINING remap (2026-12-02 laptop: through the cached direct map the
+    // display engine read STALE DRAM lines — typed text dribbled onto the panel
+    // at ~5 fps and the cursor smeared. Display fetches don't snoop the CPU
+    // cache; the aperture path is WC for exactly this reason.)
+    uint32_t* wcp = (uint32_t*)paging_map_wc(scanbuf_phys, bytes);
+    scanbuf = wcp ? wcp : aligned;            // uncached fallback if the map failed
+    memset(scanbuf, 0, bytes);                // pads + tail black, content refilled by the flush
+    serial_printf("[gfx] scanout buffer phys %llx (%s)\n",
+                  (unsigned long long)scanbuf_phys, wcp ? "write-combining" : "UNCACHED fallback");
+    return 0;
+}
+
+uint32_t* graphics_scanout_base(void) { return scanbuf; }
+uint64_t graphics_scanout_phys(void) { return scanbuf_phys; }
+
+void graphics_scanout_use(int on) {
+    if (!scanbuf) return;
+    if (on && framebuffer != (uint8_t*)scanbuf) {
+        framebuffer = (uint8_t*)scanbuf;
+        mark_all();                           // repaint the whole scene into it once
+        serial_puts("[gfx] flush now feeds the i915 scanout buffer\n");
+    } else if (!on && framebuffer == (uint8_t*)scanbuf) {
+        framebuffer = scanbuf_gop_fb;
+        mark_all();
+        serial_puts("[gfx] flush back on the bootloader framebuffer\n");
+    }
+}
+
+// Called from the desktop main loop while no GPU backend is active: the Cherry Trail's display block
+// reads flat zero at boot and wakes only after the kernel's own device bring-ups (the touchpad's LPSS
+// PSAT, the xHCI PCI init — both PUNIT-domain). Poll until the probe takes over, then flip the
+// display ops and hand the cursor over.
+static const int tick_dummy = 0;
+int graphics_display_poll(void) {
+    // 2026-12-02: DEAD. The poll hijacked the display mid-session on the laptop ("came alive:
+    // taking over" in the logs) — every visible GOP session went black a few seconds in because
+    // the poll flipped the plane to our own pages, which this silicon never displays. The register
+    // takeover is shelved until the flip is understood; the GOP path is the backend.
+    (void)tick_dummy;
+    return 0;
+}
 
 // ---- presenting damage ---------------------------------------------------------
 

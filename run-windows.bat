@@ -27,6 +27,23 @@ if not exist "%QEMU%" (
 )
 rem Display: virtio-gpu (the kernel drives the GPU itself: zero-copy scanout from
 rem the backbuffer, hardware cursor). -vga std would fall back to the GRUB framebuffer.
-"%QEMU%" -accel whpx -accel tcg -smp 4 -m 8120 -cdrom "%~dp0kanarchy-desktop.iso" -boot d -vga virtio ^
+rem Pointer: an absolute USB tablet, not the relative PS/2 mouse. With a relative
+rem pointer QEMU grabs the mouse on the first click, blanks the hardware cursor
+rem (it expects the guest to draw one) and warps the host pointer to the guest
+rem cursor's unscaled coordinates; with the tablet there is no grab: the host
+rem pointer stays free and the virtio-gpu hardware cursor stays visible.
+rem Display: a maximized window, not full-screen. QEMU's GTK backend always
+rem creates a small default window and has no startup-size option, so a helper
+rem maximizes it as soon as it appears. The kernel then asks virtio-gpu for the
+rem window's drawing-area height and makes that the desktop size, so the guest
+rem renders 1:1: no stretch, no fit and no black side bars. zoom-to-fit must
+rem stay on: it is what lets the GTK window be resized/maximized at all (with
+rem it off QEMU locks the window to the guest size). Once the guest matches the
+rem window, QEMU's scale is exactly 1.0. keep-aspect-ratio stays on so a
+rem transient mismatch letterboxes instead of stretching.
+rem Ctrl+Alt+G is no longer needed for the pointer.
+start "" /b powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "%~dp0tools\maximize-qemu.ps1"
+"%QEMU%" -accel whpx -accel tcg -smp 4 -m 8120 -cdrom "%~dp0kanarchy-desktop.iso" -boot d -vga virtio -display gtk,zoom-to-fit=on,keep-aspect-ratio=on ^
+    -device qemu-xhci -device usb-tablet ^
     -device e1000,netdev=net0 -netdev user,id=net0 ^
     -audiodev sdl,id=snd0,out.buffer-length=120000,in.voices=0,out.frequency=48000 -device AC97,audiodev=snd0 %*

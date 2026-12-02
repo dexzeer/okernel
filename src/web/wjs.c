@@ -292,8 +292,12 @@ static int interrupt_cb(ojs* J, void* op) {
     }
 #endif
     if (js->deadline && now > js->deadline) { js->interrupted = 1; return 1; }
-    if (wjs_host.yield && !js->J->in_gc) {   // NEVER pump mid-GC: the collector calls this hook from
-        static int last_yield;               // its drain loop, and a pumped task would allocate fresh
+    if (wjs_host.yield && !js->J->in_gc && !js->in_eval) {   // NEVER pump mid-GC, and NEVER pump while a top-level
+        static int last_yield;               // script/module eval is on the C stack: ojs is not reentrant, so a pumped
+                                             // task (a fetch/XHR callback, event) running page JS over the suspended
+                                             // eval corrupts it (DDG: globals like locale_data/DDG left undefined, the
+                                             // page half-initialises). Awaited async chains run as callbacks (in_eval 0)
+                                             // and are still pumped — that is what the pump exists for.
         if (now - last_yield >= 10 || now < last_yield) {   // (unmarked) objects and mutate heap objects
             last_yield = now;                // mid-marking - the sweep then frees them while referenced
             wjs_media_tick(js);
@@ -578,9 +582,30 @@ NATIVE(n_navigate) {
     js->nav_url = (char*)w_malloc(n + 1);
     if (js->nav_url) memcpy(js->nav_url, s, n + 1);
     js->nav_replace = argc > 1 && ojs_to_bool(ctx, argv[1]);
+    js->nav_frame = 0;
     js->flags |= WJS_NAV;
     ojs_free_cstring(ctx, (char*)s);
     return OJS_UNDEFINED;
+}
+// frameNavigate(url, replace, which): a same-origin frame navigates its parent (1) or top (2)
+// window through the shell, exactly like window.location.href = url in that window. The shell
+// re-checks the origin and the target slot before it loads anything.
+NATIVE(n_frame_nav) {
+    (void)this_val;
+    struct wjs* js = JSX(ctx);
+    int32_t which = 0;
+    if (argc < 3 || ojs_to_int32(ctx, &which, argv[2]) < 0 || (which != 1 && which != 2)) return OJS_FALSE;
+    const char* s = ojs_to_cstring(ctx, argc > 0 ? argv[0] : OJS_UNDEFINED, 0);
+    if (!s) return OJS_EXCEPTION;
+    w_free(js->nav_url);
+    int n = (int)strlen(s);
+    js->nav_url = (char*)w_malloc(n + 1);
+    if (js->nav_url) memcpy(js->nav_url, s, n + 1);
+    js->nav_replace = argc > 1 && ojs_to_bool(ctx, argv[1]);
+    js->nav_frame = (int)which;
+    if (js->nav_url) js->flags |= WJS_NAV;
+    ojs_free_cstring(ctx, (char*)s);
+    return js->nav_url ? OJS_TRUE : OJS_FALSE;
 }
 NATIVE(n_push_url) {
     (void)this_val;
@@ -829,13 +854,15 @@ NATIVE(n_frame_ancs) {
     (void)argc;
     (void)argv;
     struct wjs* js = JSX(ctx);
-    char buf[480];
+    char buf[2048];
     int n = 0, cap = (int)sizeof buf;
     n = sib_put(buf, cap, n, "[");
     for (int i = 0; js && i < js->nanc; i++) {
         if (i) n = sib_put(buf, cap, n, ",");
         n = sib_put(buf, cap, n, "{\"origin\":");
         n = sib_put_str(buf, cap, n, js->anc[i].origin);
+        n = sib_put(buf, cap, n, ",\"url\":");
+        n = sib_put_str(buf, cap, n, js->anc[i].url);
         n = sib_put(buf, cap, n, ",\"epoch\":");
         n = sib_put_int(buf, cap, n, js->anc[i].epoch);
         n = sib_put(buf, cap, n, "}");
@@ -895,6 +922,7 @@ static const struct ojs_func_entry env_funcs[] = {
     { "baseURL", n_base_url, 0 },
     { "referrer", n_referrer, 0 },
     { "navigate", n_navigate, 2 },
+    { "frameNavigate", n_frame_nav, 3 },
     { "userAgent", n_user_agent, 0 },
     { "pushURL", n_push_url, 2 },
     { "historyGo", n_history_go, 1 },
@@ -1642,7 +1670,9 @@ static void run_script(struct wjs* js, int idx) {
         char* text = s->text;
         int len = s->len;
         s->text = 0;
+        js->in_eval = 1;   // a top-level eval is on the C stack: interrupt_cb must not pump (re-entrant ojs corrupts it)
         ojsv r = text ? ojs_eval(ctx, text, len, fname, OJS_EVAL_SCRIPT) : OJS_UNDEFINED;
+        js->in_eval = 0;
         if (ojs_is_exception(r)) wjs_report_exception(js, fname);
         w_free(text);
         js->current_script = prev;
@@ -1652,6 +1682,7 @@ static void run_script(struct wjs* js, int idx) {
         int len = s->len;
         int m = s->url ? -2 - s->res : -1;
         if (m >= 0 && m < js->nmod) { text = js->mods[m].text; len = js->mods[m].len; }
+        js->in_eval = 1;   // module link/eval: same no-pump rule as a classic script
         // an external root was compiled on arrival: link + run that module
         ojsv pre = s->url ? ojs_find_module(ctx, s->url) : OJS_UNDEFINED;
         if (!ojs_is_undefined(pre)) run_module(js, pre, fname);
@@ -1663,6 +1694,7 @@ static void run_script(struct wjs* js, int idx) {
                 run_module(js, md, fname);
             }
         }
+        js->in_eval = 0;
         free_text(&js->sc[idx]);
     }
     wjs_drain_jobs(js);
@@ -2541,8 +2573,9 @@ int wjs_blob_content(struct wjs* js, const char* url, char** out, int* len) {
 
 void wjs_blob_free(char* p) { w_free(p); }
 
-int wjs_take_nav(struct wjs* js, char* url, int cap, int* replace) {
+int wjs_take_nav(struct wjs* js, char* url, int cap, int* replace, int* frame) {
     if (!js) return 0;
+    if (frame) *frame = 0;
     if (js->submit_form >= 0) {
         // encoded as "#submit:<form>:<button>" for the shell
         int f = js->submit_form, b = js->submit_btn;
@@ -2588,6 +2621,8 @@ int wjs_take_nav(struct wjs* js, char* url, int cap, int* replace) {
     memcpy(url, js->nav_url, n);
     url[n] = 0;
     if (replace) *replace = js->nav_replace;
+    if (frame) *frame = js->nav_frame;
+    js->nav_frame = 0;
     w_free(js->nav_url);
     js->nav_url = 0;
     return 1;

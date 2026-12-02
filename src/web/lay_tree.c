@@ -32,6 +32,14 @@ const char* lay_box_raw(struct wlayout* L, int bi, int* len) {
     return "";
 }
 
+// transform/translate/scale/rotate non-none: the element is the containing block for
+// absolutely-positioned descendants (CSS transforms spec), like position != static.
+static int tf_makes_containing_block(const struct wstyle* st) {
+    return st->tf_gen || st->translate_x.px || st->translate_x.pct || st->translate_y.px ||
+           st->translate_y.pct || st->scale_x != 65536 || st->scale_y != 65536 ||
+           st->tf_a != 65536 || st->tf_b || st->tf_c || st->tf_d != 65536 || st->tf_e || st->tf_f;
+}
+
 static int is_block_level(const struct lbox* b) {
     if (b->flags & (BF_ABS | BF_FLOAT)) return 0;
     return b->kind == LB_BLOCK && !(b->flags & BF_INLINE_LEVEL) ? 1 :
@@ -900,7 +908,7 @@ static void build_pseudo(struct wlayout* L, int el, int box, int which, const st
     if (kind == LB_BLOCK && is_inline_display(ps->display)) b->flags |= BF_INLINE_LEVEL;
     if (ps->position == POS_ABSOLUTE || ps->position == POS_FIXED) b->flags |= BF_ABS;
     else if (ps->float_ != FL_NONE) b->flags |= BF_FLOAT;
-    if (ps->position != POS_STATIC) b->flags |= BF_POSITIONED;
+    if (ps->position != POS_STATIC || tf_makes_containing_block(ps)) b->flags |= BF_POSITIONED;
     b->flags |= (L->b[box].flags & BF_FIXED) | (ps->position == POS_FIXED ? BF_FIXED : 0);
     b->list_ord = el; // owning element (hit testing / debugging)
     if (clen > 0) {
@@ -957,7 +965,7 @@ static void build_el(struct wlayout* L, int el, int parent_box, const struct cse
     if (kind == LB_BR || kind == LB_WBR || kind == LB_INLINE) b->flags |= BF_INLINE_LEVEL;
     if (st->position == POS_ABSOLUTE || st->position == POS_FIXED) b->flags |= BF_ABS;
     else if (st->float_ != FL_NONE && kind != LB_INLINE) b->flags |= BF_FLOAT;
-    if (st->position != POS_STATIC) b->flags |= BF_POSITIONED;
+    if (st->position != POS_STATIC || tf_makes_containing_block(st)) b->flags |= BF_POSITIONED;
     else if (st->contain & (CT_PAINT | CT_LAYOUT)) b->flags |= BF_POSITIONED;   // paint/layout containment: containing block for abspos descendants
     b->flags |= (L->b[parent_box].flags & BF_FIXED) | (st->position == POS_FIXED ? BF_FIXED : 0);
     if (L->node_box[el] < 0) L->node_box[el] = bi;

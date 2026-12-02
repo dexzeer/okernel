@@ -10,6 +10,7 @@
 #include "graphics.h"
 #include "web/image.h"
 #include "web/wjs.h"
+#include "web/css.h"
 #include "web/wdoc.h"
 #include "web/paint.h"
 #include "window.h"
@@ -54,6 +55,7 @@ extern int lx_okwin_is(int wid);
 #include "rtw/rtw_pci.h"
 #include "wifigui.h"
 #include "gamewin.h"
+#include "fileman.h"
 #include "smp.h"
 #include "prof.h"
 #include "fpu.h"
@@ -100,9 +102,13 @@ static int mouse_down = 0;
 static int drag_win = -1;
 static int drag_off_x = 0;
 static int drag_off_y = 0;
+static int drag_old_x, drag_old_y, drag_old_w, drag_old_h;
 static int resize_win = -1;
 static int resize_off_w = 0;
 static int resize_off_h = 0;
+static int resize_old_x, resize_old_y, resize_old_w, resize_old_h;
+static int settle_pending;
+static int settle_x, settle_y, settle_w, settle_h;
 
 // Terminal management
 #define MAX_TERMINALS 8
@@ -110,12 +116,13 @@ static int term_wins[MAX_TERMINALS];
 static int term_count = 0;
 static int active_term_idx = 0;
 
-// Per-terminal shell state
+// Per-terminal shell state. cwd is a VFS node id, or SHELL_SYS_ROOT for
+// the system root (where `ls` shows only /k).
+#define SHELL_SYS_ROOT (-1)
 static char term_bufs[MAX_TERMINALS][256];
 static int term_lens[MAX_TERMINALS];
+static int term_cwds[MAX_TERMINALS];
 
-// System info window
-static int info_win = -1;
 static int crash_win = -1;    // recovery: the last boot's crash
 
 uint32_t tick_count = 0;
@@ -356,9 +363,9 @@ static void desktop_paint_rect_z(int skip_win, int zlimit, int x, int y, int w, 
         if (ob >= 0) { okai_paint_overlays(ob); winfx_round_corners(id, x, y, x + w, y + h); }
     }
 
-    if (y + h > SCREEN_H - TASKBAR_H) {
-        taskbar_paint();
-    }
+    // The dock is not part of the scene model: it is a final overlay painted
+    // after every window. Just remember that this repair touched its band.
+    taskbar_damage(x, y, w, h);
 
     graphics_set_clip(oc0, oc1, oc2 - oc0, oc3 - oc1);
 }
@@ -411,20 +418,21 @@ static int g_last_mouse_y = -1;
 // Icon visibility: dotfiles (/.pins, /.rngseed, ...) are system state, not
 // user documents — they get no desktop icon (and no click target). Without
 // this every boot/browsing session pops a new cryptic icon onto the desktop.
+// Names are the VFS's rendered "/k:..." paths, so split on ':' as well as '/'.
 static const char* icon_basename(const char* name) {
     int last = 0;
-    for (int i = 0; name[i]; i++) if (name[i] == '/') last = i + 1;
+    for (int i = 0; name[i]; i++) if (name[i] == '/' || name[i] == ':') last = i + 1;
     return name + last;
 }
 
 static int icon_file_hidden(const char* name) {
     if (!name || !name[0] || recovery_mode) return 1;     // the recovery desktop has no icons
     if (icon_basename(name)[0] == '.') return 1; // dotfiles
-    // Seeded system files live in /bin and /sbin (shell, init, test ELFs)
-    // and /readme.txt: needed on disk, but an eyesore as desktop icons.
-    // User documents elsewhere still get icons.
-    if (!strncmp(name, "/bin/", 5) || !strncmp(name, "/sbin/", 6)) return 1;
-    if (!strcmp(name, "/readme.txt")) return 1;
+    // Seeded system files live under bin/ and sbin/ and readme.txt: needed on
+    // disk, but an eyesore as desktop icons. User documents still get icons.
+    if (!strncmp(name, "/k:bin", 6) && (name[6] == 0 || name[6] == ':' || name[6] == '/')) return 1;
+    if (!strncmp(name, "/k:sbin", 7) && (name[7] == 0 || name[7] == ':' || name[7] == '/')) return 1;
+    if (!strcmp(name, "/k:readme.txt")) return 1;
     return 0;
 }
 
@@ -772,8 +780,8 @@ static void ls_lx(int win_id, const char *path) {
     }
 }
 
-// ---- system information (shell `sysinfo` / `neofetch` and the System Info window) -------------------------------------
-// One text block built from live facts (CPU, memory, display backend, network, audio, uptime), shown in both places.
+// ---- system information (shell `neofetch`) -------------------------------------------
+// One text block built from live facts (CPU, memory, display backend, network, audio, uptime).
 
 struct sxb { char* p; int n, cap; };
 static void sx_s(struct sxb* b, const char* s) { for (; *s && b->n < b->cap - 1; s++) b->p[b->n++] = (*s >= 'A' && *s <= 'Z') ? (char)(*s + 32) : *s; b->p[b->n] = 0; }
@@ -852,31 +860,12 @@ static void sysinfo_text(char* out, int cap) {
     }
     sx_s(&b, "\n");
     sx_pad(&b, "audio");   sx_s(&b, audio_ready() ? "intel hd audio, running\n" : "none\n");
-    sx_pad(&b, "browser"); sx_s(&b, "okai (own html/css/ojs javascript engine, tls 1.3, http/2)\n");
     sx_pad(&b, "uptime");
     {
         uint32_t sec = tick_count / 100;
         sx_u(&b, sec / 3600); sx_s(&b, "h ");
         sx_u(&b, (sec % 3600) / 60); sx_s(&b, "m ");
         sx_u(&b, sec % 60); sx_s(&b, "s\n");
-    }
-    sx_pad(&b, "shell");   sx_s(&b, "okapi terminal - type help for the commands\n");
-}
-
-static void open_sysinfo(void) {
-    if (info_win >= 0) return; // Already open
-    info_win = window_create("system info", 520, 80, 940, 410);
-    window_set_close_button(info_win, 1);
-    window_set_minimize_button(info_win, 1);
-    static char text[1024];
-    sysinfo_text(text, sizeof text);
-    window_puts(info_win, text);
-}
-
-static void close_sysinfo(void) {
-    if (info_win >= 0) {
-        window_destroy(info_win);
-        info_win = -1;
     }
 }
 
@@ -890,14 +879,66 @@ static int create_terminal(void) {
     window_set_terminal(win_id, 1);
     term_wins[term_count] = win_id;
     term_lens[term_count] = 0;
+    term_cwds[term_count] = SHELL_SYS_ROOT;
     term_bufs[term_count][0] = 0;
     term_count++;
     return win_id;
 }
 
+static int find_term_idx(int win_id);
+
+// Dock click: terminal/browser/files launch if absent, otherwise restore and
+// focus the existing window. This is the only launcher surface on the desktop.
+static void desktop_launch_app(int app) {
+    if (app == TB_APP_TERM) {
+        int pick = -1;
+        if (active_term_idx >= 0 && active_term_idx < term_count) {
+            struct window* w = window_get(term_wins[active_term_idx]);
+            if (w && w->visible) pick = active_term_idx;
+        }
+        if (pick < 0) {
+            for (int i = 0; i < term_count; i++) {
+                struct window* w = window_get(term_wins[i]);
+                if (w && w->visible) { pick = i; break; }
+            }
+        }
+        if (pick >= 0) {
+            window_restore(term_wins[pick]);
+            window_set_focus(term_wins[pick]);
+            active_term_idx = pick;
+        } else {
+            active_term_idx = term_count;
+            create_terminal();
+        }
+    } else if (app == TB_APP_WEB) {
+        if (okai_window_count() > 0) {
+            struct okai* k = okai_get(0);
+            if (k) { window_restore(k->win_id); window_set_focus(k->win_id); }
+        } else {
+            okai_open(OKAI_HOME_URL);
+        }
+    } else if (app == TB_APP_FILES) {
+        fileman_open();
+    }
+}
+
 static void shell_prompt(int win_id) {
     window_set_text_color(win_id, 12, 0); // Anarchy red on black
-    window_puts(win_id, recovery_mode ? "recovery# " : "kanarchy> ");
+    if (recovery_mode) {
+        window_puts(win_id, "recovery# ");
+    } else {
+        int ti = find_term_idx(win_id);
+        int cwd = ti >= 0 ? term_cwds[ti] : SHELL_SYS_ROOT;
+        window_puts(win_id, "kanarchy");
+        if (cwd >= 0) {
+            char path[FS_PATH_MAX];
+            if (fs_path_of(cwd, path, sizeof path) > 0) {
+                window_put_char(win_id, ' ');
+                window_puts(win_id, path);
+            }
+        }
+        window_puts(win_id, "> ");
+    }
     window_set_text_color(win_id, 15, 0); // Back to white on black
 }
 
@@ -920,12 +961,186 @@ static void destroy_terminal(int idx) {
     for (int i = idx; i < term_count - 1; i++) {
         term_wins[i] = term_wins[i + 1];
         term_lens[i] = term_lens[i + 1];
+        term_cwds[i] = term_cwds[i + 1];
         for (int j = 0; j < 256; j++) term_bufs[i][j] = term_bufs[i + 1][j];
     }
     term_count--;
 
     // Fix active index
     if (active_term_idx >= term_count) active_term_idx = term_count - 1;
+}
+
+static int shell_cwd_of(int win_id) {
+    int ti = find_term_idx(win_id);
+    return ti >= 0 ? term_cwds[ti] : SHELL_SYS_ROOT;
+}
+
+// Join a relative path onto a VFS directory, producing "/k:dir:rel".
+static int shell_join_vfs(int dir, const char* rel, char* out, int cap) {
+    int n = fs_path_of(dir, out, cap);
+    if (n <= 0) return 0;
+    while (*rel == ':' || *rel == '/') rel++;
+    if (out[n - 1] != ':') {
+        if (n + 1 >= cap) return 0;
+        out[n++] = ':';
+    }
+    while (*rel) {
+        if (n + 1 >= cap) return 0;
+        out[n++] = *rel++;
+    }
+    out[n] = 0;
+    return 1;
+}
+
+// Resolve a shell path to the VFS. Returns 1 and writes an absolute "/k..."
+// path when the argument names something in the KAnarchy tree, 0 when it is a
+// legacy subsystem path (ls /bin and friends still work).
+static int shell_vfs_path(int win_id, const char* arg, char* out, int cap) {
+    if (!arg || !arg[0]) return 0;
+    if (arg[0] == '/') {
+        if (arg[1] == 0) return 0;                 // "/" is the system root
+        if (arg[1] == 'k' && (arg[2] == 0 || arg[2] == ':' || arg[2] == '/')) {
+            int i = 0;
+            while (arg[i] && i + 1 < cap) { out[i] = arg[i]; i++; }
+            out[i] = 0;
+            return 1;
+        }
+        return 0;
+    }
+    int cwd = shell_cwd_of(win_id);
+    if (cwd >= 0) return shell_join_vfs(cwd, arg, out, cap);
+    if (arg[0] == 'k' && (arg[1] == 0 || arg[1] == ':')) {
+        int i = 0;
+        out[i++] = '/';
+        const char* p = arg;
+        while (*p && i + 1 < cap) out[i++] = *p++;
+        out[i] = 0;
+        return 1;
+    }
+    return 0;
+}
+
+static void shell_put_uint(int win_id, unsigned v) {
+    char b[12];
+    int i = 0;
+    if (v == 0) b[i++] = '0';
+    else {
+        char rev[12];
+        int r = 0;
+        while (v > 0) { rev[r++] = (char)('0' + v % 10); v /= 10; }
+        while (r > 0) b[i++] = rev[--r];
+    }
+    b[i] = 0;
+    window_puts(win_id, b);
+}
+
+struct shell_vfs_ent {
+    int id;
+    int type;
+    int size;
+    char name[FS_MAX_NAME];
+};
+
+static int shell_path_cmp(const struct shell_vfs_ent* a, const struct shell_vfs_ent* b) {
+    if (a->type != b->type) return a->type == FS_DIR ? -1 : 1;
+    return strcmp(a->name, b->name);
+}
+
+// Recursive VFS listing with the canonical /k:... path on every line.
+static int ls_vfs_tree(int win_id, int dir, int depth) {
+    struct shell_vfs_ent e[FS_MAX_FILES];
+    int n = 0;
+    int cap = fs_capacity();
+    for (int id = 0; id < cap && n < FS_MAX_FILES; id++) {
+        struct fs_node* nd = fs_node_at(id);
+        if (!nd || !nd->used || id == 0 || nd->parent != dir) continue;
+        e[n].id = id;
+        e[n].type = nd->type;
+        e[n].size = nd->size;
+        int i = 0;
+        while (nd->name[i] && i + 1 < FS_MAX_NAME) { e[n].name[i] = nd->name[i]; i++; }
+        e[n].name[i] = 0;
+        n++;
+    }
+    // Folders first, then alphabetical — the tree reads like a tree.
+    for (int i = 1; i < n; i++) {
+        struct shell_vfs_ent key = e[i];
+        int j = i - 1;
+        while (j >= 0 && shell_path_cmp(&e[j], &key) > 0) { e[j + 1] = e[j]; j--; }
+        e[j + 1] = key;
+    }
+    for (int i = 0; i < n; i++) {
+        for (int k = 0; k < depth; k++) window_puts(win_id, "  ");
+        char path[FS_PATH_MAX];
+        if (fs_path_of(e[i].id, path, sizeof path) <= 0) continue;
+        window_puts(win_id, path);
+        if (e[i].type == FS_FILE) {
+            window_puts(win_id, "  (");
+            shell_put_uint(win_id, (unsigned)e[i].size);
+            window_puts(win_id, " bytes)");
+        }
+        window_put_char(win_id, '\n');
+        if (e[i].type == FS_DIR && depth < 20) ls_vfs_tree(win_id, e[i].id, depth + 1);
+    }
+    return n;
+}
+
+static void shell_cd(int win_id, const char* args) {
+    int ti = find_term_idx(win_id);
+    if (ti < 0) return;
+    int cwd = term_cwds[ti];
+    int target = cwd;
+    char path[FS_PATH_MAX];
+
+    if (!args[0] || str_eq(args, "~")) {
+        target = 0;                                  // home is the /k tree
+    } else if (str_eq(args, "/")) {
+        target = SHELL_SYS_ROOT;
+    } else if (str_eq(args, "..")) {
+        if (cwd < 0) {
+            window_puts(win_id, "cd: already at /\n");
+            return;
+        }
+        if (cwd == 0) target = SHELL_SYS_ROOT;
+        else {
+            struct fs_node* nd = fs_node_at(cwd);
+            target = (nd && nd->parent >= 0) ? nd->parent : 0;
+        }
+    } else if (str_eq(args, ".")) {
+        target = cwd;
+    } else {
+        if (shell_vfs_path(win_id, args, path, sizeof path)) {
+            int id = fs_resolve(path, 0);
+            struct fs_node* nd = id >= 0 ? fs_node_at(id) : 0;
+            if (!nd || nd->type != FS_DIR) {
+                window_puts(win_id, "cd: not a folder: ");
+                window_puts(win_id, args);
+                window_put_char(win_id, '\n');
+                return;
+            }
+            target = id;
+        } else if (cwd < 0 && args[0] != '/') {
+            window_puts(win_id, "cd: use /k or cd /k first\n");
+            return;
+        } else {
+            window_puts(win_id, "cd: only /k is navigable\n");
+            return;
+        }
+    }
+
+    term_cwds[ti] = target;
+    if (target < 0) {
+        window_puts(win_id, "cwd: /\n");
+        serial_puts("[sh] cd /\n");
+    } else {
+        if (fs_path_of(target, path, sizeof path) <= 0) path[0] = 0;
+        window_puts(win_id, "cwd: ");
+        window_puts(win_id, path);
+        window_put_char(win_id, '\n');
+        serial_puts("[sh] cd ");
+        serial_puts(path);
+        serial_putchar('\n');
+    }
 }
 
 static void shell_execute(int win_id, const char* input) {
@@ -953,7 +1168,7 @@ static void shell_execute(int win_id, const char* input) {
             window_puts(win_id, "clear  mem  run  reboot  shutdown\n");
             return;
         }
-        // only what `help` lists: okai, sysinfo, games etc. do not exist here
+        // only what `help` lists: okai, games etc. do not exist here
         if (!str_eq(cmd_buf, "clear") && !str_eq(cmd_buf, "mem") && !str_eq(cmd_buf, "run") &&
             !str_eq(cmd_buf, "reboot") && !str_eq(cmd_buf, "shutdown")) {
             window_puts(win_id, cmd_buf);
@@ -974,14 +1189,18 @@ static void shell_execute(int win_id, const char* input) {
         window_puts(win_id, "  mem       - memory info\n");
         window_puts(win_id, "  uptime    - system uptime\n");
         window_puts(win_id, "  about     - about kanarchy\n");
-        window_puts(win_id, "  neofetch  - system info (also sysinfo: opens a window)\n");
+        window_puts(win_id, "  neofetch  - system info\n");
         window_puts(win_id, "  terminal  - open new terminal\n");
         window_puts(win_id, "  exit      - close this terminal\n");
         window_puts(win_id, "  okai      - web browser [url]\n");
         window_puts(win_id, "  wifigui   - wi-fi window (scan, connect)\n");
         window_puts(win_id, "  game      - kanarchy wheels (game | game 1 | game file)\n");
         window_puts(win_id, "  play      - play a webm url; stopplay stops it\n");
-        window_puts(win_id, "  ls        - list files; ls /path lists a subsystem directory\n");
+        window_puts(win_id, "  ls        - list /k; ls <folder> lists a subtree\n");
+        window_puts(win_id, "  cd        - move around /k; cd / returns to the system root\n");
+        window_puts(win_id, "  mkdir     - make a folder: mkdir /k:name\n");
+        window_puts(win_id, "  mkfile    - make a file: mkfile /k:name [text]\n");
+        window_puts(win_id, "  files     - open the file manager\n");
         window_puts(win_id, "  edit      - text editor: edit file\n");
         window_puts(win_id, "  open      - open a file in the editor\n");
         window_puts(win_id, "  save      - force one file to disk\n");
@@ -1280,61 +1499,189 @@ static void shell_execute(int win_id, const char* input) {
             window_puts(win_id, "usage: edit <filename>\n");
             window_puts(win_id, "example: edit readme.txt\n");
         } else {
-            int ed = editor_open(args);
+            char ep[FS_PATH_MAX];
+            const char* target = args;
+            if (shell_vfs_path(win_id, args, ep, sizeof ep)) target = ep;
+            int ed = editor_open(target);
             if (ed >= 0) {
                 window_puts(win_id, "opened editor: ");
-                window_puts(win_id, args);
+                window_puts(win_id, target);
                 window_put_char(win_id, '\n');
             } else {
                 window_puts(win_id, "cannot open editor.\n");
             }
         }
     }
-    else if (str_eq(cmd_buf, "ls") && args[0]) {
-        ls_lx(win_id, args);
-    }
     else if (str_eq(cmd_buf, "ls")) {
-        int count = fs_get_count();
-        if (count == 0) {
-            window_puts(win_id, "(empty)\n");
-        } else {
-            for (int i = 0; i < count; i++) {
-                const char* name = fs_get_name(i);
-                int size = fs_get_size(name);
-                window_puts(win_id, "  ");
-                window_puts(win_id, name);
+        int cwd = shell_cwd_of(win_id);
+        char path[FS_PATH_MAX];
+        if (!args[0]) {
+            if (cwd < 0) {
+                // The system root stays uncluttered: only the KAnarchy tree.
+                window_puts(win_id, "/k\n");
+            } else {
+                if (fs_path_of(cwd, path, sizeof path) <= 0) path[0] = 0;
+                window_puts(win_id, path);
+                window_put_char(win_id, '\n');
+                if (!ls_vfs_tree(win_id, cwd, 0)) window_puts(win_id, "(empty)\n");
+            }
+        } else if (str_eq(args, "/")) {
+            window_puts(win_id, "/k\n");
+        } else if (str_eq(args, ".") && cwd >= 0) {
+            if (fs_path_of(cwd, path, sizeof path) <= 0) path[0] = 0;
+            window_puts(win_id, path);
+            window_put_char(win_id, '\n');
+            if (!ls_vfs_tree(win_id, cwd, 0)) window_puts(win_id, "(empty)\n");
+        } else if (str_eq(args, "..") && cwd >= 0) {
+            int up = cwd == 0 ? -1 : (fs_node_at(cwd) ? fs_node_at(cwd)->parent : -1);
+            if (up < 0) window_puts(win_id, "/k\n");
+            else {
+                if (fs_path_of(up, path, sizeof path) <= 0) path[0] = 0;
+                window_puts(win_id, path);
+                window_put_char(win_id, '\n');
+                if (!ls_vfs_tree(win_id, up, 0)) window_puts(win_id, "(empty)\n");
+            }
+        } else if (shell_vfs_path(win_id, args, path, sizeof path)) {
+            int id = fs_resolve(path, 0);
+            struct fs_node* nd = id >= 0 ? fs_node_at(id) : 0;
+            if (!nd) {
+                window_puts(win_id, "ls: not found: ");
+                window_puts(win_id, path);
+                window_put_char(win_id, '\n');
+            } else if (nd->type == FS_DIR) {
+                window_puts(win_id, path);
+                window_put_char(win_id, '\n');
+                if (!ls_vfs_tree(win_id, id, 0)) window_puts(win_id, "(empty)\n");
+            } else {
+                window_puts(win_id, path);
                 window_puts(win_id, "  (");
-                char buf[8];
-                int bi = 0;
-                if (size == 0) { buf[bi++] = '0'; }
-                else {
-                    char rev[8]; int ri = 0;
-                    int tmp = size;
-                    while (tmp > 0) { rev[ri++] = '0' + (tmp % 10); tmp /= 10; }
-                    while (ri > 0) buf[bi++] = rev[--ri];
-                }
-                buf[bi] = 0;
-                window_puts(win_id, buf);
+                shell_put_uint(win_id, (unsigned)nd->size);
                 window_puts(win_id, " bytes)\n");
             }
+        } else {
+            // Explicit legacy paths still list the Linux/Windows subsystem.
+            ls_lx(win_id, args);
         }
-        ls_lx(win_id, "/");
+    }
+    else if (str_eq(cmd_buf, "cd")) {
+        shell_cd(win_id, args);
+    }
+    else if (str_eq(cmd_buf, "mkdir")) {
+        char path[FS_PATH_MAX];
+        if (!args[0]) {
+            window_puts(win_id, "usage: mkdir /k:name  (or /k:a:b)\n");
+        } else if (!shell_vfs_path(win_id, args, path, sizeof path)) {
+            // Convenience from the system root: mkdir name means /k:name.
+            if (shell_cwd_of(win_id) < 0 && args[0] != '/') {
+                int i = 0;
+                const char* pfx = "/k:";
+                while (pfx[i]) { path[i] = pfx[i]; i++; }
+                const char* p = args;
+                while (*p && i + 1 < (int)sizeof path) path[i++] = *p++;
+                path[i] = 0;
+            } else {
+                window_puts(win_id, "mkdir: only /k is writable\n");
+                return;
+            }
+        }
+        int r = fs_mkdir(path);
+        int id = fs_resolve(path, 0);
+        if (id >= 0 && fs_path_of(id, path, sizeof path) <= 0) path[0] = 0;
+        window_puts(win_id, r > 0 ? "created: " : r == 0 ? "exists: " : "cannot create: ");
+        window_puts(win_id, path);
+        window_put_char(win_id, '\n');
+        serial_puts("[sh] mkdir ");
+        serial_puts(path);
+        serial_putchar('\n');
+    }
+    else if (str_eq(cmd_buf, "mkfile")) {
+        char path[FS_PATH_MAX];
+        int pi = 0;
+        while (args[pi] && args[pi] != ' ' && pi + 1 < (int)sizeof path) { path[pi] = args[pi]; pi++; }
+        path[pi] = 0;
+        if (!path[0]) {
+            window_puts(win_id, "usage: mkfile /k:name [text]\n");
+            return;
+        }
+        char abs[FS_PATH_MAX];
+        int vfs = shell_vfs_path(win_id, path, abs, sizeof abs);
+        if (!vfs) {
+            if (shell_cwd_of(win_id) < 0 && path[0] != '/') {
+                int i = 0;
+                const char* pfx = "/k:";
+                while (pfx[i]) { abs[i] = pfx[i]; i++; }
+                const char* p = path;
+                while (*p && i + 1 < (int)sizeof abs) abs[i++] = *p++;
+                abs[i] = 0;
+                vfs = 1;
+            }
+        }
+        if (!vfs) {
+            window_puts(win_id, "mkfile: only /k is writable\n");
+            return;
+        }
+        int id = fs_resolve(abs, 0);
+        if (id >= 0) {
+            struct fs_node* nd = fs_node_at(id);
+            if (nd && nd->type == FS_DIR) {
+                window_puts(win_id, "mkfile: is a folder: ");
+                window_puts(win_id, abs);
+                window_put_char(win_id, '\n');
+            } else {
+                window_puts(win_id, "exists: ");
+                window_puts(win_id, abs);
+                window_put_char(win_id, '\n');
+            }
+            return;
+        }
+        const char* txt = args + pi;
+        while (*txt == ' ') txt++;
+        int tl = (int)strlen(txt);
+        if (tl >= 2 && txt[0] == '"' && txt[tl - 1] == '"') { txt++; tl -= 2; }
+        static char body[FS_MAX_SIZE + 1];
+        int bl = 0;
+        while (bl < tl && bl < FS_MAX_SIZE) { body[bl] = txt[bl]; bl++; }
+        if (bl > 0 && bl < FS_MAX_SIZE) body[bl++] = '\n';
+        int wr = fs_write(abs, (const uint8_t*)body, bl);
+        if (wr < 0) {
+            window_puts(win_id, "mkfile: cannot create: ");
+            window_puts(win_id, abs);
+            window_put_char(win_id, '\n');
+            return;
+        }
+        if (fs_path_of(fs_resolve(abs, 0), abs, sizeof abs) <= 0) abs[0] = 0;
+        window_puts(win_id, "created: ");
+        window_puts(win_id, abs);
+        window_puts(win_id, "  (");
+        shell_put_uint(win_id, (unsigned)bl);
+        window_puts(win_id, " bytes)\n");
+        serial_puts("[sh] mkfile ");
+        serial_puts(abs);
+        serial_putchar('\n');
+    }
+    else if (str_eq(cmd_buf, "files")) {
+        fileman_open();
     }
     else if (str_eq(cmd_buf, "open")) {
         if (args[0] == 0) {
             window_puts(win_id, "usage: open <filename>\n");
-        } else if (!fs_exists(args)) {
-            window_puts(win_id, "file not found: ");
-            window_puts(win_id, args);
-            window_put_char(win_id, '\n');
         } else {
-            int ed = editor_open(args);
-            if (ed >= 0) {
-                window_puts(win_id, "opened: ");
-                window_puts(win_id, args);
+            char op[FS_PATH_MAX];
+            const char* target = args;
+            if (shell_vfs_path(win_id, args, op, sizeof op)) target = op;
+            if (!fs_exists(target)) {
+                window_puts(win_id, "file not found: ");
+                window_puts(win_id, target);
                 window_put_char(win_id, '\n');
             } else {
-                window_puts(win_id, "cannot open editor.\n");
+                int ed = editor_open(target);
+                if (ed >= 0) {
+                    window_puts(win_id, "opened: ");
+                    window_puts(win_id, target);
+                    window_put_char(win_id, '\n');
+                } else {
+                    window_puts(win_id, "cannot open editor.\n");
+                }
             }
         }
     }
@@ -1355,15 +1702,20 @@ static void shell_execute(int win_id, const char* input) {
         // write-through is automatic — this is the manual override + proof).
         if (args[0] == 0) {
             window_puts(win_id, "usage: save <filename>\n");
-        } else if (!fs_exists(args)) {
-            window_puts(win_id, "file not found: ");
-            window_puts(win_id, args);
-            window_put_char(win_id, '\n');
-        } else if (!ata_present()) {
-            window_puts(win_id, "save: no disk (vfs only)\n");
         } else {
-            int rc = pfs_sync_file(args);
-            window_puts(win_id, rc == 0 ? "saved to disk\n" : "save failed\n");
+            char sp[FS_PATH_MAX];
+            const char* target = args;
+            if (shell_vfs_path(win_id, args, sp, sizeof sp)) target = sp;
+            if (!fs_exists(target)) {
+                window_puts(win_id, "file not found: ");
+                window_puts(win_id, target);
+                window_put_char(win_id, '\n');
+            } else if (!ata_present()) {
+                window_puts(win_id, "save: no disk (vfs only)\n");
+            } else {
+                int rc = pfs_sync_file(target);
+                window_puts(win_id, rc == 0 ? "saved to disk\n" : "save failed\n");
+            }
         }
     }
     else if (str_eq(cmd_buf, "simd")) {
@@ -1395,12 +1747,36 @@ static void shell_execute(int win_id, const char* input) {
         window_puts(win_id, "stopped\n");
     }
     else if (str_eq(cmd_buf, "gpu")) {
-        // read-only report on the display hardware: Intel graphics registers (pipes,
-        // planes, cursor, GTT entry of the scanout buffer) and the active backend
+        // read-only report on the display hardware (pipes, planes, cursor, GTT
+        // entry of the scanout buffer) — plus, on the real laptop, the flip
+        // experiments: `gpu flip gop|stolen|stolenplain|ram|ramplain`
         struct smp_out o = { win_id };
         const struct display_ops* d = graphics_display();
-        smp_out_line(d ? d->name : "display: GRUB framebuffer (no GPU backend)", &o);
-        if (!i915_report(smp_out_line, &o) && !d) smp_out_line("(nothing to report)", &o);
+        int fm = -1;
+        if (str_eq(args, "flip gop")) fm = 0;
+        else if (str_eq(args, "flip ram")) fm = 1;
+        else if (str_eq(args, "flip ram2")) fm = 2;
+        else if (str_eq(args, "flip ram3")) fm = 3;
+        else if (str_eq(args, "flip take")) fm = 4;
+        if (fm >= 0) {
+            i915_flip_apply(fm, smp_out_line, &o);
+        } else if (str_eq(args, "cursor on")) {
+            const struct display_ops* cb = i915_cursor_backend();
+            if (!cb) smp_out_line("no Intel graphics device or no live pipe", &o);
+            else {
+                cursor_set_display(cb);   // cursor.c re-asserts: sprite defined + shown within a second
+                smp_out_line("hardware cursor requested (sprite appears within a second)", &o);
+            }
+        } else if (str_eq(args, "cursor off")) {
+            cursor_set_display(0);
+            i915_cursor_off();
+            smp_out_line("hardware cursor off (software cursor returns)", &o);
+        } else if (args[0]) {
+            smp_out_line("usage: gpu flip gop|ram|ram2|ram3|take, gpu cursor on|off", &o);
+        } else {
+            smp_out_line(d ? d->name : "display: GRUB framebuffer (no GPU backend)", &o);
+            if (!i915_report(smp_out_line, &o) && !d) smp_out_line("(nothing to report)", &o);
+        }
     }
     else if (str_eq(cmd_buf, "gfxcheck")) {
         // framebuffer == backbuffer outside the cursor? (damage tracking self check)
@@ -1437,6 +1813,23 @@ static void shell_execute(int win_id, const char* input) {
         // sample the running JS function and print the hottest as [profjs] lines (debug aid)
         wjs_host.jsprof = !wjs_host.jsprof;
         window_puts(win_id, wjs_host.jsprof ? "jsprof on\n" : "jsprof off\n");
+    }
+    else if (str_eq(cmd_buf, "scheme")) {
+        // "scheme dark|light": the prefers-color-scheme media feature pages see
+        // (dark is the default). Restyles every open page; future loads inherit it.
+        if (str_eq(args, "light")) {
+            okai_set_color_scheme(0);
+            window_puts(win_id, "color scheme: light\n");
+            serial_puts("[ui] color scheme: light\n");
+        } else if (str_eq(args, "dark")) {
+            okai_set_color_scheme(1);
+            window_puts(win_id, "color scheme: dark\n");
+            serial_puts("[ui] color scheme: dark\n");
+        } else {
+            window_puts(win_id, "color scheme: ");
+            window_puts(win_id, css_color_scheme() ? "dark" : "light");
+            window_puts(win_id, " (scheme dark|light)\n");
+        }
     }
     else if (str_eq(cmd_buf, "cpu")) {
         // "cpu": clock measurements; "cpu slow N" forces the slow-CPU factor (script time limits, muted-autoplay block,
@@ -1527,11 +1920,10 @@ static void shell_execute(int win_id, const char* input) {
         window_puts(win_id, "kanarchy os - okapi desktop\n");
         window_puts(win_id, "built from scratch in c and x86 assembly\n");
     }
-    else if (str_eq(cmd_buf, "neofetch") || str_eq(cmd_buf, "sysinfo")) {
+    else if (str_eq(cmd_buf, "neofetch")) {
         static char text[1024];
         sysinfo_text(text, sizeof text);
         window_puts(win_id, text);
-        open_sysinfo();
     }
     else if (str_eq(cmd_buf, "terminal")) {
         int new_win = create_terminal();
@@ -1775,6 +2167,7 @@ static void on_keypress(char c, int alt) {
         else return;
     }
     if (win_id >= 0 && win_id == wifigui_win()) { wifigui_key(c); return; }
+    if (win_id >= 0 && win_id == fileman_win()) { fileman_key(c); return; }
     if (win_id >= 0 && win_id == gamewin_win()) { gamewin_key(c); return; }
     { extern int lx_okwin_char(int wid, int c); if (win_id >= 0 && lx_okwin_char(win_id, (unsigned char)c)) return; }   // a window of a Linux/Windows program
 
@@ -2004,11 +2397,20 @@ void desktop_present_window(int win_id) {
             winfx_round_corners(win_id, w->x, w->y, w->x + w->w, w->y + w->h);
             graphics_set_clip(oc0, oc1, oc2 - oc0, oc3 - oc1);
         }
+        {
+            // Windows slide under the dock: this present just painted over the
+            // dock's band and the main loop may be busy in a page script for a
+            // long time. Recomposite the band (scene + floating widgets) now,
+            // before the flush below, or the dock flickers away under a busy page.
+            struct window* w = window_get(win_id);
+            if (w && w->y + w->h > SCREEN_H - TASKBAR_H) {
+                extern void taskbar_paint(void);
+                taskbar_paint();
+            }
+        }
         graphics_flush(); okai_note_flush();
     }
 }
-
-static int in_desktop_click;
 
 void desktop_mouse_input(int mx, int my, int mb);
 
@@ -2026,11 +2428,9 @@ void desktop_bg_poll(void) {
     // main loop may not run for the whole challenge's async chain). The press/release edge is
     // tracked by mouse_down inside desktop_mouse_input; a click must be armed by a release, so
     // the pump only dispatches a press the main loop has not seen yet.
-    if (!in_desktop_click) {
-        in_desktop_click = 1;
-        desktop_mouse_input(mouse_get_x(), mouse_get_y(), mouse_get_left_button());
-        in_desktop_click = 0;
-    }
+    // (desktop_mouse_input re-entrancy-guards itself: a pump inside its own
+    // dispatch must not re-enter with the same press)
+    desktop_mouse_input(mouse_get_x(), mouse_get_y(), mouse_get_left_button());
     {   extern void okai_bg_render(void);
         okai_bg_render();            // pending page/frame repaints + the css animation clock (C-only)
     }
@@ -2066,7 +2466,8 @@ void desktop_bg_poll(void) {
 
 
 
-static int in_desktop_click;   // defined here; used by desktop_bg_poll below
+static int in_desktop_click;
+// (in_desktop_click is defined here; used by desktop_bg_poll below)
 
 // The desktop's mouse-button handling (clicks, drag starts, window focus), extracted so the
 // engine pump can dispatch clicks while a page script hogs the main loop (the challenge's async
@@ -2074,21 +2475,25 @@ static int in_desktop_click;   // defined here; used by desktop_bg_poll below
 // pump runs on the main stack and in_engine is set, so run_job executes the JS inline - the same
 // shape as the proven fetch-delivery path.
 void desktop_mouse_input(int mx, int my, int mb) {
+        // A pump can run INSIDE this dispatch (a click that navigates renders
+        // the new page, the render pumps the engine, the pump re-dispatches
+        // mouse input). The nested call must not see the press again -
+        // mouse_down is still 0 until this dispatch finishes - or every chrome
+        // click fires twice.
+        if (in_desktop_click) return;
+        in_desktop_click = 1;
         if (mb && !mouse_down) {
-            serial_printf("[dbgdown] pt=%d,%d\n", mx, my);   // TEMP
             int clicked = 0;
 
-            // Taskbar clicks (geometry from taskbar.c's layout)
+            // Dock clicks (geometry from taskbar.c's layout). Only the slots
+            // are interactive; anywhere else in the bottom band belongs to
+            // whatever window is underneath the floating overlay.
             if (my >= SCREEN_H - TASKBAR_H) {
                 int hit = taskbar_hit(mx, my);
-                clicked = 1;
                 if (hit >= 0) {
-                    struct window* w = window_get(hit);
-                    if (w->minimized) serial_printf("[win] %d restored from taskbar\n", hit);
-                    window_restore(hit);
-                    window_set_focus(hit);
-                    int tidx = find_term_idx(hit);
-                    if (tidx >= 0) active_term_idx = tidx;
+                    serial_printf("[dock] click app=%d\n", hit);
+                    desktop_launch_app(hit);
+                    clicked = 1;
                 }
             }
 
@@ -2137,8 +2542,6 @@ void desktop_mouse_input(int mx, int my, int mb) {
                                 active_term_idx = 0;
                                 window_set_focus(term_wins[0]);
                             }
-                        } else if (i == info_win) {
-                            close_sysinfo();
                         } else if (i == crash_win) {
                             window_destroy(crash_win);
                             crash_win = -1;
@@ -2148,6 +2551,8 @@ void desktop_mouse_input(int mx, int my, int mb) {
                             wifigui_close();
                         } else if (i == gamewin_win()) {
                             gamewin_close();
+                        } else if (i == fileman_win()) {
+                            fileman_close();
                         } else if (lx_okwin_is(i)) {
                             extern void lx_okwin_close_request(int);
                             lx_okwin_close_request(i);
@@ -2195,6 +2600,10 @@ void desktop_mouse_input(int mx, int my, int mb) {
                         resize_win = i;
                         resize_off_w = w->w - (mx - w->x);
                         resize_off_h = w->h - (my - w->y);
+                        resize_old_x = w->x;
+                        resize_old_y = w->y;
+                        resize_old_w = w->w;
+                        resize_old_h = w->h;
                         window_restore(i);
                         window_set_focus(i);
                         int tidx = find_term_idx(i);
@@ -2285,6 +2694,10 @@ void desktop_mouse_input(int mx, int my, int mb) {
                                 drag_win = i;
                                 drag_off_x = mx - w->x;
                                 drag_off_y = my - w->y;
+                                drag_old_x = w->x;
+                                drag_old_y = w->y;
+                                drag_old_w = w->w;
+                                drag_old_h = w->h;
                             }
                         }
                         // Okai page area → pixel hit test (links, form
@@ -2292,9 +2705,11 @@ void desktop_mouse_input(int mx, int my, int mb) {
                         else if (i == wifigui_win()) {
                             wifigui_click(mx - (w->x + WIN_BORDER), my - grid_top);
                         }
+                        else if (i == fileman_win()) {
+                            fileman_click(mx - (w->x + WIN_BORDER), my - grid_top);
+                        }
                         else {
                             int br_id = okai_find_by_win(i);
-                            serial_printf("[dbgclick] win=%d br=%d pt=%d,%d\n", i, br_id, mx, my);   // TEMP
                             if (br_id >= 0) okai_content_click(br_id, mx, my);
                         }
                         clicked = 1;
@@ -2308,6 +2723,45 @@ void desktop_mouse_input(int mx, int my, int mb) {
         // blit must copy pixels that contain no cursor sprite)
 
         if (!mb) {
+            // Settle a move/resize from the scene model over the union of
+            // the start and end footprints (shadows included). The per-frame
+            // strip repairs are for latency; this is the correctness net for
+            // a release after a fast diagonal move, when a strip can miss a
+            // corner or an old row and needs_redraw alone no longer repaints
+            // the whole screen (it only schedules a compose).
+            int sx0 = 0, sy0 = 0, sx1 = 0, sy1 = 0, have_settle = 0;
+            if (drag_win >= 0) {
+                struct window* w = window_get(drag_win);
+                if (w) {
+                    int ax = drag_old_x, ay = drag_old_y, aw = drag_old_w, ah = drag_old_h;
+                    winfx_grow_rect(&ax, &ay, &aw, &ah);
+                    int bx, by, bw, bh;
+                    winfx_shadow_bounds(drag_win, &bx, &by, &bw, &bh);
+                    sx0 = ax < bx ? ax : bx;
+                    sy0 = ay < by ? ay : by;
+                    sx1 = ax + aw > bx + bw ? ax + aw : bx + bw;
+                    sy1 = ay + ah > by + bh ? ay + ah : by + bh;
+                    have_settle = 1;
+                }
+            } else if (resize_win >= 0) {
+                struct window* w = window_get(resize_win);
+                if (w) {
+                    int ax = resize_old_x, ay = resize_old_y, aw = resize_old_w, ah = resize_old_h;
+                    winfx_grow_rect(&ax, &ay, &aw, &ah);
+                    int bx, by, bw, bh;
+                    winfx_shadow_bounds(resize_win, &bx, &by, &bw, &bh);
+                    sx0 = ax < bx ? ax : bx;
+                    sy0 = ay < by ? ay : by;
+                    sx1 = ax + aw > bx + bw ? ax + aw : bx + bw;
+                    sy1 = ay + ah > by + bh ? ay + ah : by + bh;
+                    have_settle = 1;
+                }
+            }
+            if (have_settle) {
+                settle_x = sx0; settle_y = sy0;
+                settle_w = sx1 - sx0; settle_h = sy1 - sy0;
+                settle_pending = 1;
+            }
             if (drag_win >= 0 || resize_win >= 0) needs_redraw = 1; // settle on release
             // A resize changes the content-grid geometry: re-lay-out browser
             // pages now (the old layout plus blank fill would otherwise stay
@@ -2319,6 +2773,7 @@ void desktop_mouse_input(int mx, int my, int mb) {
             mouse_down = 0; drag_win = -1; resize_win = -1;
         }
         else { mouse_down = 1; }
+        in_desktop_click = 0;
 }
 
 void kernel_main(uint32_t mboot_phys) {
@@ -3065,7 +3520,11 @@ void kernel_main(uint32_t mboot_phys) {
         { PROF_BEGIN(PZ_XHCI); xhci_poll(); PROF_END(PZ_XHCI); }     // USB mouse reports and hot-plug (polled; nothing interrupts for it)
         { PROF_BEGIN(PZ_RTW); rtw_poll(); PROF_END(PZ_RTW); }        // Wi-Fi adapter: received frames, scanning
         wifigui_poll();   // the Wi-Fi window
+        fileman_poll();   // the /k file manager (hover, VFS refresh)
+        textview_tick();  // smooth wheel in text viewers
+        window_scroll_tick(); // smooth terminal scrollback
         gamewin_poll();   // the game window (held keys, physics, picture)
+        graphics_display_poll(); // the Cherry Trail display block wakes late: adopt the i915 backend when it does
         { PROF_BEGIN(PZ_I2C); i2chid_poll(); PROF_END(PZ_I2C); }     // I2C-HID touchpad reports (polled, 100 Hz)
         if (!recovery_mode) { PROF_BEGIN(PZ_KLOG); klog_poll(); PROF_END(PZ_KLOG); }     // the log on the boot stick (only when the flash tool marked it)
         { PROF_BEGIN(PZ_NET); net_poll(); PROF_END(PZ_NET); }
@@ -3123,6 +3582,7 @@ void kernel_main(uint32_t mboot_phys) {
                 int br_id = okai_find_by_win(wid);
                 if (br_id >= 0) okai_handle_wheel_at(br_id, wheel, mx, my);
                 else if (wid == wifigui_win()) wifigui_wheel(wheel);
+                else if (wid == fileman_win()) fileman_wheel(wheel);
                 else if (textview_owns(wid)) textview_wheel(wid, wheel);
                 else if (find_term_idx(wid) >= 0) window_scroll_view(wid, wheel);
             }
@@ -3154,54 +3614,47 @@ void kernel_main(uint32_t mboot_phys) {
                 int ny = my - drag_off_y;
                 if (nx < 0) nx = 0;
                 if (ny < 0) ny = 0;
-                // keep windows above the taskbar band (the taskbar is drawn
-                // over them anyway); also keeps the blit clear of taskbar rows
+                // Windows may slide under the dock: it is an overlay painted
+                // after every window, not a reserved work area.
                 if (nx + w->w > SCREEN_W) nx = SCREEN_W - w->w;
-                if (ny + w->h > SCREEN_H - TASKBAR_H) ny = SCREEN_H - TASKBAR_H - w->h;
+                if (ny + w->h > SCREEN_H) ny = SCREEN_H - w->h;
                 if (ny < 0) ny = 0;
 
                 if (nx != w->x || ny != w->y) {
                     int ox = w->x, oy = w->y, ow = w->w, oh = w->h;
-                    // If any OTHER window is dirty (text arriving below us),
-                    // its repaint would overwrite the blit — take the full
-                    // recomposite path for this frame instead
-                    int other_dirty = 0;
-                    for (int i = 0; i < MAX_WINDOWS; i++) {
-                        struct window* o = window_get(i);
-                        if (o && o->visible && !o->minimized && i != drag_win && o->dirty) {
-                            other_dirty = 1;
-                            break;
-                        }
-                    }
-                    if (other_dirty) {
-                        w->x = nx; w->y = ny;
-                        needs_redraw = 1;
-                    } else {
-                        w->x = nx; w->y = ny;
-                        graphics_blit_rect(ox, oy, ow, oh, nx - ox, ny - oy);
+                    // A dirty window below cannot overwrite this dragged window:
+                    // it is topmost, and window_draw clips lower repaints to the
+                    // uncovered part. Never skip the blit here: doing so left the
+                    // window unpainted at its new position while its old pixels
+                    // stayed behind (the file manager being dirty triggered it).
+                    w->x = nx; w->y = ny;
+                    graphics_blit_rect(ox, oy, ow, oh, nx - ox, ny - oy);
 
-                        // The shadow moves with the window: recomposite (without it) the union of the old and the new
-                        // footprint including shadows, except the window's new rectangle, then cast its shadow there again.
-                        int ux, uy, uw, uh, gx = ox, gy = oy, gw = ow, gh = oh;
-                        winfx_grow_rect(&gx, &gy, &gw, &gh);
-                        winfx_shadow_bounds(drag_win, &ux, &uy, &uw, &uh);
-                        { int x1 = gx + gw > ux + uw ? gx + gw : ux + uw, y1 = gy + gh > uy + uh ? gy + gh : uy + uh;
-                          if (gx < ux) ux = gx;
-                          if (gy < uy) uy = gy;
-                          uw = x1 - ux; uh = y1 - uy; }
-                        int strip[4][4] = {
-                            { ux, uy, uw, ny - uy },                                   // above the new rectangle
-                            { ux, ny + oh, uw, uy + uh - (ny + oh) },                  // below
-                            { ux, ny, nx - ux, oh },                                   // left
-                            { nx + ow, ny, ux + uw - (nx + ow), oh } };                // right
-                        for (int s = 0; s < 4; s++) {
-                            if (strip[s][2] <= 0 || strip[s][3] <= 0) continue;
-                            desktop_paint_rect_skip(drag_win, strip[s][0], strip[s][1], strip[s][2], strip[s][3]);
-                            winfx_shadow(drag_win, strip[s][0], strip[s][1], strip[s][2], strip[s][3], 0);
-                        }
-                        // the blit carried the old corner squares (and what was behind them) along
-                        winfx_round_corners(drag_win, nx, ny, nx + ow, ny + oh);
+                    // The shadow moves with the window: recomposite (without it) the union of the old and the new
+                    // footprint including shadows, except the window's new rectangle, then cast its shadow there again.
+                    int ux, uy, uw, uh, gx = ox, gy = oy, gw = ow, gh = oh;
+                    winfx_grow_rect(&gx, &gy, &gw, &gh);
+                    winfx_shadow_bounds(drag_win, &ux, &uy, &uw, &uh);
+                    { int x1 = gx + gw > ux + uw ? gx + gw : ux + uw, y1 = gy + gh > uy + uh ? gy + gh : uy + uh;
+                      if (gx < ux) ux = gx;
+                      if (gy < uy) uy = gy;
+                      uw = x1 - ux; uh = y1 - uy; }
+                    int strip[4][4] = {
+                        { ux, uy, uw, ny - uy },                                   // above the new rectangle
+                        { ux, ny + oh, uw, uy + uh - (ny + oh) },                  // below
+                        { ux, ny, nx - ux, oh },                                   // left
+                        { nx + ow, ny, ux + uw - (nx + ow), oh } };                // right
+                    for (int s = 0; s < 4; s++) {
+                        if (strip[s][2] <= 0 || strip[s][3] <= 0) continue;
+                        desktop_paint_rect_skip(drag_win, strip[s][0], strip[s][1], strip[s][2], strip[s][3]);
+                        winfx_shadow(drag_win, strip[s][0], strip[s][1], strip[s][2], strip[s][3], 0);
                     }
+                    // the blit carried the old corner squares (and what was behind them) along
+                    winfx_round_corners(drag_win, nx, ny, nx + ow, ny + oh);
+                    // Only the part of the old+new footprint that reaches the dock band can
+                    // have overwritten the overlay. Damaging the whole band on every drag
+                    // frame repainted ~160K pixels and the full dock for nothing.
+                    taskbar_damage(ux, uy, uw, uh);
                 }
             }
         }
@@ -3293,7 +3746,13 @@ void kernel_main(uint32_t mboot_phys) {
         // overlay never bleeds over a covering window, and that covering window
         // does NOT need a forced full repaint every frame (which tanked FPS when
         // a window sat over okai).
+        int fx_was_active = winfx_active();
         winfx_step();
+        if (fx_was_active) taskbar_damage(0, SCREEN_H - TASKBAR_H, SCREEN_W, TASKBAR_H);
+        if (settle_pending) {
+            settle_pending = 0;
+            desktop_paint_rect(settle_x, settle_y, settle_w, settle_h);
+        }
         PROF_BEGIN(PZ_WINDOWS);
         {
             int vis[MAX_WINDOWS], nv = 0;
@@ -3311,6 +3770,7 @@ void kernel_main(uint32_t mboot_phys) {
                 int id = vis[a];
                 struct window* w = window_get(id);
                 int painted = window_draw(id);
+                int touched = painted;
                 int ob = okai_find_by_win(id);
                 if (ob >= 0) {
                     // Clip okai's overlay to the part of its window NOT covered
@@ -3335,6 +3795,7 @@ void kernel_main(uint32_t mboot_phys) {
                         okai_ui_needs_paint(ob) ||
                         (tick_count - chrome_last_paint >= 120);
                     if (want) {
+                        touched = 1;
                         int rects[64][4], nr = 1;
                         rects[0][0] = w->x; rects[0][1] = w->y;
                         rects[0][2] = w->w; rects[0][3] = w->h;
@@ -3376,6 +3837,8 @@ void kernel_main(uint32_t mboot_phys) {
                         }
                     }
                 }
+                if (touched)
+                    taskbar_damage(w->x - 24, w->y - 24, w->w + 48, w->h + 48);
             }
         }
         PROF_END(PZ_WINDOWS);
@@ -3400,10 +3863,11 @@ void kernel_main(uint32_t mboot_phys) {
             prof_report();
             main_loops = 0; halted_cyc = 0; busy_t0 = now;
         }
-        // Taskbar (window buttons, FPS chip, clock): state-gated — taskbar.c
-        // re-renders its cached strip only when its signature changes (window
-        // set/focus/titles, hover, fps, clock minute) and blits it then.
-        // Drawn before the cursor so the sprite sits on top.
+        // Dock: the final overlay. It recomposites the scene under its band
+        // and paints the floating plate/clock only when its own state or that
+        // band changed. Windows can run behind it; the cursor is still topmost.
+        // Drag/resize repairs already damaged the dock band when their rectangles
+        // reached it; the overlay itself is unchanged otherwise.
         { PROF_BEGIN(PZ_TASKBAR); taskbar_update(fps); PROF_END(PZ_TASKBAR); }
 
         // The cursor is not drawn here: it lives on the framebuffer only and
@@ -3419,6 +3883,7 @@ void kernel_main(uint32_t mboot_phys) {
         if (gfxsum_pending) { gfxsum_pending = 0; gfxsum_report(); }
         static int cursor_live = 0;
         if (!cursor_live) { cursor_enable(); cursor_live = 1; }
+        cursor_reassert();
 
         // Idle: nothing composed, no mouse motion/buttons/wheel, no drag, no
         // fetch in flight, no browser work -> halt until the next interrupt
@@ -3439,9 +3904,10 @@ void kernel_main(uint32_t mboot_phys) {
         // half-millisecond steps (local APIC timer) instead of spinning; with nothing at all to do, sleep to the next tick.
         int net_wait = fetch_free_slots() != FETCH_MAX || ow_now == 2;
         int lx_soon = lapic_timer_available() && lx_timer_soon();
-        int timed_wait = ow_now == 3 || winfx_active() || lx_soon;
+        int tb_anim = taskbar_busy();
+        int timed_wait = ow_now == 3 || winfx_active() || lx_soon || tb_anim;
         if (!composed && !cursor_moved && !mb && !wheel && drag_win < 0 && resize_win < 0 &&
-            ow_now != 1 && !mplay_wants_cpu() && !lx_busy() && ((!net_wait && !timed_wait) || lapic_timer_available())) {
+            ow_now != 1 && !mplay_wants_cpu() && !lx_busy() && !tb_anim && ((!net_wait && !timed_wait) || lapic_timer_available())) {
             if (net_wait) lapic_timer_oneshot_us(500);
             else if (lx_soon) lapic_timer_oneshot_us(1000);
             else if (timed_wait) lapic_timer_oneshot_us(3000);

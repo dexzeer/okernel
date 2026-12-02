@@ -52,6 +52,9 @@ static struct {
     char pw[72];
     int pwlen, show, short_pw;
     int scroll;
+    int scroll_target;        // smooth-wheel goal (surface px)
+    uint32_t scroll_tick;     // tick of the last easing step
+    int scroll_anim;
     int hover;
     int starting, start_result;
     uint32_t sig, last_poll;
@@ -481,16 +484,44 @@ void wifigui_key(char c) {
 void wifigui_wheel(int notches) {
     if (G.win < 0) return;
     serial_printf("[wifigui] wheel %d\n", notches);
-    G.scroll += notches * 48;
-    if (G.scroll < 0) G.scroll = 0;
-    G.sig = 0;
-    refresh(1);
+    layout();
+    int maxs = G.content_h - G.listv.h;
+    if (maxs < 0) maxs = 0;
+    int target = (G.scroll_anim ? G.scroll_target : G.scroll) + notches * 48;
+    if (target < 0) target = 0;
+    if (target > maxs) target = maxs;
+    G.scroll_target = target;
+    if (target == G.scroll) { G.scroll_anim = 0; return; }
+    if (!G.scroll_anim) G.scroll_tick = tick_count;
+    G.scroll_anim = 1;
 }
 
 void wifigui_poll(void) {
     if (G.win < 0) return;
     struct window* w = window_get(G.win);
     if (!w || !w->visible) return;
+    // Smooth wheel: one easing step per 10 ms tick, a third of the remaining
+    // distance (at least one pixel).
+    if (G.scroll_anim) {
+        layout();
+        int maxs = G.content_h - G.listv.h;
+        if (maxs < 0) maxs = 0;
+        if (G.scroll_target > maxs) G.scroll_target = maxs;
+        if (G.scroll_target < 0) G.scroll_target = 0;
+        if ((int)(tick_count - G.scroll_tick) >= 1) {
+            G.scroll_tick = tick_count;
+            int dy = G.scroll_target - G.scroll;
+            if (!dy) G.scroll_anim = 0;
+            else {
+                int step = dy / 3;
+                if (!step) step = dy > 0 ? 1 : -1;
+                G.scroll += step;
+                if (G.scroll == G.scroll_target) G.scroll_anim = 0;
+                G.sig = 0;
+                refresh(1);
+            }
+        }
+    }
     if (G.starting && !G.start_result) {                                  // the "starting" picture has been shown: do the slow part now
         static int shown;
         if (!shown) { shown = 1; refresh(1); return; }

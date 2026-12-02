@@ -48,6 +48,48 @@ int main(void) {
     CHECK(i915_pte_phys(5, 0x12345001u, 0) == 0x12345000ull, "gen5 pte");
     CHECK(i915_pte_valid(9, 3) == 1 && i915_pte_valid(9, 2) == 0, "valid bit");
 
+    // the takeover health rule: a 1366x768 panel scanning the bootloader
+    // framebuffer at the backbuffer's stride; everything else refuses
+    struct i915_pipe pi = { 0, 1366, 768, 1366 * 4, 0xC0000000u, 6u << 26, 0x12345 << 12, 0x112345000ull, 1 };
+    CHECK(i915_pipe_healthy(&pi, 1366, 768, 0x112345000ull, 0xFFFFFFFFu) == 1, "GOP scanning the bootloader framebuffer: take over");
+    CHECK(i915_pipe_healthy(&pi, 1366, 768, 0, 0xFFFFFFFFu) == 1, "no bootloader framebuffer: stride match is enough");
+    CHECK(i915_pipe_healthy(&pi, 1366, 768, 0x998877000ull, 0xFFFFFFFFu) == 0, "plane scans a different buffer than GRUB gave us: refuse");
+    CHECK(i915_pipe_healthy(&pi, 1367, 768, 0x112345000ull, 0xFFFFFFFFu) == 0, "width mismatch: refuse");
+    CHECK(i915_pipe_healthy(&pi, 1366, 769, 0x112345000ull, 0xFFFFFFFFu) == 0, "height mismatch: refuse");
+    {
+        struct i915_pipe odd = pi;
+        odd.stride = 1376 * 4;                 // padded stride: not our backbuffer layout
+        CHECK(i915_pipe_healthy(&odd, 1366, 768, 0, 0xFFFFFFFFu) == 0, "stride mismatch with no fb: refuse");
+    }
+    {
+        struct i915_pipe bad = pi;
+        bad.surf_valid = 0;
+        CHECK(i915_pipe_healthy(&bad, 1366, 768, 0x112345000ull, 0xFFFFFFFFu) == 0, "surf GTT entry invalid: refuse");
+
+    // 2026-12-02 laptop: the fb is a page of the APERTURE (mboot address = BAR2 + k*4K) while the
+    // plane PTE targets the stolen page under it. The health check must match by aperture page index.
+    struct i915_pipe aper;
+    memset(&aper, 0, sizeof aper);
+    aper.pipe = 1; aper.w = 1366; aper.h = 768; aper.stride = 1366 * 4;
+    aper.surf = 0x00000000;                 // DSPSURF = PTE index 0
+    aper.surf_valid = 1; aper.surf_phys = 0x7CE00000ull;
+    CHECK(i915_pipe_healthy(&aper, 1366, 768, 0x90000000ull, 0) == 1, "fb = aperture page 0 and the plane scans PTE 0: take over (real laptop shape)");
+    CHECK(i915_pipe_healthy(&aper, 1366, 768, 0x90000000ull, 3) == 0, "plane scans PTE 0 but the fb is aperture page 3: refuse");
+    aper.stride = 5504;                     // the GOP pads 1366 to a 1376-pixel stride: takeover reprograms it
+    CHECK(i915_pipe_healthy(&aper, 1366, 768, 0x90000000ull, 0) == 1, "padded GOP stride does not block the takeover (stride gets reprogrammed)");
+    }
+
+    // `gpu flip` mode selector (exact words)
+    CHECK(i915_flip_mode("gop") == 0, "flip gop");
+    CHECK(i915_flip_mode("ram") == 1, "flip ram");
+    CHECK(i915_flip_mode("ram2") == 2, "flip ram2");
+    CHECK(i915_flip_mode("ram3") == 3, "flip ram3");
+    CHECK(i915_flip_mode("take") == 4, "flip take");
+    CHECK(i915_flip_mode("stolen") == -1 && i915_flip_mode("ram55") == -1,
+          "the blind/aliased variants are dropped");
+    CHECK(i915_flip_mode("ramplainx") == -1 && i915_flip_mode("go") == -1 && i915_flip_mode("") == -1,
+          "flip selector refuses prefixes and junk");
+
     printf(fails ? "FAILED %d\n" : "ALL OK\n", fails);
     return fails != 0;
 }

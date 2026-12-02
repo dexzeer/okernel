@@ -64,7 +64,8 @@ try:
     ring = im.getpixel((u[0] + u[2] // 2, u[1]))
     check("address focus ring", ok and near(ring, FX_FOCUS, 40), str(ring))
     n0 = vm.serial().count("parse: count=")
-    vm.type_string("http://example.com/\n")
+    # https: the Blackwall refuses plain HTTP to a host it saw speak TLS earlier
+    vm.type_string("https://example.com/\n")
     end = time.time() + 90
     while time.time() < end and vm.serial().count("parse: count=") <= n0:
         time.sleep(1)
@@ -120,8 +121,9 @@ try:
     wid = int(re.findall(r"\[win\] (\d+) minimized", vm.serial())[-1])
     tb = vm.taskbar_rect(wid)
     vm.anchor(1200, 1080 - 22)     # empty taskbar
+    # the dock's app button restores the minimized window (winfx restore anim)
     back = bool(tb) and vm.click_screen(tb[0] + tb[2] // 2, tb[1] + tb[3] // 2,
-                                        r"restored from taskbar")
+                                        r"\[winfx\] restore win=%d " % wid)
     time.sleep(2)
     im = shot(vm, "final")
     check("minimize + taskbar restore", mini and back)

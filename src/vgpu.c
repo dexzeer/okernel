@@ -48,6 +48,7 @@ struct dma {
     uint8_t scratch[1024]; struct display_info info;   // init-time commands
     struct hdr scratch_resp;
     struct cursor_cmd cur[CUR_SLOTS];
+    struct hdr cur_resp[CUR_SLOTS];   // device-writable response per cursor command (required)
 };
 
 static struct {
@@ -166,16 +167,24 @@ static void vgpu_present(const struct display_rect* rects, int n) {
 
 // Cursor commands go through the cursor queue without waiting for the device;
 // their buffers rotate through a small ring and are reaped lazily.
-static void cursor_cmd(uint32_t type, int x, int y, uint32_t res) {
-    struct cursor_cmd* c = &G.dma->cur[G.cur_next];
+static int cursor_cmd(uint32_t type, int x, int y, uint32_t res) {
+    int slot = G.cur_next;
+    struct cursor_cmd* c = &G.dma->cur[slot];
     memset(c, 0, sizeof *c);
     c->h.type = type; c->scanout = 0;
     c->x = (uint32_t)(x < 0 ? 0 : x); c->y = (uint32_t)(y < 0 ? 0 : y);
     c->id = res; c->hot_x = (uint32_t)G.cur_hot_x; c->hot_y = (uint32_t)G.cur_hot_y;
-    struct vq_seg sg = { phys_of(c), sizeof *c, 0 };
-    if (vq_add(&G.curq, &sg, 1) < 0) return;           // queue full: drop, the next move catches up
-    G.cur_next = (G.cur_next + 1) % CUR_SLOTS;
+    memset(&G.dma->cur_resp[slot], 0, sizeof(struct hdr));
+    // A control-queue style command: readable command + device-writable response.
+    struct vq_seg sg[2] = {
+        { phys_of(c), sizeof *c, 0 },
+        { phys_of(&G.dma->cur_resp[slot]), sizeof(struct hdr), 1 },
+    };
+    int head = vq_add(&G.curq, sg, 2);
+    if (head < 0) return -1;             // queue full: drop, the next move catches up
+    G.cur_next = (slot + 1) % CUR_SLOTS;
     vq_kick(&G.curq);
+    return head;
 }
 
 static void vgpu_cursor_move(int x, int y) {
@@ -213,7 +222,8 @@ static const struct display_ops ops = {
     "virtio-gpu", vgpu_present, vgpu_cursor_define, vgpu_cursor_move, vgpu_cursor_show,
 };
 
-const struct display_ops* vgpu_probe(uint32_t* backbuffer, int w, int h) {
+const struct display_ops* vgpu_probe(uint32_t* backbuffer, int w, int* h) {
+    int dh = h ? *h : 0;
     struct pci_loc loc;
     if (!pcix_find_id(VIRTIO_VENDOR, VIRTIO_GPU_DEV, 0, &loc)) return 0;
     serial_printf("[vgpu] virtio-gpu at %d:%d.%d\n", loc.bus, loc.dev, loc.fn);
@@ -228,7 +238,7 @@ const struct display_ops* vgpu_probe(uint32_t* backbuffer, int w, int h) {
     virtio_driver_ok(&G.dev);
     G.dma = (struct dma*)kcalloc(1, sizeof(struct dma));
     if (!G.dma) return 0;
-    G.bb = backbuffer; G.w = w; G.h = h;
+    G.bb = backbuffer; G.w = w; G.h = dh;
 
     // what the host shows (informational)
     {
@@ -236,22 +246,34 @@ const struct display_ops* vgpu_probe(uint32_t* backbuffer, int w, int h) {
         memset(q, 0, sizeof *q);
         q->type = CMD_GET_DISPLAY_INFO;
         memset(&G.dma->info, 0, sizeof G.dma->info);
-        if (ctl(q, sizeof *q, 0, 0, &G.dma->info, sizeof G.dma->info) == 0 && G.dma->info.h.type == RESP_OK_DISPLAY_INFO)
+        if (ctl(q, sizeof *q, 0, 0, &G.dma->info, sizeof G.dma->info) == 0 && G.dma->info.h.type == RESP_OK_DISPLAY_INFO) {
             serial_printf("[vgpu] scanout 0: %s %dx%d\n", G.dma->info.pm[0].enabled ? "enabled" : "disabled",
                           G.dma->info.pm[0].r.w, G.dma->info.pm[0].r.h);
+            // The host UI size is the GTK drawing area. Use its height (same
+            // width/stride as the backbuffer) so the desktop renders 1:1 in
+            // the window instead of QEMU stretching or pillarboxing it.
+            uint32_t iw = G.dma->info.pm[0].r.w, ih = G.dma->info.pm[0].r.h;
+            if (h && G.dma->info.pm[0].enabled && iw == (uint32_t)w &&
+                ih >= 480 && ih < (uint32_t)dh) {
+                serial_printf("[vgpu] using host window height %d (was %d)\n", (int)ih, dh);
+                dh = (int)ih;
+            }
+        }
     }
-    if (!create_resource(RES_SCREEN, FMT_B8G8R8X8, (uint32_t)w, (uint32_t)h) ||
-        !attach_backing(RES_SCREEN, backbuffer, (uint32_t)w * (uint32_t)h * 4)) {
+    G.h = dh;
+    if (!create_resource(RES_SCREEN, FMT_B8G8R8X8, (uint32_t)w, (uint32_t)dh) ||
+        !attach_backing(RES_SCREEN, backbuffer, (uint32_t)w * (uint32_t)dh * 4)) {
         virtio_fail(&G.dev);
         return 0;
     }
     struct set_scanout* so = (struct set_scanout*)G.dma->scratch;
     memset(so, 0, sizeof *so);
-    so->h.type = CMD_SET_SCANOUT; so->r.w = (uint32_t)w; so->r.h = (uint32_t)h; so->scanout = 0; so->id = RES_SCREEN;
+    so->h.type = CMD_SET_SCANOUT; so->r.w = (uint32_t)w; so->r.h = (uint32_t)dh; so->scanout = 0; so->id = RES_SCREEN;
     if (!ctl_ok(so, sizeof *so, 0, 0)) { virtio_fail(&G.dev); return 0; }
     G.ready = 1;
-    struct display_rect all = { 0, 0, w, h };
+    struct display_rect all = { 0, 0, w, dh };
     vgpu_present(&all, 1);
-    serial_printf("[vgpu] scanout 0 = %dx%d from the backbuffer, hardware cursor %s\n", w, h, "ready");
+    if (h) *h = dh;
+    serial_printf("[vgpu] scanout 0 = %dx%d from the backbuffer, hardware cursor %s\n", w, dh, "ready");
     return &ops;
 }

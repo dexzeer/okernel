@@ -80,7 +80,7 @@ int  wjs_event(struct wjs* js, int node, const char* type, int x, int y, int but
 // Scripts still loading/running (gates the load event / busy indicator).
 int  wjs_busy(struct wjs* js);
 // Navigation / scroll / focus requests from script.
-int  wjs_take_nav(struct wjs* js, char* url, int cap, int* replace);
+int  wjs_take_nav(struct wjs* js, char* url, int cap, int* replace, int* frame);   // frame: 0 self, 1 parent, 2 top
 int  wjs_take_scroll(struct wjs* js, int* y);
 int  wjs_take_focus(struct wjs* js, int* node);
 // Tab keeps a history count for history.length/back(); -1/+1 requests.
@@ -137,6 +137,7 @@ void wjs_set_siblings(struct wjs* js, int which, const struct wjs_sib* s, int n)
 // document, 1 = the top document.
 struct wjs_anc {
     char origin[160];
+    char url[512];
     int epoch;
     struct wdoc* doc;
 };

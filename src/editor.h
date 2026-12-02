@@ -9,7 +9,7 @@
 
 struct editor {
     int win_id;
-    char filename[32];
+    char filename[128];   // full VFS path: /k:folder:sub/file.txt
     char text[EDITOR_MAX_TEXT];
     int text_len;
     int cursor_pos;

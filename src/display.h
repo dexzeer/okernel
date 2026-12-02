@@ -25,7 +25,7 @@ struct display_ops {
 
 // Probe backends in order (virtio-gpu, i915); returns the first that works or
 // NULL (keep using the GRUB framebuffer). `backbuffer` is the 32bpp scene.
-const struct display_ops* vgpu_probe(uint32_t* backbuffer, int w, int h);
+const struct display_ops* vgpu_probe(uint32_t* backbuffer, int w, int* h);
 const struct display_ops* i915_probe(uint32_t* backbuffer, int w, int h);
 
 #endif

@@ -12,6 +12,7 @@
 #include <stdint.h>
 
 extern int needs_redraw;
+extern uint32_t tick_count;
 extern void desktop_paint_rect_pub(int x, int y, int w, int h);
 int window_rgb_is_light(uint32_t c); // defined below; used early by the blit path
 
@@ -107,7 +108,7 @@ static void window_apply_metrics(struct window* w) {
         for (int k = 0; k < CONTENT_CELLS_MAX; k++) cell_blank(w, k);
     }
     w->cursor_x = 0; w->cursor_y = 0;
-    w->scroll_off = 0; // resize reflows the grid — re-anchor at the live tail
+    w->scroll_off = 0; w->scroll_target = 0; w->scroll_anim = 0; // resize reflows the grid — re-anchor at the live tail
     w->dirty = 1; w->pr_valid = 0; w->pxd_valid = 0; needs_redraw = 1; // full repaint
 }
 
@@ -127,6 +128,7 @@ int window_create(const char* title, int x, int y, int w, int h) {
             windows[i].content_bg_rgb = WIN_BG_RGB;
             windows[i].dirty = 1; windows[i].pr_valid = 0; windows[i].pxd_valid = 0; windows[i].pix = 0; needs_redraw = 1; // full (slot reuse)
             sb_count[i] = 0; sb_next[i] = 0; windows[i].scroll_off = 0;
+            windows[i].scroll_target = 0; windows[i].scroll_anim = 0; windows[i].scroll_tick = 0;
             int j = 0;
             while (title[j] && j < 63) { windows[i].title[j] = title[j]; j++; }
             windows[i].title[j] = 0;
@@ -169,6 +171,7 @@ void window_destroy(int id) {
         desktop_paint_rect_pub(bx, by, bw, bh);
     }
     sb_count[id] = 0; sb_next[id] = 0; windows[id].scroll_off = 0;
+    windows[id].scroll_target = 0; windows[id].scroll_anim = 0; windows[id].scroll_tick = 0;
 }
 
 static int g_z_top = 0;   // monotonically increasing top of the z-stack
@@ -335,15 +338,16 @@ int window_check_maximize_click(int id, int mx, int my) {
 int window_is_maximized(int id) {
     if (id < 0 || id >= MAX_WINDOWS) return 0;
     struct window* w = &windows[id];
-    return w->x == 0 && w->y == 0 && w->w == SCREEN_W && w->h == SCREEN_H - TASKBAR_H;
+    return w->x == 0 && w->y == 0 && w->w == SCREEN_W && w->h == SCREEN_H;
 }
 
-// Maximize to the work area, or restore the remembered rect (a window that
-// opened maximized restores to a centered 3/4-size rect).
+// Maximize to the full screen (the dock is an overlay, so there is no bottom
+// work area), or restore the remembered rect (a window that opened maximized
+// restores to a centered 3/4-size rect).
 void window_toggle_maximize(int id) {
     if (id < 0 || id >= MAX_WINDOWS || !windows[id].visible) return;
     struct window* w = &windows[id];
-    int wa_h = SCREEN_H - TASKBAR_H;
+    int wa_h = SCREEN_H;
     int ox = w->x, oy = w->y, ow = w->w, oh = w->h;
     if (window_is_maximized(id)) {
         int nw = SCREEN_W * 3 / 4, nh = wa_h * 3 / 4;
@@ -643,7 +647,7 @@ void window_paint_region(int id, int rx, int ry, int rw, int rh) {
 
     // ---- Blinking cursor (skip if clip rect doesn't overlap; hidden while
     // scrolled back — it belongs to the live tail, not the history view) ----
-    if (w->focused && w->content && !w->scroll_off && !w->hide_cursor) {
+    if (w->focused && w->content && !w->pix && !w->scroll_off && !w->hide_cursor) {
         int scale = w->font_scale;
         int char_w = CONTENT_GW * scale, char_h = CONTENT_GH * scale;
         int bx = cx + w->cursor_x * char_w, by = cy + w->cursor_y * char_h;
@@ -737,7 +741,7 @@ int window_draw(int id) {
     struct window* w = &windows[id];
     if (!w->visible || w->minimized || winfx_hides(id)) return 0;
     int blink = window_blink_on();
-    int cursor_live = (w->focused && w->content && !w->hide_cursor);
+    int cursor_live = (w->focused && w->content && !w->pix && !w->hide_cursor);
     int blink_changed = (cursor_live && blink != w->last_cursor_visible);
     if (!w->dirty && !blink_changed) return 0;
     if (w->dirty && w->pix && w->pxd_valid) {
@@ -826,6 +830,8 @@ static void scroll_content(struct window* w) {
             sb_next[id] = (sb_next[id] + 1) % SB_ROWS;
             if (sb_count[id] < SB_ROWS) sb_count[id]++;
             w->scroll_off = 0; // new output → follow the tail again
+            w->scroll_target = 0;
+            w->scroll_anim = 0;
         }
         for (int row = 0; row < w->content_h - 1; row++) {
             for (int col = 0; col < w->content_w; col++) {
@@ -850,13 +856,32 @@ void window_scroll_view(int id, int notches) {
     if (id < 0 || id >= MAX_WINDOWS || notches == 0) return;
     struct window* w = &windows[id];
     if (!w->visible) return;
-    int off = w->scroll_off - notches * 3;
+    int off = (w->scroll_anim ? w->scroll_target : w->scroll_off) - notches * 3;
     if (off > sb_count[id]) off = sb_count[id];
     if (off < 0) off = 0;
-    if (off != w->scroll_off) {
-        w->scroll_off = off;
+    w->scroll_target = off;
+    serial_printf("[scr] win=%d off=%d hist=%d\n", id, off, sb_count[id]);
+    if (off == w->scroll_off) { w->scroll_anim = 0; return; }
+    if (!w->scroll_anim) w->scroll_tick = tick_count;
+    w->scroll_anim = 1;
+}
+
+// One easing step per 10 ms tick: a third of the remaining rows, at least one.
+void window_scroll_tick(void) {
+    for (int id = 0; id < MAX_WINDOWS; id++) {
+        struct window* w = &windows[id];
+        if (!w->visible || !w->scroll_anim) continue;
+        if ((int)(tick_count - w->scroll_tick) < 1) continue;
+        w->scroll_tick = tick_count;
+        if (w->scroll_target > sb_count[id]) w->scroll_target = sb_count[id];
+        if (w->scroll_target < 0) w->scroll_target = 0;
+        int dy = w->scroll_target - w->scroll_off;
+        if (!dy) { w->scroll_anim = 0; continue; }
+        int step = dy / 3;
+        if (!step) step = dy > 0 ? 1 : -1;
+        w->scroll_off += step;
+        if (w->scroll_off == w->scroll_target) w->scroll_anim = 0;
         w->dirty = 1; window_mark_all(w); needs_redraw = 1;
-        serial_printf("[scr] win=%d off=%d hist=%d\n", id, off, sb_count[id]);
     }
 }
 
@@ -993,7 +1018,7 @@ void window_clear(int id) {
             cell_blank(w, r * CONTENT_COLS_MAX + c);
     w->cursor_x = 0; w->cursor_y = 0; w->dirty = 1;
     window_mark_all(w);
-    sb_count[id] = 0; sb_next[id] = 0; w->scroll_off = 0; // wipe history too
+    sb_count[id] = 0; sb_next[id] = 0; w->scroll_off = 0; w->scroll_target = 0; w->scroll_anim = 0; // wipe history too
 }
 
 void window_set_text_color(int id, uint8_t fg, uint8_t bg) {
@@ -1085,7 +1110,7 @@ void window_term_move(int id, int row, int col) {
     if (row >= w->content_h) row = w->content_h - 1;
     if (col < 0) col = 0;
     if (col >= w->content_w) col = w->content_w - 1;
-    if (w->scroll_off) { w->scroll_off = 0; w->dirty = 0; window_mark_all(w); }   // new output: follow the tail again
+    if (w->scroll_off) { w->scroll_off = 0; w->scroll_target = 0; w->scroll_anim = 0; w->dirty = 0; window_mark_all(w); }   // new output: follow the tail again
     window_mark_cell(w, w->cursor_y, w->cursor_x);
     window_mark_cell(w, row, col);
     w->cursor_x = col;

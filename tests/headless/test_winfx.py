@@ -67,8 +67,12 @@ try:
     w, h, px = ppm(shot)
     check(px(WX + 400, WY + 300) != (0, 0, 0), "the window is gone after minimizing")
 
-    # restore from the taskbar
-    vm.click_screen(100, 1056, r"restored from taskbar")
+    # restore from the dock
+    tb = vm.taskbar_app_rect(0)
+    check(tb is not None, "terminal dock slot logged")
+    if tb:
+        vm.click_screen(tb[0] + tb[2] // 2, tb[1] + tb[3] // 2,
+                        r"[dock] click app=0")
     check(vm.wait_for(r"[winfx] restore win=0 frames=", timeout=10), "restoring ran an animation")
     time.sleep(0.5)
     vm.mon(f"screendump {shot}", 1.0)

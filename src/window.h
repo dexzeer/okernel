@@ -16,7 +16,7 @@ extern const uint32_t vga_to_rgb[16];
 // these track FONT_SCALE automatically
 #define WIN_TITLE_H (CHAR_H + 8)
 #define WIN_BORDER 2
-#define TASKBAR_H (CHAR_H + 12)
+#define TASKBAR_H 84   // app dock; see taskbar.c
 #define WIN_BTN_W 30
 #define WIN_BTN_H 30   // square chrome buttons (hit-test uses these too)
 #define MIN_WIN_W 120
@@ -92,6 +92,10 @@ struct window {
     // Maximize/restore: the rect to return to when un-maximizing.
     int has_restore, restore_x, restore_y, restore_w, restore_h;
     int is_popup;    // menus and tooltips of the Linux/Windows subsystem: no title bar, no opening animation
+    // Terminal scrollback smooth-wheel state (tail; never indexed by offset).
+    int scroll_target;   // goal for scroll_off (rows)
+    uint32_t scroll_tick; // tick of the last easing step
+    int scroll_anim;
 };
 
 void window_init(void);
@@ -147,7 +151,8 @@ void window_resize(int id, int w, int h);
 int window_check_resize_grip(int id, int mx, int my);
 void window_set_text_color(int id, uint8_t fg, uint8_t bg);
 void window_set_text_color_rgb(int id, uint32_t fg, uint32_t bg);
-void window_scroll_view(int id, int notches); // wheel scrollback (terminals; positive = down/tail)
+void window_scroll_view(int id, int notches);
+void window_scroll_tick(void);   // main loop: ease terminal scrollback toward its wheel target // wheel scrollback (terminals; positive = down/tail)
 void window_set_cursor(int id, int row, int col);
 // Terminal emulation (lx_tty.c): row and column ranges are clamped to the grid, `fg`/`bg` colour the cells that appear.
 char window_term_char(int id, int row, int col);                  // the character in a cell

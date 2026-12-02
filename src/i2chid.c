@@ -61,6 +61,7 @@ static struct {
     uint32_t garbage_tick;
     uint32_t garbage_run;              // consecutive input reads that were not a report
     uint32_t next_recover;             // tick before which no restart is attempted
+    uint32_t poll_start;               // tick before which polling is held off (let the mode switch settle)
     uint32_t recovers;                 // restarts so far
     int recover_logged;                // the first read after a restart is logged
 } T;
@@ -208,7 +209,7 @@ static void aml_bringup(void) {
         klog_set_scan_window(bar & 0xFFC00000u);
         crumb("touchpad: controller at %x", bar);
         klog_flush();
-        if (try_block(bar)) { T.state = 2; klog_set_scan_window(0); return; }
+        if (try_block(bar)) { T.state = 2; T.poll_start = tick_count + 30; klog_set_scan_window(0); return; }
         tlog("%s at %x: the touchpad did not answer", T.dev[d].ctrl, bar);
     }
     klog_set_scan_window(0);
@@ -264,7 +265,7 @@ static void scan_step(void) {
                 T.blk[T.nblk++] = phys;
                 tlog("  DesignWare I2C block at %x", phys);
                 crumb("touchpad: trying the I2C block at %x", phys);
-                if (try_block(phys)) { T.state = 2; S.cycles += rdtsc() - t0; scan_finish(); return; }   // found: the window stays on this block
+                if (try_block(phys)) { T.state = 2; T.poll_start = tick_count + 30; S.cycles += rdtsc() - t0; scan_finish(); return; }   // found: the window stays on this block
                 v = (volatile uint32_t*)paging_probe_window(S.w);                    // try_block re-pointed it at the same block
             }
             if ((S.pages & 7) == 0 && rdtsc() - t0 > SCAN_BUDGET) { S.p += 0x1000; S.cycles += rdtsc() - t0; paging_probe_window(0); return; }
@@ -340,7 +341,7 @@ static int try_block(uint32_t phys) {
 
 static void try_all_blocks(void) {
     for (int i = 0; i < T.nblk; i++) {
-        if (try_block(T.blk[i])) { T.state = 2; return; }
+        if (try_block(T.blk[i])) { T.state = 2; T.poll_start = tick_count + 30; return; }
     }
     if (T.state != 2) T.state = 3;
 }
@@ -390,6 +391,25 @@ static int bring_up_device(void) {
         else tlog("  bus in fast mode");
     }
     hidi2c_power(h, 1);                                            // a command write points the device back at its input register
+    {
+        // VERIFY the pointer actually moved: a plain read must answer a framed report now. The real
+        // SYNA3602 has been seen still answering the 475-byte report descriptor here (2026-12-02):
+        // every poll then reads descriptor bytes as garbage forever. Escalate while unframed.
+        uint8_t t0[HIDI2C_MAXREPORT];
+        int want0 = h->max_in < 32 ? h->max_in : 32;
+        for (int a = 0; a < 4; a++) {
+            int trc = h->bus.xfer(h->bus.ctx, h->addr, 0, 0, t0, want0);
+            if (trc != 0) { tlog("  verify read rc %d", trc); break; }
+            int l0 = t0[0] | (t0[1] << 8);
+            if (l0 >= 3 && l0 <= h->max_in) break;                 // framed: the pointer is on the input register
+            if (a == 0) hexline("  first read is not a report:", t0, 16);
+            if (a == 1) { hidi2c_reset(h); hidi2c_power(h, 1); }
+            if (a == 2) {
+                hidi2c_reset(h); hidi2c_power(h, 1);
+                if (T.mode_len) hidi2c_set_feature(h, T.mode_ids ? T.mode_rep[0] : 0, T.mode_rep + (T.mode_ids ? 1 : 0), T.mode_len - (T.mode_ids ? 1 : 0));
+            }
+        }
+    }
     T.fails = 0;
     tlog("  touchpad running");
     return 1;
@@ -596,6 +616,7 @@ void i2chid_poll(void) {
     if (T.state != 2 || T.paused) return;
     uint32_t t = tick_count;
     if (t == T.last_tick) return;
+    if (t < T.poll_start) return;                       // the device was just (re)brought up: give the mode switch time to settle
     T.last_tick = t;
     static uint8_t buf[HIDI2C_MAXREPORT];
     int lvl = 1;
@@ -613,10 +634,26 @@ void i2chid_poll(void) {
     if (n == -5) {                                                 // a burst of non-reports (not stray ones minutes apart) restarts the device
         if (t - T.garbage_tick > 300) T.garbage_run = 0;
         T.garbage_tick = t;
-        if (++T.garbage_run >= 30 && t >= T.next_recover) recover_device(t);
+        if (++T.garbage_run >= 30 && t >= T.next_recover) {
+            if (T.recovers >= 6) {                                  // resets keep getting ACKed yet the stream stays garbage:
+                // one-shot probe: what does the device answer to a fresh HID-descriptor read right now?
+                // (the real SYNA3602 re-answers its descriptor in wedged states — the answer names the state)
+                uint8_t p[40];
+                uint8_t w[2] = { (uint8_t)T.h.rdesc_reg, (uint8_t)(T.h.rdesc_reg >> 8) };
+                int pr = T.h.bus.xfer(T.h.bus.ctx, T.h.addr, w, 2, p, 27);
+                tlog("descriptor probe: rc %d", pr);
+                if (pr == 0) hexline("  probe:", p, 27);
+                tlog("restarts are not clearing it: full bring-up again"); // redo the whole bring-up (it aligned the device once)
+                T.recovers = 0; T.next_recover = t + 100;
+                T.state = 5;
+                return;
+            }
+            recover_device(t);
+        }
     } else if (n > 0) {
         T.garbage_run = 0;
         if (T.recover_logged) { tlog("reports are coming after restart %u", T.recovers); T.recover_logged = 0; }
+        T.recovers = 0;
     }
     if (n > 0) {
         T.reports++;

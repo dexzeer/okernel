@@ -265,6 +265,19 @@ class OkVM:
                 return tuple(int(v) for v in m.groups())
         return None
 
+    def taskbar_app_rect(self, app):
+        """Latest dock slot rect (x, y, w, h) for app index app (0 terminal,
+        1 browser, 2 files), from taskbar.c's
+        [taskbar] app=N name=... x,y,w,h lines. None if never logged."""
+        pat = re.compile(r"\[taskbar\] app=%d name=\S+ (\d+),(\d+),(\d+),(\d+)" % app)
+        for line in reversed(self.serial().splitlines()):
+            if "[taskbar] layout " in line:
+                break                      # older layout: not current
+            m = pat.search(line)
+            if m:
+                return tuple(int(v) for v in m.groups())
+        return None
+
     def ui_center(self, name, timeout=20):
         """Center of chrome element `name` (waits for its geometry line)."""
         end = time.time() + timeout

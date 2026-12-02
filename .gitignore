@@ -18,6 +18,9 @@ isodir/
 # Editor
 *.swp
 *~
+
+# Laptop stick logs pulled from the boot stick (diagnostic, not repo material)
+sticklog*/
 .vscode/
 
 # ai shit
@@ -61,3 +64,4 @@ build-disk/
 kanarchy-disk.img
 
 YOUTUBE_ATTEMPT_NOTES.md
+to-do.txt

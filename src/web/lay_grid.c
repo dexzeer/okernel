@@ -516,7 +516,6 @@ static int grid_place(struct wlayout* L, int bi, struct gstate* g, int32_t conte
         }
     }
     while (g->nrows < used_rows && g->nrows < MAXTRACK) g->rows[g->nrows++] = autor;
-    fprintf(stderr, "[place] ncols=%d nrows=%d nitems=%d first=%d\n", g->ncols, g->nrows, g->nitems, gb->first);
     return g->ncols;
 }
 
@@ -543,8 +542,6 @@ static void stretch_cols(struct wlayout* L, struct gstate* g, int32_t content_w,
         if (g->cols[i].maxk == TK_AUTO) nauto++;
     }
     int32_t free = content_w - sum - gapc * W_MAX(nnc - 1, 0);
-    fprintf(stderr, "[stretch] cw=%d gap=%d nnc=%d nauto=%d sum=%d free=%d\n", content_w, gapc, nnc, nauto, sum, free);
-    fprintf(stderr, "[stretch] cw=%d gap=%d nnc=%d nauto=%d sum=%d free=%d\n", content_w, gapc, nnc, nauto, sum, free);
     if (free <= 0 || !nauto) return;
     int32_t each = free / nauto, rem = free - each * nauto;
     for (int i = 0; i < nc; i++) if (g->cols[i].maxk == TK_AUTO && !g->coll_c[i]) g->cols[i].size += each;

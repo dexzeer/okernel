@@ -9,6 +9,7 @@ int textview_open(const char* title, const char* text, uint32_t len);   // windo
 int textview_owns(int win);
 void textview_key(int win, char c);
 void textview_wheel(int win, int notches);
+void textview_tick(void);                                                // main loop: smooth-wheel easing
 void textview_close(int win);
 void textview_redraw_if_resized(void);                                  // main loop: rewrap after a resize
 

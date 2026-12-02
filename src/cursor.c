@@ -27,6 +27,8 @@
 #include "serial.h"
 #include <stdint.h>
 
+extern uint32_t tick_count;
+
 // ---- driver state -------------------------------------------------------------
 
 static volatile int mouse_x, mouse_y;
@@ -49,6 +51,7 @@ static uint8_t spr_alpha[SPR_W * SPR_H];
 static int spr_x0, spr_x1, spr_y0, spr_y1;   // tight bounds of alpha > 0
 
 static volatile int cur_on;                  // sprite live on the framebuffer (or hardware cursor shown)
+static int cur_hidden;                        // a client asked for no pointer
 static const struct display_ops* hw;          // display backend with a hardware cursor, else NULL
 static int hw_cursor;                         // that cursor is defined and shown
 static int cur_x = -1000, cur_y = -1000;     // sprite top-left currently drawn
@@ -251,6 +254,31 @@ void cursor_enable(void) {
     irq_restore(f);
 }
 
+// QEMU's host display can forget the guest cursor when the window goes
+// fullscreen or the mouse is grabbed (Ctrl+Alt+F / Ctrl+Alt+G): the device
+// keeps scanning out the scene but no longer has a cursor image. Re-assert
+// the hardware cursor once a second while it should be visible. The image is
+// only 64x64, and that also retries a cursor define that failed before the GPU
+// was ready.
+void cursor_reassert(void) {
+    if (!hw || cur_hidden) return;
+    static uint32_t last;
+    if ((int32_t)(tick_count - last) < 100) return;
+    last = tick_count;
+    uint32_t f = irq_save();
+    // Re-transfer the image as well as re-showing it: a host display that
+    // went fullscreen can drop both the cursor resource and its visibility,
+    // and QEMU may cache the old "defined" state. 64x64 transfer once a
+    // second is cheap next to a scene flush.
+    if (hw_cursor_init()) {
+        hw_cursor = 1;
+        cur_on = 1;
+        hw->cursor_show(1);
+        hw->cursor_move(mouse_x, mouse_y);
+    }
+    irq_restore(f);
+}
+
 // ---- PS/2 driver ----------------------------------------------------------------
 
 static void mouse_process_packet(void) {
@@ -335,10 +363,9 @@ void mouse_warp(int x, int y) {
 
 // Takes the sprite off the screen while a program asks for no pointer over its window.
 void cursor_hide(int hide) {
-    static int hidden;
     uint32_t f = irq_save();
-    if (hide != hidden) {
-        hidden = hide;
+    if (hide != cur_hidden) {
+        cur_hidden = hide;
         if (hw_cursor) hw->cursor_show(!hide);
         else if (hide && cur_on) { fb_restore(cur_x + spr_x0, cur_y + spr_y0, spr_x1 - spr_x0, spr_y1 - spr_y0); cur_on = 0; }
         else if (!hide && !cur_on) { cur_on = 1; cur_x = mouse_x - HOT_X; cur_y = mouse_y - HOT_Y; fb_draw(cur_x, cur_y, 0, SCREEN_H); }

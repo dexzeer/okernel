@@ -325,8 +325,9 @@ again:
             js_runs++;
             if (getenv("WB_TRACE") && now_ms() - tr > 50) printf("[trace] wjs_run %.0fms flags=%x\n", now_ms() - tr, f);
             char nav[2048];
-            int rep;
-            if (wjs_take_nav(js, nav, sizeof nav, &rep)) {
+            int rep, nav_frame;
+            (void)nav_frame;
+            if (wjs_take_nav(js, nav, sizeof nav, &rep, &nav_frame)) {
                 if (!quiet) printf("[wb] script navigation -> %s\n", nav);
                 if (follow > 0 && nav[0] != '#') { snprintf(next_url, sizeof next_url, "%s", nav); break; }
             }

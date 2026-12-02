@@ -21,6 +21,7 @@ void* paging_map(phys_t phys_addr);
 
 // Uncached mapping of `len` bytes of device registers, contiguous in virtual memory. 0 when the pool is exhausted.
 void* paging_map_mmio(phys_t phys_addr, uint64_t len);
+void* paging_map_wc(phys_t phys_addr, uint64_t len);
 void* paging_probe_window(phys_t phys4mb);   // scratch 4MB uncached window for scans; 0 unmaps
 
 // Low 0-1M DMA/VGA window: identity supervisor, virt == phys

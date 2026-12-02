@@ -292,6 +292,8 @@ static int32_t pct_height_basis(struct wlayout* L, int bi) {
     return -1;
 }
 
+static int32_t img_attr_px(struct wlayout* L, int node, int atom);
+
 // definite aspect ratio of a replaced box (w/h * 1000): CSS aspect-ratio,
 // intrinsic w/h, or the loaded SVG image ratio
 int32_t lay_replaced_ratio(struct wlayout* L, int bi) {
@@ -306,7 +308,25 @@ int32_t lay_replaced_ratio(struct wlayout* L, int bi) {
         }
     }
     if (b->iw > 0 && b->ih > 0) return w_muldiv(b->iw, 1000, b->ih);
+    if (b->rk == RK_IMG && b->node >= 0) {
+        int32_t aw = img_attr_px(L, b->node, A_width), ah = img_attr_px(L, b->node, A_height);
+        if (aw > 0 && ah > 0) return w_muldiv(aw, 1000, ah);
+    }
     return 0;
+}
+
+// A replaced element's HTML width/height attributes are its last-resort intrinsic ratio: the
+// decoded size exists only once the image has loaded, and a CSS `height:auto` on an unloaded
+// <img> would otherwise collapse it to 0. Lazy images need a non-zero box to be woken, so the
+// ratio keeps the placeholder the size the browser would reserve (Wikipedia's infobox image).
+static int32_t img_attr_px(struct wlayout* L, int node, int atom) {
+    int vl;
+    const char* v = wdom_attr(L->d, node, atom, &vl);
+    if (!v || vl <= 0) return 0;
+    int i = 0, n = 0;
+    while (i < vl && (v[i] == ' ' || v[i] == '\t')) i++;
+    while (i < vl && v[i] >= '0' && v[i] <= '9' && n < 100000) n = n * 10 + (v[i++] - '0');
+    return n > 0 ? PX(n) : 0;
 }
 
 static void replaced_size(struct wlayout* L, int bi, int32_t cbw, int32_t* cw, int32_t* ch) {
@@ -434,6 +454,10 @@ static void replaced_size(struct wlayout* L, int bi, int32_t cbw, int32_t* cw, i
     }
     (void)fm;
     if (s->aspect_ratio > 0) ratio = s->aspect_ratio;
+    if (!ratio && b->rk == RK_IMG && b->node >= 0) {
+        int32_t aw = img_attr_px(L, b->node, A_width), ah = img_attr_px(L, b->node, A_height);
+        if (aw > 0 && ah > 0) ratio = w_muldiv(aw, 1000, ah);
+    }
     // CSS sizes
     int32_t box_extra_w = b->p[1] + b->p[3] + b->b[1] + b->b[3];
     int32_t box_extra_h = b->p[0] + b->p[2] + b->b[0] + b->b[2];
@@ -1843,6 +1867,7 @@ struct wlayout* wlay_run(struct wdom* d, struct wstyleset* ss, int vw, int vh,
             L->canvas_bg = 0xFF000000 | ws_blend(0xFFFFFF, L->canvas_bg, L->canvas_bg >> 24);
         }
     }
+    L->dl_text_base = L->text.len;   // later re-emits (value changes) keep the layout text and drop only their own appends
     lay_emit(L);
     return L;
 }

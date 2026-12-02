@@ -8,6 +8,7 @@
 // value used before graphics_init and the mode the wallpaper is authored for.
 extern int gfx_w, gfx_h;
 const char* graphics_display_name(void);     // active display backend ("GRUB framebuffer", "virtio-gpu", ...)
+int graphics_display_poll(void);             // late i915 adoption from the main loop (Cherry Trail wake)
 #define SCREEN_W gfx_w
 #define SCREEN_H gfx_h
 #define SCREEN_W_MAX 4096     // largest mode accepted (static tables use these)
@@ -161,6 +162,18 @@ void graphics_flush(void);
 // Raw framebuffer access for the cursor compositor (cursor.c).
 uint8_t* graphics_fb_base(void);
 int graphics_fb_pitch(void);
+
+// The 5504-strided scanout buffer for the i915 plane (2026-12-02: the panel's
+// ACTIVE stride is hard-latched at 5504 by the GOP — plane enable, regs while
+// disabled and a full pipe toggle all failed to move it — so the desktop's own
+// scanout memory is allocated at the panel's stride and fed by the normal
+// flush path instead). Page-aligned like the backbuffer, with the pad bytes
+// and the 64-page over-fetch tail blacked once. `graphics_scanout_use` points
+// the flush/cursor path at it (1) or back at the bootloader's framebuffer (0).
+int graphics_scanout_alloc(void);
+uint32_t* graphics_scanout_base(void);
+uint64_t graphics_scanout_phys(void);
+void graphics_scanout_use(int on);
 
 // Draw a scaled bitmap (for icons)
 void graphics_draw_bitmap(int x, int y, const uint8_t* bitmap, int bmp_w, int bmp_h, uint32_t fg, uint32_t bg, int scale);

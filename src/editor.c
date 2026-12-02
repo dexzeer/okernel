@@ -73,7 +73,7 @@ int editor_open(const char* filename) {
 
     // Copy filename
     int fi = 0;
-    while (filename[fi] && fi < 31) {
+    while (filename[fi] && fi < (int)sizeof editors[ed].filename - 1) {
         editors[ed].filename[fi] = filename[fi];
         fi++;
     }
@@ -112,11 +112,16 @@ int editor_open(const char* filename) {
         }
     }
 
-    // Create window
-    int win_w = 480;
-    int win_h = 360;
-    int x = 40 + (ed % 3) * 30;
-    int y = 40 + (ed % 3) * 25;
+    // Create window. Desktop screens are large: the old 480x360 text-mode
+    // size clipped ordinary files (about 39 columns). A comfortable reading
+    // size centred over the desktop, cascaded for a second editor.
+    int win_w = 760, win_h = 560;
+    if (win_w > SCREEN_W - 60) win_w = SCREEN_W - 60;
+    if (win_h > SCREEN_H - TASKBAR_H - 80) win_h = SCREEN_H - TASKBAR_H - 80;
+    int x = (SCREEN_W - win_w) / 2 + (ed % 3) * 28 - 28;
+    int y = (SCREEN_H - TASKBAR_H - win_h) / 2 + (ed % 3) * 24 - 24;
+    if (x < 12) x = 12;
+    if (y < 12) y = 12;
 
     int win = window_create(filename, x, y, win_w, win_h);
     if (win < 0) return -1;

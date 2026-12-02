@@ -111,7 +111,8 @@ try:
 finally:
     log = vm.serial()
     vm.kill()
-    bad = [l for l in log.splitlines() if "EXCEPTION" in l.upper() or "PAGE FAULT" in l.upper() or "kmalloc FAIL" in l]
+    # [ablk]'s load summary says "... exceptions ..." (filter exceptions), not a CPU fault
+    bad = [l for l in log.splitlines() if not l.startswith("[ablk]") and ("EXCEPTION" in l.upper() or "PAGE FAULT" in l.upper() or "kmalloc FAIL" in l)]
     check(not bad, "no faults in the kernel log %s" % bad[:3])
 print("WIFIGUI PASS" if not fails else "WIFIGUI FAIL (%d)" % fails)
 sys.exit(1 if fails else 0)

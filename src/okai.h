@@ -109,6 +109,13 @@ struct okai_tab {
     uint32_t js_ms_spent; // frame realms: cumulative cpu ms (the widget frame parks past 2 s)
     int pending_keypress; // focused node + 1 waiting to fire keypress(Enter) when the realm frees (0 = none)
     unsigned char captcha_kind;   // CAP_* : which widget the page loaded (from the loader script sub-fetch)
+    // Smooth wheel/key scrolling: scroll_y eases toward scroll_target over a
+    // short wall-clock window, so a notch glides instead of jumping. Any
+    // direct scroll (JS, scrollbar, navigation) cancels it.
+    int scroll_target;
+    int scroll_anim;
+    int scroll_start;           // where the current glide began
+    uint32_t scroll_start_tick; // tick the glide began (10 ms animation clock)
 };
 
 // captcha kinds (okai.c sub-request detection; verdict.c asks the bridge per kind)
@@ -167,6 +174,7 @@ int okai_is_animating(int id);
 void okai_note_flush(void);              // the desktop loop flushed the framebuffer: a video frame painted since the last flush reached the screen
 void okai_vidfps_set(int on);             // the frame-rate counter on video corners (shell `vidfps`)
 int okai_vidfps_get(void);
+void okai_set_color_scheme(int dark);     // shell `scheme dark|light`: restyles every open page
 int okai_wants_cpu(void);   // 1 = CPU work (render pending, animation, script or media due), 2 = only waiting for the network, 0 = idle
 // Hover target / loading spinner changed since the chrome was last drawn.
 int okai_ui_needs_paint(int id);

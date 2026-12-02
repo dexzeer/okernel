@@ -181,7 +181,7 @@ static int res_add(struct wdoc* d, const char* url, int kind, int32_t order, con
     if (kind == RES_CSS && cur_link_el >= 0) {
         int cl;
         const char* cs = wdom_attr(d->d, cur_link_el, A_charset, &cl);
-        if (cs && cl > 0 && cl < 31) { memcpy(r->charset, cs, cl); if (getenv("WCSSDBG")) fprintf(stderr, "[css-enc] %s\n", r->charset); }
+        if (cs && cl > 0 && cl < 31) memcpy(r->charset, cs, cl);
     }
     int n = (int)strlen(url);
     r->url = (char*)w_malloc(n + 1);
@@ -1783,7 +1783,6 @@ void wdoc_docstat(struct wdoc* d) {
             elems++;
             if (d->L && wlay_node_rect(d->L, el, &rx, &ry, &rw, &rh)) {
                 with_rect++;
-                int t = d->d->n[el].tag;
                 if (wdom_is(d->d, el, T_iframe)) {
                     iframes++;
                     w_log("[docstat] iframe el=%d rect=%d,%d %dx%d\n", el, (int)(rx >> 6), (int)(ry >> 6), (int)(rw >> 6), (int)(rh >> 6));
