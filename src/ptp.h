@@ -22,6 +22,8 @@ struct ptp {
     uint32_t t_start, t_frame;
     int remx, remy, scroll_acc;
     int pend, pend_stage;          // tap click pending: bit0 left, bit1 right; stage 1 = press, 2 = release
+    uint32_t t_tap;                // when the last tap was armed: the finger bounces at lift (down-up-down) and
+                                   // read as two taps — one physical tap must not click twice
 };
 
 struct ptp_out {

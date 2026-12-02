@@ -317,9 +317,11 @@ static struct {
     int cur_entry;            // first GTT entry of the cursor image, -1
     uint32_t* cur_img;        // 64x64 ARGB
     int cur_hot_x, cur_hot_y;
+    int cur_cal_x, cur_cal_y; // CURPOS offset dial-in (`gpu cursor cal`, see i915_cursor_move)
+                              // measured on the real panel 2026-12-02: -35,-2 puts the tip on the pointer
     int cur_ok, cur_shown;
     struct display_ops ops;
-} D;
+} D = { .cur_cal_x = -35, .cur_cal_y = -2 };
 
 static void i915_present(const struct display_rect* r, int n) {
     (void)r; (void)n;         // the plane scans our pages live: nothing to push
@@ -327,20 +329,28 @@ static void i915_present(const struct display_rect* r, int n) {
 
 static void i915_cursor_move(int x, int y) {
     if (!D.cur_ok || !D.cur_shown) return;
-    int px = x - D.cur_hot_x, py = y - D.cur_hot_y;
     // CURPOS: x magnitude in bits 14:0 with the sign at bit 15, y magnitude in
     // bits 30:16 with the sign at bit 31 (a signed half slides the sprite off
-    // that edge; the magnitude is clamped to the 11-bit field)
+    // that edge; the magnitude is clamped to the field). The hot-spot anchor
+    // convention of this silicon was MEASURED on the panel, not read from the
+    // spec: the raw pointer position needed CURPOS = pointer - 35,-2 to put
+    // the sprite's tip on the pointer (probably the plane centers the 64x64
+    // image on the register value). Dialled in live with `gpu cursor cal`,
+    // default baked below.
+    x += D.cur_cal_x;
+    y += D.cur_cal_y;
     uint32_t pos = 0;
-    if (px < 0) { pos |= 0x8000u; px = 0; }
-    if (py < 0) { pos |= 0x80000000u; py = 0; }
-    pos |= ((uint32_t)px & 0x7FFu) | (((uint32_t)py & 0x7FFu) << 16);
+    if (x < 0) { pos |= 0x8000u; x = 0; }
+    if (y < 0) { pos |= 0x80000000u; y = 0; }
+    pos |= ((uint32_t)x & 0x7FFu) | (((uint32_t)y & 0x7FFu) << 16);
     wr(D.curbase + 0x08, pos);
 }
 
 static void i915_cursor_show(int on) {
     if (!D.cur_ok) return;
+    if (D.cur_shown == on) return;         // no change: no write, no log spam
     D.cur_shown = on;
+    serial_printf("[i915] cursor %s\n", on ? "shown" : "hidden");   // hide/show transitions matter for click offsets
     uint32_t c = rd(D.curbase);
     if (c == 0xFFFFFFFFu) return;
     if (on) wr(D.curbase, (c & ~CUR_MODE_MASK) | CUR_MODE_64_ARGB);   // non-zero mode = enabled
@@ -352,10 +362,11 @@ static int i915_cursor_define(const uint32_t* argb, int w, int h, int hot_x, int
     if (!D.cur_img) {
         D.cur_img = (uint32_t*)kmalloc(64 * 64 * sizeof(uint32_t));   // 64x64x4 = 4 pages, contiguous (heap < 3 GB)
         if (!D.cur_img) return -1;
-        // past BOTH the fb's own run (0..npages-1) and the flip's run
-        // (npages..2*npages-1): entries 1.. would re-point visible fb pages
+        // past the fb's own run (0..npages-1), the flip's run (npages..2*npages-1)
+        // AND the over-fetch band blacked above (2*npages..2*npages+63): entries 1..
+        // would re-point visible fb pages
         uint32_t np = ((uint32_t)gfx_w * (uint32_t)gfx_h * 4u + 4095u) / 4096u;
-        int e = i915_gtt_free_run(4, (int)(2 * np));   // never overlap the scanout's own entries
+        int e = i915_gtt_free_run(4, (int)(2 * np + 64));   // never overlap the scanout's own entries
         if (e < 0) { kfree(D.cur_img); D.cur_img = 0; serial_puts("[i915] no free GTT entries for the cursor\n"); return -1; }
         D.cur_entry = e;
         uint64_t phys = V2P((uintptr_t)D.cur_img);
@@ -695,13 +706,13 @@ int i915_flip_apply(int mode, void (*out)(const char*, void*), void* ud) {
                 if (graphics_scanout_alloc() != 0) { out("flip: no memory for the scanout buffer", ud); return -1; }
                 phys = graphics_scanout_phys();
                 if (!phys) { out("flip: scanout buffer has no physical address", ud); return -1; }
-                line(out, ud, "flip: scanout buffer phys %llx (%u-strided, register left alone)",
-                     (unsigned long long)phys, pi.stride);
+                line(out, ud, "flip: scanout buffer phys %x%08x (register left alone)",
+                     (uint32_t)(phys >> 32), (uint32_t)phys);
             } else {
                 uint32_t* bb = graphics_get_buffer();
                 if (!bb) { out("flip: no backbuffer", ud); return -1; }
                 phys = V2P((uintptr_t)bb);
-                line(out, ud, "flip: backbuffer phys %llx", (unsigned long long)phys);
+                line(out, ud, "flip: backbuffer phys %x%08x", (uint32_t)(phys >> 32), (uint32_t)phys);
             }
         }
         if (!saved || saved_n < npages * 2) {
@@ -715,9 +726,19 @@ int i915_flip_apply(int mode, void (*out)(const char*, void*), void* ud) {
             if (esz == 8) saved[k * 2 + 1] = rd(gtt + (e + k) * esz + 4);
         }
         for (uint32_t k = 0; k < npages; k++) i915_pte_write((int)(e + k), phys + (uint64_t)k * 4096);
+        if (mode == 4) {
+            // The panel over-fetches past the last painted row (the GOP-path
+            // white line): through the aperture that hit blacked stolen pages,
+            // but here the entries right after the run are the CURSOR IMAGE's —
+            // the panel read its ARGB bytes as a scanline ("a line of static at
+            // the bottom"). Point the whole over-fetch band at the scanout's own
+            // blacked tail pages, and start the cursor's entries past it.
+            for (uint32_t k = 0; k < 64; k++)
+                i915_pte_write((int)(e + npages + k), phys + (uint64_t)(npages + k) * 4096);
+        }
         (void)rd(gtt + e * esz);                           // post the GTT writes
         devlog('r', "i915 flip %s: PTE run %u..%u -> phys %llx", name, e, e + npages - 1, (unsigned long long)phys);
-        line(out, ud, "flip %s: GTT %u..%u -> phys %llx", name, e, e + npages - 1, (unsigned long long)phys);
+        line(out, ud, "flip %s: GTT %u..%u -> phys %x%08x", name, e, e + npages - 1, (uint32_t)(phys >> 32), (uint32_t)phys);
         klog_flush();
         if (mode >= 1) {
             // the panel over-fetches one row past the painted area into the
@@ -882,6 +903,19 @@ void i915_cursor_off(void) {
     uint32_t c = rd(D.curbase);
     if (c != 0xFFFFFFFFu) wr(D.curbase, c & ~CUR_MODE_MASK);   // mode 0 = disabled on CHV
     D.cur_ok = 0;
+}
+
+// Live CURPOS calibration (`gpu cursor cal <dx> <dy>`): the panel renders the
+// sprite's hot-spot anchor at CURPOS and the convention was dialled in on the
+// real panel rather than guessed from the spec. Re-applies immediately.
+void i915_cursor_cal(int dx, int dy) {
+    D.cur_cal_x = dx;
+    D.cur_cal_y = dy;
+    if (D.cur_ok && D.cur_shown) {
+        extern int mouse_get_x(void);
+        extern int mouse_get_y(void);
+        i915_cursor_move(mouse_get_x(), mouse_get_y());
+    }
 }
 
 int i915_report(void (*out)(const char*, void*), void* ud) {

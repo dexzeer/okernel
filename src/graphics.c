@@ -25,11 +25,19 @@ static const uint32_t vga_palette[256] = {
 // Active display backend (virtio-gpu / Intel GPU) or NULL = the GRUB framebuffer.
 static const struct display_ops* disp = 0;
 
-const char* graphics_display_name(void) { return disp ? disp->name : "GRUB framebuffer"; }
-
 // Framebuffer and backbuffer
 static uint8_t* framebuffer = 0;
 static uint32_t fb_pitch = 0;
+// The i915 scanout takeover (see graphics_scanout_alloc below)
+static uint32_t* scanbuf = 0;                 // 0 = not allocated
+static uint8_t* scanbuf_gop_fb = 0;           // the bootloader framebuffer, saved while the scanout is in use
+static uint64_t scanbuf_phys = 0;             // V2P of the page-aligned allocation (NOT of the WC alias!)
+
+const char* graphics_display_name(void) {
+    if (disp) return disp->name;
+    if (scanbuf && framebuffer == (uint8_t*)scanbuf) return "i915";   // the takeover: the GPU scans our buffer
+    return "GRUB framebuffer";
+}
 static uint32_t* backbuffer = 0;
 
 // Damage tracking. Per row, the dirty span [dx0, dx1) (clean when dx0 >= dx1:
@@ -1119,9 +1127,6 @@ int graphics_fb_pitch(void) { return (int)fb_pitch; }
 // own is allocated at the panel's stride and fed by the normal flush path: same
 // fb_present copy, same cursor blend, same pitch — just our memory instead of the
 // bootloader's. `flip gop` points back at the bootloader's framebuffer.
-static uint32_t* scanbuf = 0;                 // 0 = not allocated
-static uint8_t* scanbuf_gop_fb = 0;           // the bootloader framebuffer, saved while the scanout is in use
-static uint64_t scanbuf_phys = 0;             // V2P of the page-aligned allocation (NOT of the WC alias!)
 
 int graphics_scanout_alloc(void) {
     if (scanbuf) return 0;

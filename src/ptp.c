@@ -44,9 +44,16 @@ static void frame(struct ptp* p, uint32_t now, const struct hid_contact* c, int 
     if (nt == 0) {
         if (p->touching) {                                           // lifted: was it a tap?
             int small = p->travel < p->xrange / 40;
-            if (small && !button && now - p->t_start < 300 && p->max_f <= 2) {
+            // The finger's contact bounces at lift (down-up-down within a few
+            // reports): without a debounce one physical tap armed TWO
+            // synthesized clicks — double dock opens, double closes (which
+            // corrupted the terminal slot: the next terminal had no shell).
+            // One tap per 200 ms; a real double-click is slower than that.
+            if (small && !button && now - p->t_start < 300 && p->max_f <= 2 &&
+                now - p->t_tap > 200) {
                 p->pend = p->max_f == 2 ? 2 : 1;
                 p->pend_stage = 1;
+                p->t_tap = now;
             }
         }
         p->touching = 0; p->have_prev = 0; p->pair_prev = 0;

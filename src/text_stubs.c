@@ -6,6 +6,8 @@ void* paging_map_mmio(uint64_t phys_addr, uint64_t len) { (void)len; return phys
 uint8_t* graphics_fb_base(void) { return 0; }
 uint64_t graphics_fb_phys(void) { return 0; }
 uint32_t* graphics_get_buffer(void) { return 0; }   // no backbuffer in the text kernels: the flip experiments refuse
+int mouse_get_x(void) { return 0; }                 // no pointer either: the calibration re-apply is a no-op
+int mouse_get_y(void) { return 0; }
 int graphics_scanout_alloc(void) { return -1; }
 uint32_t* graphics_scanout_base(void) { return 0; }
 uint64_t graphics_scanout_phys(void) { return 0; }

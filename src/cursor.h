@@ -28,6 +28,7 @@ int  mouse_get_x(void);
 int  mouse_get_y(void);
 int  mouse_get_left_button(void);
 int  mouse_get_buttons(void);        // bit 0 left, 1 right, 2 middle
+int  mouse_button_event(int* buttons, int* x, int* y);   // a button transition latched by the IRQ (see cursor.c)
 int  mouse_get_scroll(void);         // wheel delta since the last call
 
 #endif

@@ -40,6 +40,36 @@ static int mouse_has_wheel;
 static uint32_t mse_pkt_count;
 static uint8_t mse_prev_buttons;
 
+// Button transitions latched by the IRQ: the main loop polls the buttons at
+// ~100 Hz, so a press+release that landed entirely inside one poll gap (a fast
+// click) left no polled edge and the click was lost — the pointer tip sat on
+// the button, the click did nothing, and moving away and back "fixed" it
+// (2026-12-02, real panel). The IRQ latches every transition with the pointer
+// position at that exact moment; the main loop replays them through the normal
+// press/release logic (desktop.c, before the polled call).
+static volatile struct { uint8_t buttons; uint16_t x, y; } btn_ev[16];
+static volatile uint8_t btn_ev_head, btn_ev_tail;
+
+static void btn_ev_push(int b, int x, int y) {
+    uint8_t h = btn_ev_head;
+    if ((uint8_t)(h + 1) == btn_ev_tail) return;    // full: drop (the polled path still sees the final state)
+    btn_ev[h].buttons = (uint8_t)b;
+    btn_ev[h].x = (uint16_t)x;
+    btn_ev[h].y = (uint16_t)y;
+    btn_ev_head = h + 1;
+}
+
+// 1 = a transition was taken (the caller runs its press/release logic with it)
+int mouse_button_event(int* buttons, int* x, int* y) {
+    uint8_t t = btn_ev_tail;
+    if (t == btn_ev_head) return 0;
+    *buttons = btn_ev[t].buttons;
+    *x = btn_ev[t].x;
+    *y = btn_ev[t].y;
+    btn_ev_tail = t + 1;
+    return 1;
+}
+
 // ---- sprite -----------------------------------------------------------------
 
 #define SPR_W 24
@@ -212,6 +242,18 @@ static void irq_restore(uint32_t f) {
 
 void cursor_set_display(const struct display_ops* d) {
     hw = (d && d->cursor_define && d->cursor_move && d->cursor_show) ? d : 0;
+    if (!hw && hw_cursor) {
+        // The backend went away (`gpu cursor off`): the IRQ path must fall back
+        // to the software sprite NOW. Leaving hw_cursor set dereferenced the
+        // NULL hw on the next mouse move (2026-12-02: kernel panic).
+        uint32_t f = irq_save();
+        int rx0, ry0, rx1, ry1;
+        if (cur_on && cursor_rect(&rx0, &ry0, &rx1, &ry1))
+            fb_restore(rx0, ry0, rx1 - rx0, ry1 - ry0);   // the blended pixels come out of the buffer
+        hw_cursor = 0;
+        cur_on = 0;
+        irq_restore(f);
+    }
 }
 
 // Straight-alpha ARGB copy of the sprite for a hardware cursor.
@@ -234,6 +276,15 @@ static int hw_cursor_init(void) {
 void cursor_enable(void) {
     if (hw && !hw_cursor) {
         uint32_t f = irq_save();
+        {   // the software sprite's blended pixels are still in the framebuffer:
+            // wipe them from the backbuffer first, or they peek out beside the
+            // hardware sprite as it moves (2026-12-02: "a weird pixel near the
+            // pointer that shifted a bit")
+            int rx0, ry0, rx1, ry1;
+            if (cur_on && cursor_rect(&rx0, &ry0, &rx1, &ry1))
+                fb_restore(rx0, ry0, rx1 - rx0, ry1 - ry0);
+            cur_on = 0;
+        }
         if (hw_cursor_init()) {
             hw_cursor = 1;
             cur_on = 1;
@@ -301,6 +352,7 @@ static void mouse_process_packet(void) {
         serial_printf("[mse] btn=%d x=%d y=%d pkts=%u\n",
                       mouse_buttons, mouse_x, mouse_y, mse_pkt_count);
         mse_prev_buttons = (uint8_t)mouse_buttons;
+        btn_ev_push(mouse_buttons, mouse_x, mouse_y);
     }
     if (cur_on) move_sprite(mouse_x, mouse_y);  // IRQ context: IF=0
 }
@@ -319,6 +371,7 @@ void mouse_inject(int dx, int dy, int wheel, int buttons) {
     if (mouse_buttons != mse_prev_buttons) {
         serial_printf("[mse] btn=%d x=%d y=%d pkts=%u\n", mouse_buttons, mouse_x, mouse_y, mse_pkt_count);
         mse_prev_buttons = (uint8_t)mouse_buttons;
+        btn_ev_push(mouse_buttons, mouse_x, mouse_y);
     }
     if (cur_on) move_sprite(mouse_x, mouse_y);
     irq_restore(f);
@@ -330,7 +383,13 @@ static void mouse_irq_handler(void) {
     if (!(status & 0x20)) return;             // keyboard byte: not ours to eat
     uint8_t data = inb(0x60);
     switch (mouse_cycle) {
-        case 0: mouse_bytes[0] = data; if (data & 0x08) mouse_cycle++; break;
+        case 0:
+            // PS/2 packet byte 0: bit 3 always 1, bits 6/7 = overflow (a
+            // desynced stream — the controller shares IRQ1/IRQ12 — produces
+            // garbage that used to read as a stuck button)
+            if (!(data & 0x08) || (data & 0xC0)) return;
+            mouse_bytes[0] = data; mouse_cycle++;
+            break;
         case 1: mouse_bytes[1] = data; mouse_cycle++; break;
         case 2:
             mouse_bytes[2] = data;

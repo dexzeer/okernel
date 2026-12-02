@@ -85,6 +85,7 @@ int i915_flip_apply(int mode, void (*out)(const char* line, void* ud), void* ud)
 // 0 = no device / no live pipe. `i915_cursor_off` hides the cursor plane.
 const struct display_ops* i915_cursor_backend(void);
 void i915_cursor_off(void);
+void i915_cursor_cal(int dx, int dy);   // live CURPOS offset (`gpu cursor cal <dx> <dy>`)
 
 // The boot-time scanout takeover (graphics_init): the proven `flip take`
 // sequence with the compositor switched onto the kernel's own scanout buffer.

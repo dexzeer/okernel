@@ -879,7 +879,11 @@ static int create_terminal(void) {
     window_set_terminal(win_id, 1);
     term_wins[term_count] = win_id;
     term_lens[term_count] = 0;
-    term_cwds[term_count] = SHELL_SYS_ROOT;
+    // the k: root (node 0) — the same state the boot terminal's zero-init
+    // gives it. SHELL_SYS_ROOT (-1) made shell_prompt skip the path part
+    // ("kanarchy>" instead of "kanarchy k:>") and left the shell's cwd
+    // somewhere the boot shell never was.
+    term_cwds[term_count] = 0;
     term_bufs[term_count][0] = 0;
     term_count++;
     return win_id;
@@ -907,8 +911,15 @@ static void desktop_launch_app(int app) {
             window_set_focus(term_wins[pick]);
             active_term_idx = pick;
         } else {
-            active_term_idx = term_count;
-            create_terminal();
+            // New terminal through the dock: focus it AND draw the prompt —
+            // the `terminal` shell command path does both, and without the
+            // prompt the fresh window looked dead ("kanarchy k:>" missing).
+            int nw = create_terminal();
+            active_term_idx = term_count - 1;
+            if (nw >= 0) {
+                window_set_focus(nw);
+                shell_prompt(nw);
+            }
         }
     } else if (app == TB_APP_WEB) {
         if (okai_window_count() > 0) {
@@ -1771,8 +1782,24 @@ static void shell_execute(int win_id, const char* input) {
             cursor_set_display(0);
             i915_cursor_off();
             smp_out_line("hardware cursor off (software cursor returns)", &o);
+        } else if (args[0] == 'c' && args[1] == 'u' && args[2] == 'r' && args[3] == 's' && args[4] == 'o' && args[5] == 'r' &&
+                   args[6] == ' ' && args[7] == 'c' && args[8] == 'a' && args[9] == 'l' && args[10] == ' ') {
+            // `gpu cursor cal <dx> <dy>`: dial the CURPOS hot-spot anchor in on
+            // the real panel (the silicon's convention beat the spec)
+            int k = 11, dx = 0, dy = 0, neg = 1;
+            while (args[k] == ' ') k++;
+            if (args[k] == '-') { neg = -1; k++; }
+            while (args[k] >= '0' && args[k] <= '9') dx = dx * 10 + (args[k++] - '0');
+            dx *= neg;
+            while (args[k] == ' ') k++;
+            neg = 1;
+            if (args[k] == '-') { neg = -1; k++; }
+            while (args[k] >= '0' && args[k] <= '9') dy = dy * 10 + (args[k++] - '0');
+            dy *= neg;
+            i915_cursor_cal(dx, dy);
+            smp_out_line("cursor calibration set", &o);
         } else if (args[0]) {
-            smp_out_line("usage: gpu flip gop|ram|ram2|ram3|take, gpu cursor on|off", &o);
+            smp_out_line("usage: gpu flip gop|ram|ram2|ram3|take, gpu cursor on|off|cal <dx> <dy>", &o);
         } else {
             smp_out_line(d ? d->name : "display: GRUB framebuffer (no GPU backend)", &o);
             if (!i915_report(smp_out_line, &o) && !d) smp_out_line("(nothing to report)", &o);
@@ -1946,6 +1973,8 @@ static void shell_execute(int win_id, const char* input) {
             if (term_count > 0) {
                 active_term_idx = term_count - 1;
                 window_set_focus(term_wins[active_term_idx]);
+            } else {
+                window_set_focus(-1);   // no window left: clear, don't park the focus on the dead one
             }
         }
     }
@@ -2541,12 +2570,15 @@ void desktop_mouse_input(int mx, int my, int mb) {
                             if (term_count > 0) {
                                 active_term_idx = 0;
                                 window_set_focus(term_wins[0]);
+                            } else {
+                                window_set_focus(-1);   // the last terminal closed: the focus must not point at the dead window
                             }
                         } else if (i == crash_win) {
                             window_destroy(crash_win);
                             crash_win = -1;
                             serial_puts("[recovery] crash window closed\n");
-                            if (term_wins[0] >= 0) { active_term_idx = 0; window_set_focus(term_wins[0]); }
+                            if (term_count > 0) { active_term_idx = 0; window_set_focus(term_wins[0]); }
+                            else window_set_focus(-1);
                         } else if (i == wifigui_win()) {
                             wifigui_close();
                         } else if (i == gamewin_win()) {
@@ -3588,6 +3620,29 @@ void kernel_main(uint32_t mboot_phys) {
             }
         }
 
+        // Button transitions latched by the mouse IRQ (see cursor.c): a fast
+        // click's press+release can land entirely between two polls — no
+        // polled edge, the click just vanished. Replay each transition through
+        // the normal press/release logic at its exact position first.
+        { int bx, by, bb;
+          while (mouse_button_event(&bb, &bx, &by)) desktop_mouse_input(bx, by, bb & 1); }
+        // Press-state watchdog: a garbled pointer packet can leave the press
+        // or a drag armed while the hardware button says up — the loop then
+        // never halts (spins at 100%) and every next click misfires as a drag
+        // (2026-12-02, real panel: "clicks hit wrong things, pretty random").
+        // The hardware button state is the truth: drop stale state after a
+        // few passes with the button up.
+        static int mb_up_passes;
+        if (!mb && (mouse_down || drag_win >= 0 || resize_win >= 0)) {
+            if (++mb_up_passes >= 3) {
+                if (mouse_down || drag_win >= 0 || resize_win >= 0)
+                    serial_printf("[mse] stale press state dropped (drag %d resize %d)\n", drag_win, resize_win);
+                mouse_down = 0; drag_win = -1; resize_win = -1;
+                mb_up_passes = 0;
+            }
+        } else {
+            mb_up_passes = 0;
+        }
         desktop_mouse_input(mx, my, mb);
 
 
