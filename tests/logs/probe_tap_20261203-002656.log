@@ -1,0 +1,46 @@
+﻿**********************
+Windows PowerShell transcript start
+Start time: 20261203002656
+Username: DESKTOP-GEH4C4V\dexzeer
+RunAs User: DESKTOP-GEH4C4V\dexzeer
+Configuration Name: 
+Machine: DESKTOP-GEH4C4V (Microsoft Windows NT 10.0.26100.0)
+Host Application: C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -ExecutionPolicy Bypass -File D:\projects\okernel\tests\headless\probe_tap.ps1 -UrlTimeout 75 -WaitSecs 900 -Profiles tspu|tspu ttl=5|tspu fooling=badseq|tspu repeats=2 -WifiName Wi-Fi
+Process ID: 18228
+PSVersion: 5.1.26100.9818
+PSEdition: Desktop
+PSCompatibleVersions: 1.0, 2.0, 3.0, 4.0, 5.0, 5.1.26100.9818
+BuildVersion: 10.0.26100.9818
+CLRVersion: 4.0.30319.42000
+WSManStackVersion: 3.0
+PSRemotingProtocolVersion: 2.3
+SerializationVersion: 1.1.0.1
+**********************
+TAP probe trace: D:\projects\okernel\tests\logs\probe_tap_20261203-002656.log
+orphan bridge found ({146A8CB0-6F96-4E49-8388-61B59B2686CF}) - cleaning up
+destroying bridge {146A8CB0-6F96-4E49-8388-61B59B2686CF}
+  Successfully destroyed bridge {146A8CB0-6F96-4E49-8388-61B59B2686CF}.
+
+Wi-Fi restored: 192.168.1.179 gw 192.168.1.1
+cleanup done
+creating bridge: Wi-Fi + outline-tap0
+  Successfully added adapter Wi-Fi onto the bridge.
+  Failed to add adapter outline-tap0.
+
+bridge IP: 192.168.1.179 gw 192.168.1.1
+bridge GUID: {443B0522-05D4-4366-AB31-6A41DB6C74DC}
+state saved: D:\projects\okernel\logs\tap_bridge_state.json
+ALWAYS run -Restore when finished.
+TAP probe failed: bridge has no DHCP lease - this NIC/AP cannot bridge (try wired Ethernet or bare metal)
+At D:\projects\okernel\tests\headless\probe_tap.ps1:56 char:9
++         throw "bridge has no DHCP lease - this NIC/AP cannot bridge ( ...
++         ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+destroying bridge {443B0522-05D4-4366-AB31-6A41DB6C74DC}
+  Successfully destroyed bridge {443B0522-05D4-4366-AB31-6A41DB6C74DC}.
+
+WARNING: Wi-Fi has no IP yet - reconnect manually
+bridge removed
+**********************
+Windows PowerShell transcript end
+End time: 20261203003010
+**********************

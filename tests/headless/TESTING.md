@@ -244,3 +244,135 @@ print("PASS" if ok else "FAIL")
 ```
 
 That's the whole harness: boot → type → poll serial → screendump → assert → kill. Everything else in this document is a refinement of that loop.
+
+## 12. VPN-off censorship probe (Windows host)
+
+probe.bat in the repo root is the one to hand to a person on a censored line
+(Russia/TSPU): it boots the ISO under Windows QEMU (WHPX), types the shell
+commands, and writes one consolidated log plus a packet capture.
+
+    probe.bat                       # control fetch + ALT11 profile sweep
+    probe.bat -Accel tcg            # if WHPX is unavailable
+    probe.bat -Urls "https://www.youtube.com/" -UrlTimeout 120
+    probe.bat -NoWait               # run even with the VPN on (smoke test)
+
+`probe.bat` passes `-Profiles "tspu|tspu ttl=5|tspu fooling=badseq|tspu repeats=2"`.
+That sweep boots a **fresh VM per profile**, because `bw desync` is a shell
+command and okai owns the keyboard once it opens. A control fetch to
+example.com runs first, then each profile is tried against youtube; the loop
+stops at the first PASS. Uses one VPN-off session. Pass your own `-Profiles`
+to the .ps1 to try a different list (the `-Profiles` in .bat takes precedence
+if you add one after `%*`).
+
+It records, in order, so the failure point is unambiguous:
+
+1. **host control** - DNS, TCP connect and a full TLS handshake to each target
+   *from Windows*. If host TLS succeeds the VPN is still on and the run proves
+   nothing; if it fails, the line is censored and the guest run is meaningful.
+2. **guest posture** - the live `bw` output, i.e. which desync profile booted.
+3. **per URL** - counts of `[tcp] sN SYN`, `ESTABLISHED`, `[tls-net] queued`,
+   `received N bytes`, retransmits, and the parse line; then a verdict:
+   `FAIL dns` / `no-syn` / `syn-blackholed` / `tls-blocked` / `PASS`.
+4. **serial tail** and the `.pcap` for offline dissection.
+
+Output goes to `logs\probe_<stamp>.log`, one `logs\probe_<stamp>_sN.pcap` and
+raw serial log per session (all git-ignored). The script is
+`tests/headless/probe_win.ps1`; the .bat sets the working directory, the
+profile sweep, and pauses so the window survives a double-click.
+
+**Gotcha:** PowerShell variables are case-insensitive. The VM process handle
+must NOT be `$script:qemu` — that silently overwrites the `-Qemu` path
+parameter. It is `$script:vm`.
+
+### 12a. Why slirp can never validate desync — use `probe_tap.bat`
+
+The default probe uses QEMU user-mode networking (`-netdev user`). Slirp runs
+its own TCP stack: it reassembles the guest's segments by sequence number,
+drops the overlaps, and opens one clean host-side socket. A packet capture on
+the guest NIC shows the decoys, but the server ACKs only the length of the
+real ClientHello. TSPU therefore sees a plain ClientHello and no desync at
+all. Changing repeat count, TTL, fooling or decoy bytes cannot change this —
+the technique is removed before it reaches the wire.
+
+`probe_tap.bat` (repo root) bridges the Wi-Fi NIC to `outline-tap0` and boots
+QEMU with `-netdev tap`, so guest frames reach the router unchanged:
+
+    probe_tap.bat                   # setup + L2 sweep + restore, self-elevating
+
+`tests/headless/probe_tap.ps1` self-elevates, calls `tap_bridge.ps1 -Setup`,
+runs `probe_win.ps1 -Tap`, then **always** calls `tap_bridge.ps1 -Restore` in
+a `finally` block. Bridge GUID and the original Wi-Fi IP go to
+`logs\tap_bridge_state.json`. Every run writes a transcript to
+`logs\probe_tap_<stamp>.log`, so even a setup failure leaves something to read;
+that script also removes an orphan bridge left by a failed restore. A bridge
+DHCP wait is 120 s — shorter waits can fail before the lease appears. Manual
+rollback:
+
+    powershell -ExecutionPolicy Bypass -File tests\headless\tap_bridge.ps1 -Restore
+    powershell -ExecutionPolicy Bypass -File tests\headless\tap_bridge.ps1 -Cleanup
+    powershell -ExecutionPolicy Bypass -File tests\headless\tap_bridge.ps1 -Status
+
+The TAP adapter must already exist. In `-Tap` mode `probe_win.ps1` types
+`dhcp` in the guest and waits for `[w] dhcp: address` — e1000 otherwise keeps
+the slirp defaults `10.0.2.15`/gw `10.0.2.2`, which are meaningless on a real
+LAN. If either the host bridge or the guest gets no DHCP lease, the run aborts
+early instead of producing misleading pcaps.
+
+A **wired** NIC is required in practice:
+`probe_tap.bat -WifiName Ethernet`. On the Realtek 8811CU USB Wi-Fi NIC,
+`netsh bridge create` drops the AP association (WLAN-AutoConfig 11004 at
+bridge creation, re-association ~30 s later), and even after recovery the AP
+rejects frames with the guest's MAC. Wi-Fi bridging is therefore blocked by
+default; `-AllowWifi` forces it for diagnostics.
+
+### 12b. No cable? Use ICS/NAT instead of a bridge
+
+When there is no wired NIC, `probe_ics.bat` (repo root) shares the Wi-Fi
+connection to `outline-tap0` with Windows Internet Connection Sharing:
+
+    probe_ics.bat                   # ICS setup + confirm sweep + restore
+    probe_ics.bat -Quick            # one PASS-or-fail sweep instead
+
+The `.bat` passes `-Confirm` by default (any argument disables that, so custom
+`-Profiles` work). `-Confirm` sets `-NoStopOnPass` and interleaves controls so
+a single lucky run cannot be mistaken for a working profile.
+
+`probe_tap.ps1 -UseIcs` calls `ics_setup.ps1`, which uses the
+`HNetCfg.HNetShare` COM API to make Wi-Fi the public (internet) connection and
+the TAP the private one. ICS is an **IP NAT**, so unlike slirp it forwards the
+guest's TCP segments without reassembling them, and unlike a bridge it does
+not drop the Wi-Fi association. State goes to `logs\ics_state.json`; restore
+is automatic. Manual rollback:
+
+    powershell -ExecutionPolicy Bypass -File tests\headless\ics_setup.ps1 -Restore
+
+ICS recomputes TCP checksums, so `fooling=badsum` decoys can become valid on
+the far side; a short TTL survives NAT and expires them before the real
+server. `ttl=5` is now the boot default, and it loaded YouTube 6/6 times with
+the VPN off.
+
+Do not read the early `tspu` failures as proof that TTL is required: those
+sessions had `dnsfail=1 dohdead=1`, so DoH was dead and no YouTube ClientHello
+was ever sent. `-Confirm` now uses explicit `tspu ttl=64` controls (the bare
+`tspu` token resets to the boot default, which already contains `ttl=5`), and
+failed DoH is graded `FAIL dns` rather than `tcp-ok-no-response`. Only compare
+sessions whose `dnsfail=0`.
+
+Each session logs its own profile and verdict, so the interleaved controls are
+readable after the fact. ICS still cannot prove anything if it turns out to
+track TCP flows; the only ground truth remains bare-metal boot on the real NIC.
+
+### 12c. Interactive desktop also needs TAP/ICS
+
+`run-windows.bat` used `-netdev user` (slirp), so the GUI desktop could never
+load YouTube even though the headless TAP probe passed 6/6. It now boots the
+same ISO over `outline-tap0` + ICS via `tests\headless\gui_ics.ps1`: ICS is set
+up before QEMU starts and restored when the window closes. A UAC prompt is
+expected. `-Slirp` as the first argument keeps the old path for comparison.
+
+The kernel boots with slirp's `10.0.2.15/10.0.2.2` defaults and does not DHCP
+by itself, so on TAP it just ARPs for a gateway that does not exist and every
+site fails, including `ya.ru`. The helper attaches a QEMU monitor, waits for
+boot and types `dhcp` into the guest terminal; the lease line goes into the
+GUI log. If the guest shows no lease, the keyboard event did not reach the
+terminal window.

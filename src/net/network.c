@@ -5,6 +5,7 @@
 #include "e1000.h"
 #include "fetch.h"            // DNS over HTTPS rides the fetch engine
 #include "../bw.h"            // the blackwall: packet sanity + posture policy
+#include "desync.h"            // anti-DPI: split/reorder/fake the TLS ClientHello
 #include "../filesystem.h"    // bw.db persistence (fs_write goes through to OKPFS1)
 #include "../crypto/rand.h"   // the CPRNG for the wall's MAC randomization
 #include "../rtw/rtw.h"
@@ -123,6 +124,9 @@ struct tcp_sock {
     // Retransmit flight
     uint8_t* rtx;
     uint32_t rtx_len;
+    uint32_t ds_ch_seq;      // seq of the desynced ClientHello flight (0 = none)
+    uint16_t ds_ch_len;      // its length; retransmits of this head re-apply the plan
+    uint8_t ds_quiet;        // desync burst in flight: ignore dup ACKs (decoys elicit them)
     uint8_t rtx_has_syn, rtx_has_fin, rtx_tries;
     uint16_t rtx_timeout;    // RTO in ticks
     uint32_t rtx_last_tick;
@@ -1075,12 +1079,19 @@ static int tcp_sack_blocks(const struct tcp_sock* c, uint32_t out[3][2]) {
     return k;
 }
 
+// Per-segment TX overrides for the desync engine. ttl 0 = default (64).
+// badsum corrupts only the TCP checksum (the IP header stays valid, so routers
+// still forward the decoy toward an on-path DPI); seq_delta shifts the sequence
+// number so a fake lands outside the peer's window.
+struct tx_opt { int8_t ttl; uint8_t badsum; int32_t seq_delta; };
+
 // One segment. data_len MUST be <= TCP_SEG_MAX: the frame is a 1514-byte
 // stack buffer (a 1.6KB request once overflowed it and smashed the stack).
 // SYN segments carry an MSS option.
-static void tcp_send_one(struct tcp_sock* c, uint32_t seq_num, uint32_t ack_num, uint8_t flags,
-                         const uint8_t* data, uint16_t data_len) {
+static void tcp_send_one_opt(struct tcp_sock* c, uint32_t seq_num, uint32_t ack_num, uint8_t flags,
+                             const uint8_t* data, uint16_t data_len, const struct tx_opt* o) {
     uint8_t target_mac[6];
+    if (o && o->seq_delta) seq_num = (uint32_t)(seq_num + (uint32_t)o->seq_delta);
     if (data_len > TCP_SEG_MAX) data_len = TCP_SEG_MAX;   // never overflow the frame
     // Route through the gateway for off-subnet hosts (QEMU SLIRP NAT)
     uint8_t* arp_target = tcp_is_local(c->dst_ip) ? c->dst_ip : gateway_ip;
@@ -1103,7 +1114,7 @@ static void tcp_send_one(struct tcp_sock* c, uint32_t seq_num, uint32_t ack_num,
     ip->total_length = (uint16_t)(((ip_total >> 8) & 0xFF) | ((ip_total & 0xFF) << 8));
     ip->id = 0;
     ip->flags_frag = 0;
-    ip->ttl = 64;
+    ip->ttl = (o && o->ttl) ? (uint8_t)o->ttl : 64;
     ip->protocol = 6;
     for (int i = 0; i < 4; i++) ip->src_ip[i] = our_ip[i];
     for (int i = 0; i < 4; i++) ip->dst_ip[i] = c->dst_ip[i];
@@ -1149,11 +1160,17 @@ static void tcp_send_one(struct tcp_sock* c, uint32_t seq_num, uint32_t ack_num,
     }
     if (data_len) memcpy(tcp + tcp_hdr_len, data, data_len);
     uint16_t cksum = tcp_checksum(our_ip, c->dst_ip, tcp, tcp_hdr_len + data_len);
+    if (o && o->badsum) cksum ^= 0x0101;        // decoy: the server drops it, a DPI may not check
     tcp[16] = (uint8_t)(cksum >> 8);
     tcp[17] = (uint8_t)cksum;
 
     nic_send(frame, (uint32_t)(sizeof(struct eth_header) + sizeof(struct ip_header) + tcp_hdr_len + data_len));
     if (flags & 0x10) c->ack_pending = 0;   // this segment carried the ACK
+}
+
+static void tcp_send_one(struct tcp_sock* c, uint32_t seq_num, uint32_t ack_num, uint8_t flags,
+                         const uint8_t* data, uint16_t data_len) {
+    tcp_send_one_opt(c, seq_num, ack_num, flags, data, data_len, 0);
 }
 
 // Send data as MSS-sized segments (PSH/FIN only on the last one). Every
@@ -1172,6 +1189,57 @@ static void tcp_send_raw(struct tcp_sock* c, uint32_t seq_num, uint32_t ack_num,
     }
 }
 
+// Emit one payload through the desync planner (split / reorder / fake). Falls
+// back to the plain sender when there is no plan. The byte stream is unchanged:
+// real segments still cover [0, len) exactly, so the socket's seq/rtx
+// bookkeeping (done by the caller) stays correct.
+static void tcp_send_desync(struct tcp_sock* c, uint32_t seq_num, uint8_t flags,
+                            const uint8_t* data, uint32_t data_len) {
+    struct ds_seg plan[24];
+    int n = ds_plan(data, data_len, plan, (int)(sizeof plan / sizeof plan[0]));
+    if (n <= 0) { tcp_send_raw(c, seq_num, c->ack, flags, data, data_len); return; }
+    uint32_t flen = 0;
+    const uint8_t* fbuf = 0;
+    uint8_t ovl_buf[1460];                  // decoy prefix + real bytes (seqovl)
+    for (int i = 0; i < n; i++) {
+        struct tx_opt o;
+        o.ttl = plan[i].ttl;
+        o.badsum = plan[i].badsum;
+        o.seq_delta = plan[i].seq_delta;
+        uint8_t f = plan[i].flags ? plan[i].flags : flags;
+        if (i == n - 1 && !plan[i].fake) f = (uint8_t)(f | (flags & 0x01));  // carry FIN if any
+        const uint8_t* d;
+        uint16_t dlen = plan[i].len;
+        if (plan[i].fake) {                     // decoy ClientHello, not the real payload
+            // A bare ds_fake() is a short CH (record len ~111) while the plan's
+            // length is the padded seqovl size (681). Sending the short buffer
+            // at that length puts 570 zero bytes after a record that claims to
+            // end at 111 -- a DPI parses a stub, not a full decoy ClientHello.
+            uint32_t plen = 0;
+            const uint8_t* pb = ds_fake_pad(plan[i].len, &plen);
+            if (pb && plen) { d = pb; dlen = (uint16_t)plen; }
+            else { if (!fbuf) fbuf = ds_fake(&flen); d = fbuf; dlen = (uint16_t)flen; }
+        } else if (plan[i].ovl) {
+            // seqovl: the wire segment starts with decoy bytes that sit in
+            // sequence space the peer has already passed. It trims them; a DPI
+            // parsing by sequence sees the decoy's SNI first.
+            uint32_t olen = 0;
+            const uint8_t* ob = ds_fake_pad(plan[i].ovl, &olen);
+            if (!ob || !olen || olen + plan[i].len > sizeof ovl_buf) {
+                d = data + plan[i].off;
+            } else {
+                for (uint32_t k = 0; k < olen; k++) ovl_buf[k] = ob[k];
+                for (uint32_t k = 0; k < plan[i].len; k++) ovl_buf[olen + k] = data[plan[i].off + k];
+                d = ovl_buf;
+                dlen = (uint16_t)(olen + plan[i].len);
+            }
+        } else {
+            d = data + plan[i].off;
+        }
+        tcp_send_one_opt(c, seq_num + plan[i].off, c->ack, f, d, dlen, &o);
+    }
+}
+
 static void tcp_send_ctl(struct tcp_sock* c, uint8_t flags) {
     tcp_send_one(c, c->seq, c->ack, flags, 0, 0);
 }
@@ -1187,6 +1255,19 @@ static void tcp_resend(struct tcp_sock* c) {
     uint8_t flags = 0x10;
     if (c->rtx_len > 0) flags |= 0x08;
     if (c->rtx_has_fin) flags |= 0x01;
+    // Re-apply the desync plan while the ClientHello is still the head of the
+    // flight. Once it is partially ACKed, snd_una moves past ds_ch_seq and we
+    // fall back to a plain retransmit.
+    if (c->rtx_len > 0 && c->ds_ch_len && c->snd_una == c->ds_ch_seq &&
+        c->rtx_len >= c->ds_ch_len && ds_enabled() &&
+        ds_is_client_hello(c->rtx, c->ds_ch_len)) {
+        c->ds_quiet = 1;
+        tcp_send_desync(c, c->snd_una, flags, c->rtx, c->ds_ch_len);
+        if (c->rtx_len > c->ds_ch_len)
+            tcp_send_raw(c, c->snd_una + c->ds_ch_len, c->ack, flags,
+                         c->rtx + c->ds_ch_len, c->rtx_len - c->ds_ch_len);
+        return;
+    }
     tcp_send_raw(c, c->snd_una, c->ack, flags, c->rtx, c->rtx_len);
 }
 
@@ -1259,8 +1340,16 @@ int tcp_send(int s, const uint8_t* data, uint32_t len) {
     uint32_t first = c->rtx_len;
     c->rtx_len += len;
     // Zero peer window: keep it buffered, the persist timer probes.
-    if (c->peer_win != 0)
-        tcp_send_raw(c, c->seq, c->ack, 0x18, c->rtx + first, len);   // PSH+ACK
+    if (c->peer_win != 0) {
+        if (first == 0 && len <= TCP_SEG_MAX && ds_enabled() && ds_is_client_hello(c->rtx, len)) {
+            c->ds_ch_seq = c->seq;
+            c->ds_ch_len = (uint16_t)len;
+            c->ds_quiet = 1;                 // decoys will elicit dup ACKs; don't fast-retransmit on them
+            tcp_send_desync(c, c->seq, 0x18, c->rtx, len);   // split/reorder/fake the ClientHello
+        } else {
+            tcp_send_raw(c, c->seq, c->ack, 0x18, c->rtx + first, len);   // PSH+ACK
+        }
+    }
     c->seq += len;
     // RTT sample (Karn: only on a fresh flight, never across a retransmit)
     if (c->rtx_tries == 0 && c->rtt_seq == 0) {
@@ -1343,6 +1432,7 @@ static void tcp_process_ack(struct tcp_sock* c, uint32_t ack_num, uint16_t seg_p
     // data AND carries no payload. Counting data-carrying segments with a
     // repeated ack field fired bogus fast retransmits mid-download.
     if (!seq_lt(c->snd_una, ack_num)) {
+        if (c->ds_quiet) return;               // decoy challenge ACKs: expected, ignore
         if (seg_plen != 0) return;
         uint32_t flight = (c->rtx_has_syn ? 1u : 0u) + c->rtx_len + (c->rtx_has_fin ? 1u : 0u);
         if (flight == 0) return;
@@ -1372,6 +1462,7 @@ static void tcp_process_ack(struct tcp_sock* c, uint32_t ack_num, uint16_t seg_p
 
     c->dup_acks = 0;
     c->last_ack_num = ack_num;
+    c->ds_quiet = 0;                           // real ClientHello bytes are being ACKed
     if (c->rtx_tries == 0 && c->rtt_seq != 0 && !seq_lt(ack_num, c->rtt_seq)) {
         uint32_t rtt = tick_count - c->rtt_tick;
         if (c->srtt == 0) {
@@ -2086,6 +2177,8 @@ void net_init(void) {
     serial_puts("[net] net_init done\n");
     e1000_set_rx_callback(handle_packet);
     rtw_net_set_rx(wifi_rx);
+
+    ds_init();                     // anti-DPI, always on unless `nodesync` / `bw desync off`
 
 #ifdef BW_ENABLED
     bw_set_log_sink(bw_sink);

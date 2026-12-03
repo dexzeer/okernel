@@ -118,7 +118,7 @@ DESKTOP_OBJ = src/verdict.o src/mplay.o $(MEDIA_OBJ) $(GAME_OBJ) src/hda.o src/a
              src/crypto/sha512.o src/crypto/der.o src/crypto/x509.o \
              src/crypto/rsa.o src/crypto/ec.o src/crypto/roots.o \
              src/crypto/certverify.o src/rtc.o \
-             src/net/fcache.o src/net/hpack.o src/net/hpack_tables.o src/net/h2.o src/net/fetch.o
+             src/net/fcache.o src/net/hpack.o src/net/hpack_tables.o src/net/h2.o src/net/fetch.o src/net/desync.o
 
 .PHONY: laptop disk all text desktop clean run debug host-tests host-tests-asan media-tests diff-oracle diff-test tls-interop web-tests win
 
@@ -208,6 +208,7 @@ host-tests:
 	gcc -m64 -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -Isrc -o build-host/t_hid tests/test_hid.c src/hid.c && ./build-host/t_hid | tail -n 1
 	gcc -m64 -O2 -Isrc -o build-host/t_ablock tests/test_ablock.c src/ablock.c src/web/wdom.c && ./build-host/t_ablock | tail -n 2
 	gcc -m64 -O2 -DBW_ENABLED -Isrc -o build-host/t_bw tests/test_bw.c src/bw.c && ./build-host/t_bw | tail -n 1
+	gcc -m64 -O2 -Isrc -o build-host/t_desync tests/test_desync.c src/net/desync.c && ./build-host/t_desync | tail -n 1
 	gcc -m64 -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -Isrc -o build-host/t_touch tests/test_touch.c src/hid.c src/ptp.c src/dwi2c.c src/hidi2c.c src/i2caml.c && ./build-host/t_touch | tail -n 1
 	gcc -m64 -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -Isrc -o build-host/t_rtw -DRTWPCI_HOST tests/test_rtw.c src/rtw/rtw_pci.c src/rtw/rtw_tables.c src/rtw/wsta.c src/rtw/wcrypto.c src/crypto/sha1.c src/crypto/aes.c && ./build-host/t_rtw | tail -n 1
 	gcc -m64 -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -o build-host/t_wcrypto tests/test_wcrypto.c src/rtw/wcrypto.c src/crypto/sha1.c src/crypto/aes.c && (python3 tests/wcrypto_vectors.py 1 | ./build-host/t_wcrypto | tail -n 1)

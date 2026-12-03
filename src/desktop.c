@@ -2,6 +2,7 @@
 #include "net/e1000.h"
 #include "net/network.h"
 #include "net/fetch.h"
+#include "net/desync.h"
 #include "net/e1000.h"
 #include "crypto/tls_client.h"  // TLS_FAIL_* reason codes for the no-downgrade gate
 #include "rtc.h"
@@ -1231,6 +1232,7 @@ static void shell_execute(int win_id, const char* input) {
             window_puts(win_id, "  ping      - ping gateway\n");
             window_puts(win_id, "  resolve   - dns lookup\n");
             window_puts(win_id, "  doh       - dns over https on|off\n");
+            window_puts(win_id, "  bw desync - anti-dpi tcp desync: on|off|tspu|split|seqovl|<methods>\n");
             window_puts(win_id, "  nettrace  - per-packet serial trace on|off\n");
             window_puts(win_id, "  fetchdump - dump youtubei/jnn/googlevideo request bodies to serial on|off\n");
             window_puts(win_id, "  netdrop n - drop 1-in-n tcp pkts (test)\n");
@@ -2077,6 +2079,11 @@ static void shell_execute(int win_id, const char* input) {
         bb[0] = 0;
         if (str_eq(args, "log")) bw_log_tail(bb, (int)sizeof bb);
         else if (str_eq(args, "tiers")) bw_tiers(bb, (int)sizeof bb);
+        else if (str_eq(args, "desync")) ds_status(bb, (int)sizeof bb);
+        else if (args[0] && !strncmp(args, "desync ", 7)) {
+            ds_configure(args + 7);
+            ds_status(bb, (int)sizeof bb);
+        }
         else if (str_eq(args, "trust reset") || (args[0] && !strncmp(args, "trust reset ", 12))) {
             int n = bw_trust_reset(str_eq(args, "trust reset") ? "" : args + 12);
             const char* pre = "reset ";
@@ -2086,7 +2093,10 @@ static void shell_execute(int win_id, const char* input) {
             else { char d[12]; int dn = 0; while (n) { d[dn++] = (char)('0' + n % 10); n /= 10; } while (dn) bb[k++] = d[--dn]; }
             bb[k++] = '\n'; bb[k] = 0;
         }
-        else bw_status(bb, (int)sizeof bb);
+        else {
+            int n = bw_status(bb, (int)sizeof bb);
+            if (n > 0 && n < (int)sizeof bb - 1) ds_status(bb + n, (int)sizeof bb - n);   // + desync posture
+        }
         window_puts(win_id, bb);
         serial_puts(bb);           // headless tests read the serial log
     }
@@ -2831,6 +2841,10 @@ void kernel_main(uint32_t mboot_phys) {
                 cl[i + 4] == 'c' && cl[i + 5] == 'r' && cl[i + 6] == 'a' && cl[i + 7] == 'n' && cl[i + 8] == 'd' &&
                 (!cl[i + 9] || cl[i + 9] == ' '))
                 bw_set_nomacrand(1);
+            if ((i == 0 || cl[i - 1] == ' ') && cl[i] == 'n' && cl[i + 1] == 'o' && cl[i + 2] == 'd' && cl[i + 3] == 'e' &&
+                cl[i + 4] == 's' && cl[i + 5] == 'y' && cl[i + 6] == 'n' && cl[i + 7] == 'c' &&
+                (!cl[i + 8] || cl[i + 8] == ' '))
+                ds_set_enabled(0);            // boot flag: disable the anti-DPI desync
             if ((i == 0 || cl[i - 1] == ' ') && cl[i] == 'n' && cl[i + 1] == 'o' && cl[i + 2] == 'g' && cl[i + 3] == 'c' &&
                 cl[i + 4] == 'p' && cl[i + 5] == 'a' && cl[i + 6] == 'r' && (!cl[i + 7] || cl[i + 7] == ' '))
                 wjs_sys_parallel_gc(0);       // boot flag: page-JS GC marks on one CPU (A/B for the par-GC panic)

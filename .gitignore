@@ -65,3 +65,6 @@ kanarchy-disk.img
 
 YOUTUBE_ATTEMPT_NOTES.md
 to-do.txt
+
+# probe.bat output (per-run debug logs + packet captures)
+/logs/
