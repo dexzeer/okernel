@@ -1,0 +1,21 @@
+<!doctype html>
+<html><head><style>
+body { margin: 0; background: #2b2b33; font: 16px sans-serif; color: #fff; }
+.box { position: absolute; width: 120px; height: 80px; }
+#a { left: 60px;  top: 50px;  background: #e06c3a; transform: rotate(30deg); }
+#b { left: 260px; top: 50px;  background: #3a8ae0; transform: rotate(-45deg) scale(0.8); }
+#c { left: 460px; top: 50px;  background: #4ec06c; transform: skewX(-20deg); }
+#d { left: 60px;  top: 220px; background: #d0c040; transform: rotate(90deg); transform-origin: 0 0; }
+#e { left: 240px; top: 200px; width: 200px; height: 120px; background: #8040c0; transform: rotate(12deg); }
+#e .inner { position: absolute; left: 20px; top: 20px; width: 60px; height: 40px; background: #fff; transform: rotate(30deg); }
+#f { left: 500px; top: 240px; width: 120px; height: 60px; background: #20a0a0; transform: matrix(1, 0.3, -0.2, 1, 0, 0); }
+</style></head>
+<body>
+<div id="a" class="box"></div>
+<div id="b" class="box"></div>
+<div id="c" class="box"></div>
+<div id="d" class="box"></div>
+<div id="e" class="box"><div class="inner"></div></div>
+<div id="f" class="box"></div>
+<div style="position:absolute;left:60px;top:340px;transform:rotate(-8deg)">rotated text run</div>
+</body></html>

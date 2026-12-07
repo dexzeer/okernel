@@ -1837,16 +1837,18 @@ static void box_shadow(struct cctx* c, const char* s, int len) {
     }
 }
 
-// compose affine b (16.16, b applies first) into a
+// compose affine b (css matrix(a,b,c,d,e,f) argument order, applies first) into a
+// Layout convention (css-transforms-1 6.1): x' = a*x + c*y + e, y' = b*x + d*y + f.
 static void tf_mul(struct wstyle* st, int32_t ba, int32_t bb, int32_t bc, int32_t bd, int32_t be, int32_t bf) {
-    int64_t a2 = ((int64_t)st->tf_a * ba + (int64_t)st->tf_b * bc) >> 16;
-    int64_t b2 = ((int64_t)st->tf_a * bb + (int64_t)st->tf_b * bd) >> 16;
-    int64_t c2 = ((int64_t)st->tf_c * ba + (int64_t)st->tf_d * bc) >> 16;
-    int64_t d2 = ((int64_t)st->tf_c * bb + (int64_t)st->tf_d * bd) >> 16;
-    int64_t e2 = (((int64_t)st->tf_e * ba + (int64_t)st->tf_f * bc) >> 16) + be;
-    int64_t f2 = (((int64_t)st->tf_e * bb + (int64_t)st->tf_f * bd) >> 16) + bf;
-    st->tf_a = (int32_t)a2; st->tf_b = (int32_t)b2; st->tf_c = (int32_t)c2;
-    st->tf_d = (int32_t)d2; st->tf_e = (int32_t)e2; st->tf_f = (int32_t)f2;
+    int64_t A = st->tf_a, B = st->tf_b, C = st->tf_c, D = st->tf_d;
+    int32_t a2 = (int32_t)(((int64_t)A * ba + (int64_t)C * bb) >> 16);
+    int32_t c2 = (int32_t)(((int64_t)A * bc + (int64_t)C * bd) >> 16);
+    int32_t b2 = (int32_t)(((int64_t)B * ba + (int64_t)D * bb) >> 16);
+    int32_t d2 = (int32_t)(((int64_t)B * bc + (int64_t)D * bd) >> 16);
+    int32_t e2 = (int32_t)((((int64_t)A * be + (int64_t)C * bf) >> 16) + st->tf_e);
+    int32_t f2 = (int32_t)((((int64_t)B * be + (int64_t)D * bf) >> 16) + st->tf_f);
+    st->tf_a = a2; st->tf_b = b2; st->tf_c = c2;
+    st->tf_d = d2; st->tf_e = e2; st->tf_f = f2;
     st->tf_gen = 1;
 }
 
@@ -2031,14 +2033,50 @@ static void transform(struct cctx* c, const char* s, int len) {
             if (!cv_next_comma(args, al, &q2, &t2, &tl2) || !angle_of(t2, tl2, &ang)) return;
             int32_t sn = sin_deg[(ang / 1000 % 360 + 360) % 360];
             int32_t cs = sin_deg[((ang / 1000 + 90) % 360 + 360) % 360];
-            tf_mul(st, 65536, 0, cs ? (int32_t)w_div64((int64_t)sn * 65536, cs) : 0, 65536, 0, 0);
+            tf_mul(st, 65536, 0, cs ? (int32_t)w_div64((int64_t)sn * 65536, cs) : 0, 65536, 0, 0);   // matrix(1,0,tan,1)
+        } else if (w_ieq(name, nl, "skew")) {
+            // skew(ax [, ay]) = skewX(ax) skewY(ay) (css-transforms-1 6.2): one composed matrix
+            int32_t ang = 0, ang2 = 0;
+            int q2 = 0; const char* t2; int tl2;
+            if (!cv_next_comma(args, al, &q2, &t2, &tl2) || !angle_of(t2, tl2, &ang)) return;
+            if (cv_next_comma(args, al, &q2, &t2, &tl2) && !angle_of(t2, tl2, &ang2)) return;
+            int32_t sn = sin_deg[(ang / 1000 % 360 + 360) % 360];
+            int32_t cs = sin_deg[((ang / 1000 + 90) % 360 + 360) % 360];
+            int32_t tx = cs ? (int32_t)w_div64((int64_t)sn * 65536, cs) : 0;
+            sn = sin_deg[(ang2 / 1000 % 360 + 360) % 360];
+            cs = sin_deg[((ang2 / 1000 + 90) % 360 + 360) % 360];
+            int32_t ty = cs ? (int32_t)w_div64((int64_t)sn * 65536, cs) : 0;
+            // skewY(ay) . skewX(ax) = matrix(1+ty*tx, tx, ty, 1)
+            tf_mul(st, 65536 + (int32_t)(((int64_t)ty * tx) >> 16), tx, ty, 65536, 0, 0);
+        } else if (w_ieq(name, nl, "rotate3d")) {
+            // rotate3d(x, y, z, a): a z-axis rotation is the 2D rotate (x = y = 0); other axes stay 3D
+            int32_t v[3]; int nv = 0, have_a = 0, ang = 0;
+            int q2 = 0; const char* t2; int tl2;
+            while (cv_next_comma(args, al, &q2, &t2, &tl2)) {
+                if (nv < 3) { int32_t m; int u; if (!cv_number(t2, tl2, &m, &u) || u != tl2) return; v[nv++] = m; }
+                else { if (!angle_of(t2, tl2, &ang)) return; have_a = 1; }
+            }
+            if (nv == 3 && have_a && v[0] == 0 && v[1] == 0) {
+                int32_t sn = sin_deg[(ang / 1000 % 360 + 360) % 360];
+                int32_t cs = sin_deg[((ang / 1000 + 90) % 360 + 360) % 360];
+                tf_mul(st, cs, sn, -sn, cs, 0, 0);
+                rot_sum += ang;
+            }
+        } else if (w_ieq(name, nl, "rotatez")) {
+            int32_t ang = 0;
+            int q2 = 0; const char* t2; int tl2;
+            if (!cv_next_comma(args, al, &q2, &t2, &tl2) || !angle_of(t2, tl2, &ang)) return;
+            int32_t sn = sin_deg[(ang / 1000 % 360 + 360) % 360];
+            int32_t cs = sin_deg[((ang / 1000 + 90) % 360 + 360) % 360];
+            tf_mul(st, cs, sn, -sn, cs, 0, 0);
+            rot_sum += ang;
         } else if (w_ieq(name, nl, "skewy")) {
             int32_t ang = 0;
             int q2 = 0; const char* t2; int tl2;
             if (!cv_next_comma(args, al, &q2, &t2, &tl2) || !angle_of(t2, tl2, &ang)) return;
             int32_t sn = sin_deg[(ang / 1000 % 360 + 360) % 360];
             int32_t cs = sin_deg[((ang / 1000 + 90) % 360 + 360) % 360];
-            tf_mul(st, 65536, cs ? (int32_t)w_div64((int64_t)sn * 65536, cs) : 0, 0, 65536, 0, 0);
+            tf_mul(st, 65536, cs ? (int32_t)w_div64((int64_t)sn * 65536, cs) : 0, 0, 65536, 0, 0);   // matrix(1,tan,0,1)
         }
     }
     // axis-aligned total rotation folds into the html paint scale stack

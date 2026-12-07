@@ -44,6 +44,7 @@ static int hit_add(struct wlayout* L, int32_t x, int32_t y, int32_t w, int32_t h
     struct dhit* t = &L->hits[L->nhits];
     t->x = x; t->y = y; t->w = w; t->h = h; t->node = node; t->kind = (uint8_t)kind;
     t->fixed = (uint8_t)L->fixed_ctx;
+    t->tfi = L->hit_tf;
     return L->nhits++;
 }
 
@@ -789,7 +790,9 @@ static void emit_marker(struct wlayout* L, int bi) {
 
 static int is_layer(struct wlayout* L, int bi) {
     struct lbox* b = &L->b[bi];
-    return b->pst && (b->kind == LB_BLOCK || b->kind == LB_REPLACED) && b->pst->position != POS_STATIC;
+    if (!b->pst || (b->kind != LB_BLOCK && b->kind != LB_REPLACED)) return 0;
+    if (b->pst->position != POS_STATIC) return 1;
+    return b->pst->tf_b || b->pst->tf_c;      // a general transform is a stacking context of its own
 }
 
 // Does this positioned box start a stacking context? (z-index other than auto, opacity < 1, fixed/sticky.) One that does not
@@ -797,7 +800,8 @@ static int is_layer(struct wlayout* L, int bi) {
 // dialog with z-index 2202 inside an absolutely positioned (z-index: auto) app root still beats a backdrop at 2201 outside.
 static int creates_ctx(struct wlayout* L, int bi) {
     const struct wstyle* s = L->b[bi].st;
-    return !s->z_auto || s->opacity < 255 || s->position == POS_FIXED || s->position == POS_STICKY;
+    return !s->z_auto || s->opacity < 255 || s->position == POS_FIXED || s->position == POS_STICKY ||
+           s->tf_b || s->tf_c;                // transform: a stacking context (css-transforms-1 3)
 }
 
 struct layers { int* v; int n, cap; };
@@ -909,6 +913,108 @@ static void emit_ifc(struct wlayout* L, int bi, int depth) {
     (void)depth;
 }
 
+// ---- raster transform layers --------------------------------------------------------
+// A box with a general 2D transform (rotate/skew/matrix) paints its subtree into a
+// layer buffer and the painter blits it through the inverse matrix. Scale and translate
+// stay on the cheaper axis-aligned path (the paint transform below).
+
+// 2x3 affine multiply, css layout (x' = a*x + c*y + e, y' = b*x + d*y + f), 16.16;
+// o = a . b with b applying first.
+static void tf3_mul(int32_t o[6], const int32_t a[6], const int32_t b[6]) {
+    int64_t A = a[0], B = a[1], C = a[2], D = a[3], E = a[4], F = a[5];
+    int64_t g = b[0], h = b[1], i = b[2], j = b[3], k = b[4], l = b[5];
+    o[0] = (int32_t)((A * g + C * h) >> 16);
+    o[1] = (int32_t)((B * g + D * h) >> 16);
+    o[2] = (int32_t)((A * i + C * j) >> 16);
+    o[3] = (int32_t)((B * i + D * j) >> 16);
+    o[4] = (int32_t)(((A * k + C * l) >> 16) + E);
+    o[5] = (int32_t)(((B * k + D * l) >> 16) + F);
+}
+
+static int tf_add(struct wlayout* L, const struct dtf* t) {
+    GROWARR(L->tf, L->ntf, L->captf, struct dtf);
+    L->tf[L->ntf] = *t;
+    return L->ntf++;
+}
+
+// Union of the box's border box and every laid-out descendant (untransformed, LU).
+static void tf_bounds(struct wlayout* L, int bi, int depth, int32_t* x0, int32_t* y0, int32_t* x1, int32_t* y1) {
+    if (depth > 64) return;
+    for (int c = L->b[bi].first; c >= 0; c = L->b[c].next) {
+        struct lbox* cb = &L->b[c];
+        if (cb->kind == LB_TEXT || cb->kind == LB_BR || cb->kind == LB_WBR) continue;
+        if (!(cb->flags & BF_LAID)) continue;
+        if (cb->ax < *x0) *x0 = cb->ax;
+        if (cb->ay < *y0) *y0 = cb->ay;
+        if (cb->ax + cb->w > *x1) *x1 = cb->ax + cb->w;
+        if (cb->ay + cb->h > *y1) *y1 = cb->ay + cb->h;
+        tf_bounds(L, c, depth + 1, x0, y0, x1, y1);
+    }
+}
+
+// Open a raster transform layer for box bi. Returns 1 when the push item was emitted
+// (the caller must emit DI_TF_POP before its unclip), 0 to keep the old paint path.
+static int emit_tf_push(struct wlayout* L, int bi) {
+    struct lbox* b = &L->b[bi];
+    const struct wstyle* s = b->pst;
+    if (!s || (!s->tf_b && !s->tf_c)) return 0;
+    int32_t x0 = b->ax, y0 = b->ay, x1 = b->ax + b->w, y1 = b->ay + b->h;
+    tf_bounds(L, bi, 0, &x0, &y0, &x1, &y1);
+    int32_t slack = PX(24);
+    x0 -= slack; y0 -= slack; x1 += slack; y1 += slack;
+    int32_t lw = x1 - x0, lh = y1 - y0;
+    // keep a pathological layer from eating the heap: such a box keeps the untransformed picture
+    if (lw <= 0 || lh <= 0 || lw > PX(4096) || lh > PX(4096) || (int64_t)lw * lh > (int64_t)PX(4096) * PX(2048)) return 0;
+    // local matrix: M = S . TF in the css layout (x' = a*x + c*y + e, y' = b*x + d*y + f)
+    int32_t m[6];
+    m[0] = (int32_t)(((int64_t)s->tf_a * s->scale_x) >> 16);
+    m[1] = (int32_t)(((int64_t)s->tf_b * s->scale_y) >> 16);
+    m[2] = (int32_t)(((int64_t)s->tf_c * s->scale_x) >> 16);
+    m[3] = (int32_t)(((int64_t)s->tf_d * s->scale_y) >> 16);
+    int32_t ox = b->ax + wl_resolve(s->tfo_x, b->w, 0);
+    int32_t oy = b->ay + wl_resolve(s->tfo_y, b->h, 0);
+    m[4] = ox - (int32_t)(((int64_t)m[0] * ox + (int64_t)m[2] * oy) >> 16);
+    m[5] = oy - (int32_t)(((int64_t)m[1] * ox + (int64_t)m[3] * oy) >> 16);
+    // conjugate by the active axis-aligned paint transform (an ancestor scale): the
+    // subtree's items are emitted scaled, so the blit must be too.
+    if (L->psx != 65536 || L->psy != 65536 || L->poff_x || L->poff_y) {
+        int32_t psx = L->psx ? L->psx : 65536, psy = L->psy ? L->psy : 65536;
+        int32_t P[6], Pi[6], t1[6], t2[6];
+        P[0] = psx; P[1] = 0; P[2] = 0; P[3] = psy; P[4] = L->poff_x; P[5] = L->poff_y;
+        Pi[0] = (int32_t)w_div64((int64_t)65536 * 65536, psx); Pi[1] = 0; Pi[2] = 0;
+        Pi[3] = (int32_t)w_div64((int64_t)65536 * 65536, psy);
+        Pi[4] = (int32_t)(-((int64_t)L->poff_x * Pi[0] >> 16));
+        Pi[5] = (int32_t)(-((int64_t)L->poff_y * Pi[3] >> 16));
+        tf3_mul(t1, P, m);
+        tf3_mul(t2, t1, Pi);
+        for (int k = 0; k < 6; k++) m[k] = t2[k];
+    }
+    for (int k = 0; k < 4; k++) {                       // keep the inverse well-conditioned
+        if (m[k] > (1 << 20)) m[k] = 1 << 20;
+        else if (m[k] < -(1 << 20)) m[k] = -(1 << 20);
+    }
+    struct dtf t;
+    t.a = m[0]; t.b = m[1]; t.c = m[2]; t.d = m[3]; t.e = m[4]; t.f = m[5];
+    t.lx = t.ly = t.lw = t.lh = 0;
+    t.parent = L->hit_tf;
+    int idx = tf_add(L, &t);
+    int ii = di_add(L, DI_TF_PUSH, x0, y0, lw, lh, 0);
+    if (ii < 0) { L->ntf--; return 0; }
+    L->di[ii].ref = idx;
+    L->tf[idx].lx = L->di[ii].x;
+    L->tf[idx].ly = L->di[ii].y;
+    L->tf[idx].lw = L->di[ii].w;
+    L->tf[idx].lh = L->di[ii].h;
+    L->hit_tf = idx;
+    return 1;
+}
+
+// Close the raster transform layer emit_tf_push opened.
+static void emit_tf_pop(struct wlayout* L) {
+    if (L->hit_tf >= 0 && L->hit_tf < L->ntf) L->hit_tf = L->tf[L->hit_tf].parent;
+    di_add(L, DI_TF_POP, 0, 0, 0, 0, 0);
+}
+
 // Paint a non-layer box and its in-flow content (block-level, float or atomic).
 static void emit_atomic_or_block(struct wlayout* L, int bi) {
     struct lbox* b = &L->b[bi];
@@ -925,9 +1031,10 @@ static void emit_atomic_or_block(struct wlayout* L, int bi) {
     }
     if (L->alpha == 0) { L->alpha = saved_alpha; L->fixed_ctx = saved_fixed; return; }
     int clip_open = 0;
-    if (s && (b->flags & BF_ABS) && !(s->clip[0] == -1 && s->clip_auto[0] && s->clip_auto[1] && s->clip_auto[2] && s->clip_auto[3])) {
+    if (s && (b->flags & BF_ABS) && !(s->clip_auto[0] && s->clip_auto[1] && s->clip_auto[2] && s->clip_auto[3])) {
         // css2.1 clip: rect(t r b l) — offsets from the border-box top-left (top/bottom from
-        // the top edge, right/left from the left edge); only absolutely positioned boxes clip
+        // the top edge, right/left from the left edge); only absolutely positioned boxes clip.
+        // Every side still auto (the undeclared / clip:auto case) means no clipping at all.
         int32_t ct = s->clip_auto[0] ? 0 : s->clip[0];
         int32_t cr = s->clip_auto[1] ? b->w : s->clip[1];
         int32_t cb = s->clip_auto[2] ? b->h : s->clip[2];
@@ -942,7 +1049,9 @@ static void emit_atomic_or_block(struct wlayout* L, int bi) {
         clip_open = 1;
     }
     if (L->rank && bi < L->nrank) L->rank[bi] = ++L->rank_n;       // paint order, for hit testing
-    if (s && (s->scale_x != 65536 || s->scale_y != 65536)) {
+    int own_push = (L->tf_ctx_bi == bi);
+    int tfl = own_push ? 1 : emit_tf_push(L, bi);
+    if (!own_push && !tfl && s && (s->scale_x != 65536 || s->scale_y != 65536)) {
         // compose this box's scale around its transform-origin into the paint
         // transform (the origin maps to itself: off1 = T0(o) - o*S1)
         int32_t o = b->ax + wl_resolve(s->tfo_x, b->w, 0);
@@ -989,6 +1098,7 @@ static void emit_atomic_or_block(struct wlayout* L, int bi) {
         else emit_flow(L, bi, 0);
         if (clip) di_add(L, DI_UNCLIP, 0, 0, 0, 0, 0);
     }
+    if (tfl && !own_push) emit_tf_pop(L);   // raster transform layer
     if (clip_open) di_add(L, DI_UNCLIP, 0, 0, 0, 0, 0);   // css2.1 clip
     L->poff_x = saved_pt[0]; L->poff_y = saved_pt[1]; L->psx = saved_pt[2]; L->psy = saved_pt[3];
     L->alpha = saved_alpha;
@@ -1037,6 +1147,11 @@ static void emit_layer(struct wlayout* L, int bi, int depth) {
     struct lbox* b = &L->b[bi];
     if (b->flags & BF_FIXED) L->fixed_ctx = 1;
     if (b->pst && b->pst->opacity < 255) L->alpha = (uint8_t)((L->alpha * b->pst->opacity + 127) / 255);
+    // a transformed stacking context: its whole subtree (hoisted z-layers included) paints into
+    // the raster layer, so the push wraps the entire layer body.
+    int tfl = emit_tf_push(L, bi);
+    int32_t outer_ctx = L->tf_ctx_bi;
+    if (tfl) L->tf_ctx_bi = bi;
     // a positioned box is clipped by overflow != visible ancestors up to and including
     // its containing block (the nearest positioned one): above that it escapes the clip.
     // this paints the hoisted positioned descendants of an overflow-clipped layer inside it
@@ -1062,6 +1177,7 @@ static void emit_layer(struct wlayout* L, int bi, int depth) {
     }
     // negative z
     for (int i = 0; i < ls.n; i++) if (z_of(L, ls.v[i]) < 0) emit_layer(L, ls.v[i], depth + 1);
+    L->tf_ctx_bi = tfl ? bi : outer_ctx;   // a nested layer restored its own value
     L->alpha = saved_alpha;
     L->fixed_ctx = saved_fixed;
     if (bi == L->root) emit_flow(L, bi, 0);
@@ -1081,6 +1197,8 @@ static void emit_layer(struct wlayout* L, int bi, int depth) {
     for (int i = 0; i < nclip; i++) di_add(L, DI_UNCLIP, 0, 0, 0, 0, 0);
     L->alpha = saved_alpha;
     L->fixed_ctx = saved_fixed;
+    if (tfl) emit_tf_pop(L);
+    L->tf_ctx_bi = outer_ctx;
     w_free(ls.v);
 }
 
@@ -1102,10 +1220,13 @@ void lay_emit(struct wlayout* L) {
     L->ndbg = 0;
     L->nrad = 0;
     L->nhits = 0;
+    L->ntf = 0;
     L->text.len = L->dl_text_base;
     L->alpha = 255;
     L->fixed_ctx = 0;
     L->poff_x = L->poff_y = 0;     // same starting transform state the first emit ran with
     L->psx = L->psy = 65536;
+    L->hit_tf = -1;
+    L->tf_ctx_bi = -1;
     emit_layer(L, L->root, 0);
 }

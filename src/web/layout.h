@@ -25,7 +25,9 @@ enum {
     DI_WIDGET,    // form-control glyph: a = kind (checkbox/radio/select arrow...), b = state
     DI_MARKS,     // text-emphasis marks over a text run: ref -> dtext (a = baseline), emph_cp in the dtext
     DI_SVG,       // inline <svg>: a = DOM node, x y w h viewport
-    DI_BGIMG      // background image layer: x y w h (painting area), ref -> dbgimg
+    DI_BGIMG,     // background image layer: x y w h (painting area), ref -> dbgimg
+    DI_TF_PUSH,   // raster transform layer: x y w h = untransformed layer rect, ref -> dtf
+    DI_TF_POP
 };
 
 struct ditem {
@@ -68,6 +70,17 @@ struct dbgimg {
     uint8_t rx, ry;         // 1 = tiles repeat along this axis
 };
 
+// A raster transform layer (DI_TF_PUSH/DI_TF_POP): the subtree between the two
+// items is painted at the layer rect, then blitted through this affine.
+// The matrix maps document-space px -> document-space px in 16.16 (e/f in LU);
+// it already includes the element's scale, transform-origin and any axis-aligned
+// ancestor paint scale.
+struct dtf {
+    int32_t a, b, c, d, e, f;   // css matrix(a,b,c,d,e,f): x' = a*x + c*y + e, y' = b*x + d*y + f
+    int32_t lx, ly, lw, lh;     // LU: the layer rect in document space (lw/lh after ancestor scale)
+    int32_t parent;             // enclosing layer (-1): a hit region inside maps the point through it
+};
+
 // ---- hit regions --------------------------------------------------------------
 #define HIT_LINK  1
 #define HIT_FIELD 2      // text input / textarea / select
@@ -75,6 +88,7 @@ struct dbgimg {
 struct dhit {
     int32_t x, y, w, h;  // LU
     int32_t node;        // the <a>/<area> or control element
+    int32_t tfi;         // active raster transform layer (-1 none): map the point before testing
     uint8_t kind, fixed;
 };
 
@@ -101,6 +115,10 @@ int  wlay_doc_width(const struct wlayout* L);    // px
 uint32_t wlay_canvas_bg(const struct wlayout* L); // page background (ARGB)
 
 int  wlay_items(const struct wlayout* L, const struct ditem** items);
+const struct dtf* wlay_tf(const struct wlayout* L, int ref);
+// Map a document point into the untransformed space of hit region tfi (its raster transform
+// layer chain). Returns 0 when the point does not survive the inverse (degenerate layer).
+int  wlay_hit_inv(const struct wlayout* L, int tfi, int32_t* x, int32_t* y);
 const struct dborder* wlay_border(const struct wlayout* L, int ref);
 const struct dtext* wlay_text_ref(const struct wlayout* L, int ref);
 const struct dshadow* wlay_shadow(const struct wlayout* L, int ref);

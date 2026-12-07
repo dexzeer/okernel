@@ -1272,7 +1272,9 @@ int wdoc_hit(struct wdoc* d, int x, int y, int scroll_y, struct wdoc_hit* out) {
     int32_t X = PX(x), Y = PX(y), Yd = PX(y + scroll_y);
     for (int i = n - 1; i >= 0; i--) {
         int32_t yy = h[i].fixed ? Y : Yd;
-        if (X < h[i].x || X >= h[i].x + h[i].w || yy < h[i].y || yy >= h[i].y + h[i].h) continue;
+        int32_t hx = X, hy = yy;
+        if (h[i].tfi >= 0 && !wlay_hit_inv(d->L, h[i].tfi, &hx, &hy)) continue;
+        if (hx < h[i].x || hx >= h[i].x + h[i].w || hy < h[i].y || hy >= h[i].y + h[i].h) continue;
         out->node = h[i].node;
         out->kind = h[i].kind == HIT_LINK ? WDOC_HIT_LINK : h[i].kind == HIT_FIELD ? WDOC_HIT_FIELD : WDOC_HIT_BUTTON;
         if (out->kind == WDOC_HIT_LINK) {

@@ -133,6 +133,10 @@ struct wlayout {
     int nrad, caprad;
     struct dhit* hits;
     int nhits, caphits;
+    struct dtf* tf;               // raster transform layers (DI_TF_PUSH)
+    int ntf, captf;
+    int32_t hit_tf;               // active transform layer for hit regions being emitted (-1 none)
+    int32_t tf_ctx_bi;            // box whose transform layer emit_layer opened (-1 none)
     int32_t* node_box;            // DOM node -> first box (-1)
     int node_box_n;               // entries in node_box (DOM size at layout time)
     int32_t* rank;                // box -> paint order (1 = first painted), 0 = never painted: what hit testing stacks by

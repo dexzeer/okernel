@@ -1885,7 +1885,7 @@ void wlay_free(struct wlayout* L) {
     lay_reg_del(L);
     L->magic = 0;
     w_free(L->b); w_free(L->fr); wbuf_free(&L->text); w_free(L->di); w_free(L->bord);
-    w_free(L->dtx); w_free(L->dsh); w_free(L->dbg); w_free(L->rad); w_free(L->hits);
+    w_free(L->dtx); w_free(L->dsh); w_free(L->dbg); w_free(L->rad); w_free(L->hits); w_free(L->tf);
     w_free(L->node_box); w_free(L->fl); w_free(L->rank); w_free(L->ctr);
     for (int i = 0; i < L->nanon_chunk; i++) w_free(L->anon_chunk[i]);
     w_free(L);
@@ -1895,6 +1895,31 @@ int wlay_doc_height(const struct wlayout* L) { return lay_ok(L, "doc_height") ? 
 int wlay_doc_width(const struct wlayout* L) { return lay_ok(L, "doc_width") ? LU_ROUND(L->doc_w) : 0; }
 uint32_t wlay_canvas_bg(const struct wlayout* L) { return lay_ok(L, "canvas_bg") ? L->canvas_bg : 0xFFFFFFFFu; }
 int wlay_items(const struct wlayout* L, const struct ditem** items) { *items = L ? L->di : 0; return lay_ok(L, "items") ? L->ndi : 0; }
+const struct dtf* wlay_tf(const struct wlayout* L, int ref) { return (lay_ok(L, "tf") && ref >= 0 && ref < L->ntf) ? &L->tf[ref] : 0; }
+
+int wlay_hit_inv(const struct wlayout* L, int tfi, int32_t* x, int32_t* y) {
+    if (!lay_ok(L, "hit_inv") || tfi < 0 || tfi >= L->ntf) return 1;
+    int chain[16], nc = 0;
+    for (int t = tfi; t >= 0 && t < L->ntf && nc < 16; t = L->tf[t].parent) chain[nc++] = t;
+    for (int k = nc - 1; k >= 0; k--) {                 // outermost first
+        const struct dtf* m = &L->tf[chain[k]];
+        int32_t det = (int32_t)(((int64_t)m->a * m->d - (int64_t)m->b * m->c) >> 16);
+        if (det > -16 && det < 16) return 0;
+        int32_t sd = det < 0 ? -det : det;
+        int32_t s0 = det < 0 ? -m->a : m->a, s1 = det < 0 ? -m->b : m->b;
+        int32_t s2 = det < 0 ? -m->c : m->c, s3 = det < 0 ? -m->d : m->d;
+        int32_t ia = w_div64((int64_t)s3 << 16, sd);
+        int32_t ib = w_div64(-(int64_t)s1 << 16, sd);
+        int32_t ic = w_div64(-(int64_t)s2 << 16, sd);
+        int32_t id = w_div64((int64_t)s0 << 16, sd);
+        int32_t ie = -(int32_t)(((int64_t)ia * m->e + (int64_t)ic * m->f) >> 16);
+        int32_t iff = -(int32_t)(((int64_t)ib * m->e + (int64_t)id * m->f) >> 16);
+        int32_t nx = (int32_t)(((int64_t)ia * *x + (int64_t)ic * *y) >> 16) + ie;
+        int32_t ny = (int32_t)(((int64_t)ib * *x + (int64_t)id * *y) >> 16) + iff;
+        *x = nx; *y = ny;
+    }
+    return 1;
+}
 const struct dborder* wlay_border(const struct wlayout* L, int ref) { return lay_ok(L, "border") ? &L->bord[ref] : 0; }
 const struct dtext* wlay_text_ref(const struct wlayout* L, int ref) { return lay_ok(L, "text_ref") ? &L->dtx[ref] : 0; }
 const struct dshadow* wlay_shadow(const struct wlayout* L, int ref) { return lay_ok(L, "shadow") ? &L->dsh[ref] : 0; }

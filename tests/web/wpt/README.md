@@ -104,6 +104,32 @@ Areas probed and left out (net-negative or feature-less): css-logical (0), css-s
 css-gaps 5.8%, css-shapes 3.9%, css-shadow 14%, css-will-change 14%, css-nesting 17.6%, css-forms 20%, css-viewport 13.9%,
 css-content 12.5%, css-highlight-api 12.6%, motion 8.2%, compositing 8.5%, css-layout-api 4.4%, css-paint-api 1.7%.
 
+## What changed on 2026-12-07 (raster transform stack: HTML rotate/skew/matrix)
+
+- **General 2D transforms paint** (`lay_dl.c` + `paint.c`): a box whose styled matrix has `b`/`c`
+  nonzero (rotate, skew, matrix, rotate3D around z, rotateZ) emits `DI_TF_PUSH`/`DI_TF_POP`; the
+  painter renders the subtree into a layer buffer pre-filled with the *warped destination* (every
+  layer pixel holds the backdrop sampled from where that pixel will land), so the subtree
+  composites over the right background and the blit is a straight copy through the inverse affine —
+  antialiased edges and transparency stay correct without an alpha channel in the surface. The
+  blit works in LU with pixel-centre sampling and exact layer origins.
+- **Stacking**: a general transform makes the box a stacking context (`is_layer`/`creates_ctx`), so
+  hoisted positioned descendants (dropdowns, fixed headers) rotate with their ancestor.
+  `emit_layer` opens the layer; `emit_atomic_or_block` must not open a second one for the same box
+  (`L->tf_ctx_bi`).
+- **Hit testing**: hit regions carry the active layer index (`dhit.tfi`) and `wdoc_hit` inverse-maps
+  the pointer through the chain, so links/buttons inside rotated content still hit.
+- **Parsing**: `skew(ax[, ay])`, `rotate3d(x,y,z,a)` when x = y = 0, `rotateZ(a)`. The matrix
+  composition now uses the css layout (`x' = a*x + c*y + e`) like `svg.c` always did; composing in
+  row-major order had transposed every rotation and swapped `skewX` with `skewY`.
+- **Found on the way**: `clip` with every side still auto was treated as `rect(0 0 0 0)`, clipping
+  every absolute box to its own border box (and making every transformed absolute box's content
+  vanish); `w_div64` needs a positive divisor, so a reflection (det < 0) has to negate both sides;
+  a layer origin rounded to whole pixels shifted the blit by one.
+- css-transforms 446 -> 453 of 798 (56.9%). 21 tests fixed, 14 flipped. The remaining failures are
+  dominated by real 3D (perspective, rotateX/Y, preserve-3d, backface-visibility, matrix3d) and by
+  reftest references built from border triangles (our border painter draws them as rectangles).
+
 ## What changed on 2026-11-06 (overnight batch: @counter-style, abspos 10.3.7, grid placement, svg: prefixes, escapes)
 
 - **@counter-style at-rules** (`css_parse.c` + `cstyles.c/h` + `lay_tree.c` + `css_style.c`): custom counter styles now
@@ -124,8 +150,7 @@ css-content 12.5%, css-highlight-api 12.6%, motion 8.2%, compositing 8.5%, css-l
 - **Grid item placement per css-grid-1 8.5** (`lay_grid.c`): the placement is now three phases (definite, one-axis-locked,
   cursor walk) instead of a single row-flow pass; grid-auto-flow: column and dense parse through; abspos children with
   definite grid lines get their grid area as the containing block and static position.
-- Diagnosed and parked: transform painting for HTML boxes needs a raster transform stack (283 2D-only css-transforms
-  fails); multicol pagination into column rows; inline-block replaced img intrinsic width.
+- Diagnosed and parked: multicol pagination into column rows; inline-block replaced img intrinsic width.
 
 ## What changed on 2026-11-05 (svg transforms + gradients)
 

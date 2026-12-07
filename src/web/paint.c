@@ -422,6 +422,139 @@ static void paint_widget(struct wsurf* s, int x, int y, int w, int h, int kind, 
     }
 }
 
+// ---- raster transform layers ---------------------------------------------------------
+// DI_TF_PUSH paints a transformed subtree into a layer buffer and DI_TF_POP blits it
+// through the inverse matrix. The buffer starts as the *warped destination*: every layer
+// pixel holds the backdrop sampled where that pixel will land, so the subtree composites
+// over the correct background and the final blit is a straight copy (antialiased edges
+// and transparent areas stay right without an alpha channel in the surface).
+#define TF_MAX_DEPTH 8
+#define TF_MAX_PX    (16u * 1024u * 1024u)     // refuse layers larger than 16 Mpx
+
+struct tflayer {
+    uint32_t* buf;
+    int bw, bh;
+    int32_t ox, oy;              // document px of buf[0]
+    int32_t m[6];                // document px -> document px, 16.16
+    int32_t offx_lu, offy_lu;    // caller's surface origin (document LU)
+    int32_t sc;                  // scroll subtracted from the layer's y (0 for fixed)
+    uint32_t* spx; int sw, sh, ss;
+    int clip[4];
+};
+
+static int tf_push_layer(struct wsurf* s, const struct ditem* d, const struct dtf* t, int32_t scroll_px,
+                         int32_t* offx_lu, int32_t* offy_lu, struct tflayer* ly) {
+    int bw = LU_ROUND(d->w), bh = LU_ROUND(d->h);
+    if (bw <= 0 || bh <= 0 || (uint32_t)bw * (uint32_t)bh > TF_MAX_PX) return 0;
+    uint32_t* buf = (uint32_t*)w_malloc((size_t)bw * (size_t)bh * 4);
+    if (!buf) return 0;
+    int32_t ox = d->x, oy = d->y;                       // document LU of buf[0]
+    int64_t a = t->a, b = t->b, c = t->c, dd = t->d, e = t->e, f = t->f;
+    int64_t pox = *offx_lu, poy = (int64_t)*offy_lu + PX(scroll_px);
+    for (int j = 0; j < bh; j++) {
+        int64_t uy = (int64_t)oy + PX(j) + 32;          // LU, pixel centre
+        uint32_t* row = buf + (size_t)j * bw;
+        for (int i = 0; i < bw; i++) {
+            int64_t ux = (int64_t)ox + PX(i) + 32;
+            int64_t dx = (((a * ux + c * uy) >> 16) + e - pox) >> 6;
+            int64_t dy = (((b * ux + dd * uy) >> 16) + f - poy) >> 6;
+            row[i] = (dx >= 0 && dy >= 0 && dx < s->w && dy < s->h)
+                ? s->px[(size_t)dy * s->stride + dx] : 0;
+        }
+    }
+    ly->buf = buf; ly->bw = bw; ly->bh = bh;
+    ly->ox = ox; ly->oy = oy; ly->sc = scroll_px;       // ox/oy in LU
+    ly->m[0] = t->a; ly->m[1] = t->b; ly->m[2] = t->c; ly->m[3] = t->d;
+    ly->m[4] = t->e; ly->m[5] = t->f;
+    ly->offx_lu = *offx_lu; ly->offy_lu = *offy_lu;
+    ly->spx = s->px; ly->sw = s->w; ly->sh = s->h; ly->ss = s->stride;
+    ly->clip[0] = s->cx0; ly->clip[1] = s->cy0; ly->clip[2] = s->cx1; ly->clip[3] = s->cy1;
+    *offx_lu = ox;
+    *offy_lu = oy;
+    // the caller's clip, expressed in layer coordinates (it was applied in the parent's)
+    int32_t sx0 = (ox - ly->offx_lu) >> 6;
+    int32_t sy0 = (oy - (ly->offy_lu + PX(scroll_px))) >> 6;
+    int cx0 = ly->clip[0] - sx0, cy0 = ly->clip[1] - sy0;
+    int cx1 = ly->clip[2] - sx0, cy1 = ly->clip[3] - sy0;
+    if (cx0 < 0) cx0 = 0;
+    if (cy0 < 0) cy0 = 0;
+    if (cx1 > bw) cx1 = bw;
+    if (cy1 > bh) cy1 = bh;
+    s->px = buf; s->w = bw; s->h = bh; s->stride = bw;
+    s->cx0 = cx0; s->cy0 = cy0; s->cx1 = cx1; s->cy1 = cy1;
+    return 1;
+}
+
+static void tf_pop_layer(struct wsurf* s, struct tflayer* ly,
+                         int32_t* offx_lu, int32_t* offy_lu) {
+    if (!ly->buf) return;
+    uint32_t* buf = ly->buf;
+    int bw = ly->bw, bh = ly->bh;
+    int32_t ox = ly->ox, oy = ly->oy;                   // document LU
+    s->px = ly->spx; s->w = ly->sw; s->h = ly->sh; s->stride = ly->ss;
+    s->cx0 = ly->clip[0]; s->cy0 = ly->clip[1]; s->cx1 = ly->clip[2]; s->cy1 = ly->clip[3];
+    *offx_lu = ly->offx_lu; *offy_lu = ly->offy_lu;
+    ly->buf = 0;
+
+    int64_t pox = *offx_lu, poy = (int64_t)*offy_lu + PX(ly->sc);
+    int64_t a = ly->m[0], b = ly->m[1], c = ly->m[2], d = ly->m[3];
+    int32_t det = (int32_t)(((int64_t)a * d - (int64_t)b * c) >> 16);
+    uint32_t* dst = s->px;
+    int ds = s->stride;
+    int32_t bx = (ox - pox) >> 6, by = (oy - poy) >> 6;
+    if (det > -16 && det < 16) {                 // degenerate: copy the rect through
+        for (int j = 0; j < bh; j++) {
+            int Y = by + j;
+            if (Y < s->cy0 || Y >= s->cy1) continue;
+            for (int i = 0; i < bw; i++) {
+                int X = bx + i;
+                if (X < s->cx0 || X >= s->cx1) continue;
+                dst[(size_t)Y * ds + X] = buf[(size_t)j * bw + i];
+            }
+        }
+        w_free(buf);
+        return;
+    }
+    // w_div64 wants a positive divisor; a reflection has det < 0, so negate both sides
+    int32_t sd = det < 0 ? -det : det;
+    int32_t s0 = det < 0 ? -ly->m[0] : ly->m[0], s1 = det < 0 ? -ly->m[1] : ly->m[1];
+    int32_t s2 = det < 0 ? -ly->m[2] : ly->m[2], s3 = det < 0 ? -ly->m[3] : ly->m[3];
+    int32_t ia = w_div64((int64_t)s3 << 16, sd);
+    int32_t ib = w_div64(-(int64_t)s1 << 16, sd);
+    int32_t ic = w_div64(-(int64_t)s2 << 16, sd);
+    int32_t id = w_div64((int64_t)s0 << 16, sd);
+    int32_t ie = -(int32_t)(((int64_t)ia * ly->m[4] + (int64_t)ic * ly->m[5]) >> 16);
+    int32_t iff = -(int32_t)(((int64_t)ib * ly->m[4] + (int64_t)id * ly->m[5]) >> 16);
+    // destination bounds: the four corners of the layer rect through the forward matrix
+    int32_t cx[4] = { ox, ox + PX(bw), ox, ox + PX(bw) }, cy[4] = { oy, oy, oy + PX(bh), oy + PX(bh) };
+    int32_t x0 = 0x7FFFFFFF, y0 = 0x7FFFFFFF, x1 = -0x7FFFFFFF, y1 = -0x7FFFFFFF;
+    for (int k = 0; k < 4; k++) {
+        int32_t dx = (int32_t)((((int64_t)ly->m[0] * cx[k] + (int64_t)ly->m[2] * cy[k]) >> 16)
+                               + ly->m[4] - pox) >> 6;
+        int32_t dy = (int32_t)((((int64_t)ly->m[1] * cx[k] + (int64_t)ly->m[3] * cy[k]) >> 16)
+                               + ly->m[5] - poy) >> 6;
+        if (dx < x0) x0 = dx; if (dy < y0) y0 = dy;
+        if (dx > x1) x1 = dx; if (dy > y1) y1 = dy;
+    }
+    if (x0 < s->cx0) x0 = s->cx0;
+    if (y0 < s->cy0) y0 = s->cy0;
+    if (x1 > s->cx1) x1 = s->cx1;
+    if (y1 > s->cy1) y1 = s->cy1;
+    for (int Y = y0; Y < y1; Y++) {
+        int64_t dcy = poy + PX(Y) + 32;              // destination centre, LU
+        uint32_t* row = dst + (size_t)Y * ds;
+        for (int X = x0; X < x1; X++) {
+            int64_t dcx = pox + PX(X) + 32;
+            int64_t ux = (((int64_t)ia * dcx + (int64_t)ic * dcy) >> 16) + ie;
+            int64_t uy = (((int64_t)ib * dcx + (int64_t)id * dcy) >> 16) + iff;
+            int64_t sx = (ux - ox) >> 6, sy = (uy - oy) >> 6;
+            if (sx < 0 || sy < 0 || sx >= bw || sy >= bh) continue;
+            row[X] = buf[(size_t)sy * bw + sx];
+        }
+    }
+    w_free(buf);
+}
+
 // ---- main ---------------------------------------------------------------------------------
 
 void wpaint(const struct wlayout* L, struct wsurf* s, int scroll_y, const struct wpaint_env* env) {
@@ -435,6 +568,9 @@ void wpaint(const struct wlayout* L, struct wsurf* s, int scroll_y, const struct
     int clips[64][4];
     int nclip = 0;
     int32_t scroll_lu = PX(scroll_y);
+    int32_t offx_lu = 0, offy_lu = 0;          // current surface origin (document LU)
+    struct tflayer tfstk[TF_MAX_DEPTH];
+    int ntf = 0;
     for (int i = 0; i < n; i++) {
         const struct ditem* d = &it[i];
         W_PROGRESS();
@@ -443,8 +579,18 @@ void wpaint(const struct wlayout* L, struct wsurf* s, int scroll_y, const struct
             if (nclip > 0) { nclip--; ws_pop_clip(s, clips[nclip]); }
             continue;
         }
-        int x = LU_ROUND(d->x), y = LU_ROUND(d->y - oy);
-        int w = LU_ROUND(d->x + d->w) - x, h = LU_ROUND(d->y - oy + d->h) - y;
+        if (d->kind == DI_TF_POP) {
+            if (ntf > 0) tf_pop_layer(s, &tfstk[--ntf], &offx_lu, &offy_lu);
+            continue;
+        }
+        int32_t ix = d->x - offx_lu, iy = d->y - oy - offy_lu;
+        int x = LU_ROUND(ix), y = LU_ROUND(iy);
+        int w = LU_ROUND(ix + d->w) - x, h = LU_ROUND(iy + d->h) - y;
+        if (d->kind == DI_TF_PUSH) {
+            const struct dtf* t = wlay_tf(L, d->ref);
+            if (t && ntf < TF_MAX_DEPTH && tf_push_layer(s, d, t, d->fixed ? 0 : scroll_y, &offx_lu, &offy_lu, &tfstk[ntf])) ntf++;
+            continue;
+        }
         if (d->kind == DI_CLIP) {
             if (nclip < 64) {
                 ws_push_clip(s, x, y, x + w, y + h, clips[nclip]);
@@ -461,7 +607,7 @@ void wpaint(const struct wlayout* L, struct wsurf* s, int scroll_y, const struct
             if (d->ref >= 0) {
                 const int32_t* r = wlay_radii(L, d->ref);
                 int32_t rs[4] = { SUB(r[0]), SUB(r[1]), SUB(r[2]), SUB(r[3]) };
-                fill_rrect_sub(s, SUB(d->x), SUB(d->y - oy), SUB(d->w), SUB(d->h), rs, c);
+                fill_rrect_sub(s, SUB(ix), SUB(iy), SUB(d->w), SUB(d->h), rs, c);
             } else ws_fill_rect(s, x, y, w, h, c);
             break;
         }
@@ -469,24 +615,24 @@ void wpaint(const struct wlayout* L, struct wsurf* s, int scroll_y, const struct
             ws_fill_rect(s, x, y, w > 0 ? w : 1, h > 0 ? h : 1, apply_alpha(d->color, d->alpha));
             break;
         case DI_BORDER:
-            paint_border(s, x, y, w, h, wlay_border(L, d->ref), d->alpha, SUB(d->x), SUB(d->y - oy), SUB(d->w), SUB(d->h));
+            paint_border(s, x, y, w, h, wlay_border(L, d->ref), d->alpha, SUB(ix), SUB(iy), SUB(d->w), SUB(d->h));
             break;
         case DI_TEXT: {
             const struct dtext* t = wlay_text_ref(L, d->ref);
             struct wfont f;
             f.family = t->family; f.bold = t->bold; f.italic = t->italic; f.px = t->px;
             f.webfont = t->webfont;
-            int32_t base = d->a - oy;
+            int32_t base = d->a - oy - offy_lu;
             uint32_t c = apply_alpha(d->color, d->alpha);
             if (y > s->cy1 || y + h < s->cy0) break;
-            wfont_draw(s, &f, d->x, base, c, text + t->t0, (int)t->tl, t->letter_sp, t->word_sp);
+            wfont_draw(s, &f, ix, base, c, text + t->t0, (int)t->tl, t->letter_sp, t->word_sp);
             if (t->deco) {
                 struct wfmetrics m;
                 wfont_metrics(&f, &m);
                 int th = t->px / 14;
                 if (th < 1) th = 1;
                 uint32_t dc = apply_alpha(t->deco_color ? t->deco_color : d->color, d->alpha);
-                int bx = LU_ROUND(d->x), bw = LU_ROUND(d->x + t->width) - bx;
+                int bx = LU_ROUND(ix), bw = LU_ROUND(ix + t->width) - bx;
                 int by = LU_ROUND(base);
                 if (t->deco & DECO_UNDERLINE) {
                     int uy = by + (t->px + 7) / 9;
@@ -518,7 +664,7 @@ void wpaint(const struct wlayout* L, struct wsurf* s, int scroll_y, const struct
             if (t->vmode) {
                 // vertical: the item rect is the annotation band (LU); one mark
                 // per base glyph cell along the band, centered across it
-                int32_t bx = d->x, by = d->y - oy, bw = d->w, bh = d->h;
+                int32_t bx = ix, by = iy, bw = d->w, bh = d->h;
                 int32_t em5 = m5.ascent + m5.descent;
                 int32_t at = t->vup ? by + bh : by;
                 for (uint32_t i = 0; i < t->tl;) {
@@ -537,8 +683,8 @@ void wpaint(const struct wlayout* L, struct wsurf* s, int scroll_y, const struct
                 }
                 break;
             }
-            int32_t base = d->a - oy;
-            int32_t at = d->x;
+            int32_t base = d->a - oy - offy_lu;
+            int32_t at = ix;
             for (uint32_t i = 0; i < t->tl;) {
                 uint32_t cp;
                 uint32_t n = (uint32_t)w_utf8_dec(txt + i, (int)(t->tl - i), &cp);
@@ -573,13 +719,13 @@ void wpaint(const struct wlayout* L, struct wsurf* s, int scroll_y, const struct
             if (!im && !is_svg) break;
             int o2[4];
             ws_push_clip(s, x, y, x + w, y + h, o2);
-            int32_t tw = bgi->iw, th = bgi->ih, ix = bgi->ix, iy = bgi->iy - oy;
+            int32_t tw = bgi->iw, th = bgi->ih, bix = bgi->ix - offx_lu, biy = bgi->iy - oy - offy_lu;
             int32_t stx = bgi->stepx > 0 ? bgi->stepx : tw, sty = bgi->stepy > 0 ? bgi->stepy : th;
             if (stx < 1) stx = 1;
             if (sty < 1) sty = 1;
             int32_t cx0 = s->cx0 << 6, cy0 = s->cy0 << 6, cx1 = s->cx1 << 6, cy1 = s->cy1 << 6;
             // the first tile that can reach the clip
-            int32_t sx = ix, sy = iy;
+            int32_t sx = bix, sy = biy;
             if (bgi->rx && sx + tw > cx0) sx -= ((sx + tw - cx0 - 1) / stx) * stx;
             else if (bgi->rx && sx + tw <= cx0) sx += ((cx0 - sx - tw) / stx) * stx;
             if (bgi->ry && sy + th > cy0) sy -= ((sy + th - cy0 - 1) / sty) * sty;
@@ -621,7 +767,7 @@ void wpaint(const struct wlayout* L, struct wsurf* s, int scroll_y, const struct
             for (int k = 0; k < 4; k++) {
                 ws_push_clip(s, bands[k][0], bands[k][1], bands[k][2], bands[k][3], o2);
                 if (s->cx0 < s->cx1 && s->cy0 < s->cy1)
-                    paint_shadow(s, d->x, d->y - oy, d->w, d->h, wlay_shadow(L, d->ref), apply_alpha(d->color, d->alpha));
+                    paint_shadow(s, ix, iy, d->w, d->h, wlay_shadow(L, d->ref), apply_alpha(d->color, d->alpha));
                 ws_pop_clip(s, o2);
             }
             break;
@@ -634,6 +780,7 @@ void wpaint(const struct wlayout* L, struct wsurf* s, int scroll_y, const struct
             break;
         }
     }
+    while (ntf > 0) tf_pop_layer(s, &tfstk[--ntf], &offx_lu, &offy_lu);
     while (nclip > 0) { nclip--; ws_pop_clip(s, clips[nclip]); }
     ws_pop_clip(s, old);
 }
@@ -719,6 +866,15 @@ static uint32_t item_sig(const struct wlayout* L, const struct ditem* d, const c
     case DI_SVG:
         *always = 1;                                          // its picture depends on DOM state the list does not carry
         break;
+    case DI_TF_PUSH: {
+        const struct dtf* t = wlay_tf(L, d->ref);
+        if (t) {
+            h = hm(h, (uint32_t)t->a); h = hm(h, (uint32_t)t->b); h = hm(h, (uint32_t)t->c);
+            h = hm(h, (uint32_t)t->d); h = hm(h, (uint32_t)t->e); h = hm(h, (uint32_t)t->f);
+        }
+        *always = 1;                                          // an animated transform repaints its area
+        break;
+    }
     case DI_CLIP:
         if (d->ref >= 0) { const int32_t* r = wlay_radii(L, d->ref); for (int i = 0; i < 4; i++) h = hm(h, (uint32_t)r[i]); }
         break;
@@ -742,7 +898,31 @@ static void owner_set(const uint32_t* px, const void* pc) {
     surf_owner[next & 15].px = px; surf_owner[next & 15].owner = pc; next++;
 }
 
-static void item_rect(const struct ditem* d, int32_t scroll_lu, int margin, int sw, int sh, struct drect* r) {
+static void item_rect(const struct wlayout* L, const struct ditem* d, int32_t scroll_lu, int margin, int sw, int sh, struct drect* r) {
+    if (d->kind == DI_TF_PUSH) {
+        // a transform layer paints the transformed image of its source rect, not the rect
+        const struct dtf* t = wlay_tf(L, d->ref);
+        if (t) {
+            int32_t oy = d->fixed ? 0 : scroll_lu;
+            int32_t xs[4] = { t->lx, t->lx + t->lw, t->lx, t->lx + t->lw };
+            int32_t ys[4] = { t->ly, t->ly, t->ly + t->lh, t->ly + t->lh };
+            int32_t bx0 = 0x7FFFFFFF, by0 = 0x7FFFFFFF, bx1 = -0x7FFFFFFF, by1 = -0x7FFFFFFF;
+            for (int k = 0; k < 4; k++) {
+                int32_t dx = (int32_t)(((int64_t)t->a * xs[k] + (int64_t)t->c * ys[k]) >> 16) + t->e;
+                int32_t dy = (int32_t)(((int64_t)t->b * xs[k] + (int64_t)t->d * ys[k]) >> 16) + t->f;
+                if (dx < bx0) bx0 = dx; if (dy < by0) by0 = dy;
+                if (dx > bx1) bx1 = dx; if (dy > by1) by1 = dy;
+            }
+            int m = margin > 8 ? margin : 8;
+            r->x0 = LU_ROUND(bx0) - m; r->y0 = LU_ROUND(by0 - oy) - m;
+            r->x1 = LU_ROUND(bx1) + m; r->y1 = LU_ROUND(by1 - oy) + m;
+            if (r->x0 < 0) r->x0 = 0;
+            if (r->y0 < 0) r->y0 = 0;
+            if (r->x1 > sw) r->x1 = sw;
+            if (r->y1 > sh) r->y1 = sh;
+            return;
+        }
+    }
     int32_t oy = d->fixed ? 0 : scroll_lu;
     int x = LU_ROUND(d->x), y = LU_ROUND(d->y - oy);
     int w = LU_ROUND(d->x + d->w) - x, h = LU_ROUND(d->y - oy + d->h) - y;
@@ -826,7 +1006,7 @@ long wpaint_inc(const struct wlayout* L, struct wsurf* s, int scroll_y, const st
         int always, margin;
         sig[i] = item_sig(L, &it[i], text, env, &always, &margin);
         alw[i] = (uint8_t)always;
-        item_rect(&it[i], scroll_lu, margin, s->w, s->h, &rc[i]);
+        item_rect(L, &it[i], scroll_lu, margin, s->w, s->h, &rc[i]);
     }
     long painted = total;
     int incremental = 0;
