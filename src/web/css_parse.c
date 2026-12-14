@@ -845,6 +845,8 @@ static const struct kw KW_OFIT[] = {
     {"scale-down", OF_SCALE_DOWN}, {0, 0}
 };
 static const struct kw KW_PEVENTS[] = { {"auto", 0}, {"none", 1}, {"all", 0}, {"visiblepainted", 0}, {0, 0} };
+static const struct kw KW_TSTYLE[] = { {"flat", 0}, {"preserve-3d", 1}, {0, 0} };
+static const struct kw KW_BACKFACE[] = { {"visible", 0}, {"hidden", 1}, {0, 0} };
 static const struct kw KW_DIR[] = { {"ltr", 0}, {"rtl", 1}, {0, 0} };
 static const struct kw KW_TOVER[] = { {"clip", 0}, {"ellipsis", 1}, {0, 0} };
 static const struct kw KW_BGBOX[] = { {"border-box", BGB_BORDER}, {"padding-box", BGB_PADDING}, {"content-box", BGB_CONTENT}, {"text", BGB_TEXT}, {0, 0} };
@@ -1906,6 +1908,10 @@ static const struct propdef PROPS[] = {
     {"scale", H_RAW, P_SCALE, 0, 0, 0},
     {"transform-origin", H_RAW, P_TFO, 0, 0, 0},
     {"transform-box", H_RAW, P_TBOX, 0, 0, 0},
+    {"transform-style", H_KW, P_TSTYLE, 0, 0, KW_TSTYLE},
+    {"backface-visibility", H_KW, P_BACKFACE, 0, 0, KW_BACKFACE},
+    {"perspective", H_RAW, P_PERSP, 0, 0, 0},
+    {"perspective-origin", H_RAW, P_PERSP_ORIGIN, 0, 0, 0},
     {"aspect-ratio", H_RAW, P_ASPECT_RATIO, 0, 0, 0},
     {"object-fit", H_KW, P_OBJECT_FIT, 0, 0, KW_OFIT},
     {"object-position", H_RAW, P_OBJECT_POS, 0, 0, 0},

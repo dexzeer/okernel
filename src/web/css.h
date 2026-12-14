@@ -192,8 +192,13 @@ struct wstyle {
     struct wlen translate_x, translate_y;
     int32_t scale_x, scale_y;  // transform scale, fixed point 65536 = 1.0
     int32_t tf_a, tf_b, tf_c, tf_d, tf_e, tf_f;  // general 2d transform (rotate/skew/matrix), 16.16
+    int32_t tf_persp;         // `perspective` distance in LU (0 = none): applies to the children
+    int32_t tf3d;             // index into the styleset's 4x4 pool (-1 none): a 3D transform (rotateX/Y, perspective(), matrix3d)
     uint8_t tf_gen, tf_decl, tfo_decl, tbox;  // tf used, transform declared, origin declared, transform-box
+    uint8_t tf_pstyle, tf_backface;   // transform-style (0 flat, 1 preserve-3d), backface-visibility (1 hidden)
     struct wlen tfo_x, tfo_y;  // transform-origin from the border box top-left
+    struct wlen tfo_z;         // transform-origin z (transform-origin: x y <length>)
+    struct wlen persp_x, persp_y;   // perspective-origin (default 50% 50%)
     // css animation (clock-driven; the driver interpolates rotate/translateY/opacity keyframes
     // into a per-node overlay the layout/DL read — never into the interned style blocks)
     int16_t anim_pad_;         // (the real fields live below: anim_name/anim_dur/anim_delay/anim_iter)
@@ -312,6 +317,16 @@ const struct wstyle* css_pseudo_of(const struct wstyleset* ss, int node, int whi
 // String pool access (content, grid templates, urls).
 const char* css_str(const struct wstyleset* ss, int32_t ref, int32_t len);
 const struct wgrad* css_grad(const struct wstyleset* ss, int idx);
+// The 4x4 (row-major, 16.16) a 3D transform reduced to (s->tf3d); NULL for an unknown index.
+const int64_t* css_m4(const struct wstyleset* ss, int idx);
+// Flatten the z = 0 plane of a 3D transform (plus its transform-origin, the ancestor paint
+// transform and the parent's perspective) into a 2D homography in document LU:
+//   x' = (((a*x + c*y) >> 16) + e) * 65536 / w,  y' likewise,  w = ((g*x + h*y) >> 16) + i
+// out[] = { a, b, c, d, e, f, g, h, i }. `facing` gets -1 when the plane's front side faces
+// away from the viewer (backface-visibility). Returns 0 when there is no transform.
+int css_tf_flatten(const struct wstyleset* ss, const struct wstyle* s, int32_t ox, int32_t oy,
+                   int32_t psx, int32_t psy, int32_t poffx, int32_t poffy,
+                   int32_t persp, int32_t pox, int32_t poy, int32_t out[9], int* facing);
 // Base URL resolution used for url() values (absolute URL into out).
 void css_resolve_url(const char* base, const char* rel, int rlen, char* out, int cap);
 

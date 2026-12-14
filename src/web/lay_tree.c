@@ -35,7 +35,7 @@ const char* lay_box_raw(struct wlayout* L, int bi, int* len) {
 // transform/translate/scale/rotate non-none: the element is the containing block for
 // absolutely-positioned descendants (CSS transforms spec), like position != static.
 static int tf_makes_containing_block(const struct wstyle* st) {
-    return st->tf_gen || st->translate_x.px || st->translate_x.pct || st->translate_y.px ||
+    return st->tf_gen || st->tf3d >= 0 || st->tf_persp || st->translate_x.px || st->translate_x.pct || st->translate_y.px ||
            st->translate_y.pct || st->scale_x != 65536 || st->scale_y != 65536 ||
            st->tf_a != 65536 || st->tf_b || st->tf_c || st->tf_d != 65536 || st->tf_e || st->tf_f;
 }

@@ -104,6 +104,40 @@ Areas probed and left out (net-negative or feature-less): css-logical (0), css-s
 css-gaps 5.8%, css-shapes 3.9%, css-shadow 14%, css-will-change 14%, css-nesting 17.6%, css-forms 20%, css-viewport 13.9%,
 css-content 12.5%, css-highlight-api 12.6%, motion 8.2%, compositing 8.5%, css-layout-api 4.4%, css-paint-api 1.7%.
 
+## What changed on 2026-12-12 (3D transforms: perspective, rotateX/Y, matrix3d)
+
+- **3D transform lists build a 4x4** (`css_style.c`): once a list contains rotateX/rotateY/rotateZ/
+  rotate3d/matrix3d/perspective()/translate3d/translateZ/scale3d/scaleZ, the whole list composes in a
+  row-major 16.16 `int64_t` matrix (kept in a per-styleset pool, `wstyle.tf3d` indexes it, interned by
+  value). `matrix3d()` is column-major with its translation column in px and its w row scaled for the
+  painter's LU coordinates; `perspective(d)` is `w = 1 - z/d`; `rotate3d` uses Rodrigues' formula.
+  The 2D `tf_a..tf_f` path is untouched for lists without a 3D function.
+- **Projection** (`css_tf_flatten`): the element's `transform-origin` (including the 3-value z form)
+  conjugates the matrix, the parent's `perspective`/`perspective-origin` applies as
+  `T(po)·P·T(-po)·A`, and the z = 0 plane reduces to a homography `(a..f, g,h,i)` plus a facing sign
+  for `backface-visibility: hidden`. The origin conjugation must be a full `T(o)·A·T(-o)` — a
+  translation-only shortcut leaves the vanishing point at the element's corner when the matrix already
+  carries a perspective row.
+- **Painting** (`paint.c`): a projective layer pre-fills the buffer through the forward map and blits
+  by solving the 2x2 inverse per destination pixel; a back-facing `backface-visibility: hidden` layer
+  is culled. Hit testing (`lay_main.c`) inverse-maps through the same homography.
+- **Stress hardening** (`tests/web/stress3d.py` under `SAN=-fsanitize=address,undefined`, 129
+  adversarial pages × several seeds): the 2x2 inverse is solved by `tf_solve2` (layout.h), which
+  shifts the terms down together first — with `perspective(1px)` the coefficients reach 2^34 and a
+  plain determinant overflows int64. `m4_mul` clamps its inputs/outputs, `rotate3d`'s axis is
+  clamped before squaring, and the paint-transform arithmetic (`di_add`, `emit_tf_push`, `item_rect`)
+  is int64 + clamped: `scale(1e9)` / `translate(-1e9px)` used to hit signed-overflow UB. Negative
+  left shifts in the blit became `* 65536`. A zero-area transform (`rotateX(90deg)`) now paints
+  nothing instead of the untransformed rect (that alone fixed 8 tests: `transform-singular-001`,
+  `rotateY`, `transform-table-006/007/008`, `3d-rendering-context-and-inline`). The 4x4 pool is
+  hashed: 32k distinct matrices cost 1.4 s linearly-scanned vs 0.24 s hashed.
+- css-transforms 453 -> 497 of 798 (62.4%). 59 tests fixed, 15 flipped. The flipped ones are almost
+  all `transform-style: preserve-3d` (nested 3D transforms are still flattened per layer, so e.g. four
+  `rotateX(45deg)` no longer compose to `rotateX(180deg)`) plus `backface-visibility` behind a
+  filter/blend, the individual `rotate` property, and a couple of 1-LU rounding near-misses
+  (`translate3d` 3px, `perspective` 1px) that exact reftests reject. `perspective()/rotateX/Y/
+  matrix3d/translateZ` themselves render correctly.
+
 ## What changed on 2026-12-07 (raster transform stack: HTML rotate/skew/matrix)
 
 - **General 2D transforms paint** (`lay_dl.c` + `paint.c`): a box whose styled matrix has `b`/`c`

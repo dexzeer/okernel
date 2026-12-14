@@ -2,6 +2,7 @@
 #define WEB_LAYOUT_H
 
 #include <stdint.h>
+#include "wcommon.h"     // w_div64 for tf_solve2
 #include "wdom.h"
 #include "css.h"
 
@@ -71,15 +72,50 @@ struct dbgimg {
 };
 
 // A raster transform layer (DI_TF_PUSH/DI_TF_POP): the subtree between the two
-// items is painted at the layer rect, then blitted through this affine.
-// The matrix maps document-space px -> document-space px in 16.16 (e/f in LU);
-// it already includes the element's scale, transform-origin and any axis-aligned
-// ancestor paint scale.
+// items is painted at the layer rect, then blitted through this projective map.
+// The map is a homography in document LU:
+//   x' = (((a*x + c*y) >> 16) + e) * 65536 / w,  y' likewise,  w = ((g*x + h*y) >> 16) + i
+// (g/h in 16.16 of 1/LU, i 16.16; a..d 16.16, e/f in LU). g = h = 0 with i = 65536 is the
+// plain affine case. It already includes the element's scale, transform-origin and any
+// axis-aligned ancestor paint scale.
 struct dtf {
-    int32_t a, b, c, d, e, f;   // css matrix(a,b,c,d,e,f): x' = a*x + c*y + e, y' = b*x + d*y + f
+    int32_t a, b, c, d, e, f;   // x' = a*x + c*y + e, y' = b*x + d*y + f (the z = 0 plane)
+    int32_t g, h, i;            // the perspective row (css-transforms-2 13): w = 1 - z/d
     int32_t lx, ly, lw, lh;     // LU: the layer rect in document space (lw/lh after ancestor scale)
     int32_t parent;             // enclosing layer (-1): a hit region inside maps the point through it
+    uint8_t cull;               // backface-visibility: hidden and the plane faces away — paint nothing
 };
+
+// Solve (a11,a12; a21,a22) . (u,v) = (rx,ry) in int64. With a strong perspective
+// (perspective(1px)) the coefficients reach 2^34, so a plain determinant overflows: the
+// terms are shifted down together first, which leaves the quotient unchanged. Returns 0
+// when the system is at (or past) the horizon.
+static inline int tf_solve2(int64_t a11, int64_t a12, int64_t a21, int64_t a22,
+                            int64_t rx, int64_t ry, int64_t* u, int64_t* v) {
+    uint64_t m = 0, t;
+    t = (uint64_t)(a11 < 0 ? -a11 : a11); if (t > m) m = t;
+    t = (uint64_t)(a12 < 0 ? -a12 : a12); if (t > m) m = t;
+    t = (uint64_t)(a21 < 0 ? -a21 : a21); if (t > m) m = t;
+    t = (uint64_t)(a22 < 0 ? -a22 : a22); if (t > m) m = t;
+    t = (uint64_t)(rx < 0 ? -rx : rx);     if (t > m) m = t;
+    t = (uint64_t)(ry < 0 ? -ry : ry);     if (t > m) m = t;
+    int k = 0;
+    while (m >= ((uint64_t)1 << 30)) { m >>= 1; k++; }
+    if (k) {
+        a11 >>= k; a12 >>= k; a21 >>= k; a22 >>= k; rx >>= k; ry >>= k;
+    }
+    int64_t det = a11 * a22 - a12 * a21;
+    int64_t sd = det < 0 ? -det : det;
+    int64_t sd0 = (2 * k < 63) ? (sd >> (2 * k)) : 0;    // the determinant at the original scale
+    if (sd0 < (1 << 12)) return 0;
+    int64_t nx = rx * a22 - ry * a12, ny = a11 * ry - a21 * rx;
+    if (det < 0) { nx = -nx; ny = -ny; }
+    while (sd >= ((int64_t)1 << 30)) { sd >>= 1; nx >>= 1; ny >>= 1; }
+    if (sd <= 0) return 0;
+    *u = w_div64(nx, (int32_t)sd);
+    *v = w_div64(ny, (int32_t)sd);
+    return 1;
+}
 
 // ---- hit regions --------------------------------------------------------------
 #define HIT_LINK  1

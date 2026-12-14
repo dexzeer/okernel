@@ -436,29 +436,49 @@ struct tflayer {
     int bw, bh;
     int32_t ox, oy;              // document px of buf[0]
     int32_t m[6];                // document px -> document px, 16.16
+    int32_t g, h, i;             // the perspective row: w = ((g*x + h*y) >> 16) + i (16.16)
     int32_t offx_lu, offy_lu;    // caller's surface origin (document LU)
     int32_t sc;                  // scroll subtracted from the layer's y (0 for fixed)
     uint32_t* spx; int sw, sh, ss;
     int clip[4];
+    uint8_t cull;
 };
+
+// 64-bit quotient with a denominator too large for w_div64: shift both sides down
+static int64_t tf_div(int64_t num, int64_t den) {
+    while (den >= ((int64_t)1 << 30)) { den >>= 1; num >>= 1; }
+    if (den <= 0) return 0;
+    return w_div64(num, (int32_t)den);
+}
 
 static int tf_push_layer(struct wsurf* s, const struct ditem* d, const struct dtf* t, int32_t scroll_px,
                          int32_t* offx_lu, int32_t* offy_lu, struct tflayer* ly) {
     int bw = LU_ROUND(d->w), bh = LU_ROUND(d->h);
+    if (t->cull) bw = bh = 1;                          // backface hidden: paint into a dead 1x1 layer
     if (bw <= 0 || bh <= 0 || (uint32_t)bw * (uint32_t)bh > TF_MAX_PX) return 0;
     uint32_t* buf = (uint32_t*)w_malloc((size_t)bw * (size_t)bh * 4);
     if (!buf) return 0;
     int32_t ox = d->x, oy = d->y;                       // document LU of buf[0]
     int64_t a = t->a, b = t->b, c = t->c, dd = t->d, e = t->e, f = t->f;
+    int64_t g = t->g, h = t->h, iw = t->i;
+    int proj = g || h || iw != 65536;
     int64_t pox = *offx_lu, poy = (int64_t)*offy_lu + PX(scroll_px);
     for (int j = 0; j < bh; j++) {
         int64_t uy = (int64_t)oy + PX(j) + 32;          // LU, pixel centre
         uint32_t* row = buf + (size_t)j * bw;
-        for (int i = 0; i < bw; i++) {
-            int64_t ux = (int64_t)ox + PX(i) + 32;
-            int64_t dx = (((a * ux + c * uy) >> 16) + e - pox) >> 6;
-            int64_t dy = (((b * ux + dd * uy) >> 16) + f - poy) >> 6;
-            row[i] = (dx >= 0 && dy >= 0 && dx < s->w && dy < s->h)
+        for (int k = 0; k < bw; k++) {
+            int64_t ux = (int64_t)ox + PX(k) + 32;
+            int64_t dx, dy;
+            if (proj) {
+                int64_t w16 = (((g * ux + h * uy) >> 16) + iw);
+                if (w16 < 16) { row[k] = 0; continue; }     // at or behind the eye
+                dx = tf_div(((((a * ux + c * uy) >> 16) + e - pox)) * 65536, w16) >> 6;
+                dy = tf_div(((((b * ux + dd * uy) >> 16) + f - poy)) * 65536, w16) >> 6;
+            } else {
+                dx = (((a * ux + c * uy) >> 16) + e - pox) >> 6;
+                dy = (((b * ux + dd * uy) >> 16) + f - poy) >> 6;
+            }
+            row[k] = (dx >= 0 && dy >= 0 && dx < s->w && dy < s->h)
                 ? s->px[(size_t)dy * s->stride + dx] : 0;
         }
     }
@@ -466,6 +486,7 @@ static int tf_push_layer(struct wsurf* s, const struct ditem* d, const struct dt
     ly->ox = ox; ly->oy = oy; ly->sc = scroll_px;       // ox/oy in LU
     ly->m[0] = t->a; ly->m[1] = t->b; ly->m[2] = t->c; ly->m[3] = t->d;
     ly->m[4] = t->e; ly->m[5] = t->f;
+    ly->g = t->g; ly->h = t->h; ly->i = t->i; ly->cull = t->cull;
     ly->offx_lu = *offx_lu; ly->offy_lu = *offy_lu;
     ly->spx = s->px; ly->sw = s->w; ly->sh = s->h; ly->ss = s->stride;
     ly->clip[0] = s->cx0; ly->clip[1] = s->cy0; ly->clip[2] = s->cx1; ly->clip[3] = s->cy1;
@@ -480,6 +501,7 @@ static int tf_push_layer(struct wsurf* s, const struct ditem* d, const struct dt
     if (cy0 < 0) cy0 = 0;
     if (cx1 > bw) cx1 = bw;
     if (cy1 > bh) cy1 = bh;
+    if (t->cull) cx0 = cy0 = cx1 = cy1 = 0;             // nothing may paint into it
     s->px = buf; s->w = bw; s->h = bh; s->stride = bw;
     s->cx0 = cx0; s->cy0 = cy0; s->cx1 = cx1; s->cy1 = cy1;
     return 1;
@@ -495,23 +517,64 @@ static void tf_pop_layer(struct wsurf* s, struct tflayer* ly,
     s->cx0 = ly->clip[0]; s->cy0 = ly->clip[1]; s->cx1 = ly->clip[2]; s->cy1 = ly->clip[3];
     *offx_lu = ly->offx_lu; *offy_lu = ly->offy_lu;
     ly->buf = 0;
+    if (ly->cull) { w_free(buf); return; }               // backface hidden: the layer painted nothing
 
     int64_t pox = *offx_lu, poy = (int64_t)*offy_lu + PX(ly->sc);
     int64_t a = ly->m[0], b = ly->m[1], c = ly->m[2], d = ly->m[3];
-    int32_t det = (int32_t)(((int64_t)a * d - (int64_t)b * c) >> 16);
+    int64_t g = ly->g, h = ly->h, iw = ly->i;
+    int proj = g || h || iw != 65536;
+    // destination bounds: the four corners of the layer rect through the forward map
+    int32_t cx[4] = { ox, ox + PX(bw), ox, ox + PX(bw) }, cy[4] = { oy, oy, oy + PX(bh), oy + PX(bh) };
+    int32_t x0 = 0x7FFFFFFF, y0 = 0x7FFFFFFF, x1 = -0x7FFFFFFF, y1 = -0x7FFFFFFF;
+    int nok = 0;
+    for (int k = 0; k < 4; k++) {
+        int64_t dx, dy;
+        if (proj) {
+            int64_t w16 = (((g * cx[k] + h * cy[k]) >> 16) + iw);
+            if (w16 < 16) continue;                     // a corner behind the eye: fall back to the clip
+            dx = tf_div(((((a * cx[k] + c * cy[k]) >> 16) + ly->m[4] - pox)) * 65536, w16) >> 6;
+            dy = tf_div(((((b * cx[k] + d * cy[k]) >> 16) + ly->m[5] - poy)) * 65536, w16) >> 6;
+        } else {
+            dx = (((a * cx[k] + c * cy[k]) >> 16) + ly->m[4] - pox) >> 6;
+            dy = (((b * cx[k] + d * cy[k]) >> 16) + ly->m[5] - poy) >> 6;
+        }
+        if (dx < x0) x0 = (int32_t)dx;
+        if (dy < y0) y0 = (int32_t)dy;
+        if (dx > x1) x1 = (int32_t)dx;
+        if (dy > y1) y1 = (int32_t)dy;
+        nok++;
+    }
+    if (nok < 4) { x0 = s->cx0; y0 = s->cy0; x1 = s->cx1; y1 = s->cy1; }
+    if (x0 < s->cx0) x0 = s->cx0;
+    if (y0 < s->cy0) y0 = s->cy0;
+    if (x1 > s->cx1) x1 = s->cx1;
+    if (y1 > s->cy1) y1 = s->cy1;
     uint32_t* dst = s->px;
     int ds = s->stride;
-    int32_t bx = (ox - pox) >> 6, by = (oy - poy) >> 6;
-    if (det > -16 && det < 16) {                 // degenerate: copy the rect through
-        for (int j = 0; j < bh; j++) {
-            int Y = by + j;
-            if (Y < s->cy0 || Y >= s->cy1) continue;
-            for (int i = 0; i < bw; i++) {
-                int X = bx + i;
-                if (X < s->cx0 || X >= s->cx1) continue;
-                dst[(size_t)Y * ds + X] = buf[(size_t)j * bw + i];
+    if (proj) {
+        // per destination pixel: solve (a - X*g) u + (c - X*h) v = X*i - e*2^16 for (u,v)
+        for (int Y = y0; Y < y1; Y++) {
+            int64_t dcy = poy + PX(Y) + 32;
+            uint32_t* row = dst + (size_t)Y * ds;
+            for (int X = x0; X < x1; X++) {
+                int64_t dcx = pox + PX(X) + 32;
+                int64_t a11 = a - ((dcx * g) >> 16), a12 = c - ((dcx * h) >> 16);
+                int64_t a21 = b - ((dcy * g) >> 16), a22 = d - ((dcy * h) >> 16);
+                int64_t rx = dcx * iw - ((int64_t)ly->m[4] * 65536);
+                int64_t ry = dcy * iw - ((int64_t)ly->m[5] * 65536);
+                int64_t u, v;
+                if (!tf_solve2(a11, a12, a21, a22, rx, ry, &u, &v)) continue;
+                int64_t sx = (u - ox) >> 6, sy = (v - oy) >> 6;
+                if (sx < 0 || sy < 0 || sx >= bw || sy >= bh) continue;
+                row[X] = buf[(size_t)sy * bw + sx];
             }
         }
+        w_free(buf);
+        return;
+    }
+    int64_t det64 = (((int64_t)a * d - (int64_t)b * c) >> 16);
+    int32_t det = (int32_t)(det64 > (1 << 26) ? (1 << 26) : det64 < -(1 << 26) ? -(1 << 26) : det64);
+    if (det > -16 && det < 16) {                 // a zero-area transform (rotateX(90deg)) shows nothing
         w_free(buf);
         return;
     }
@@ -519,27 +582,12 @@ static void tf_pop_layer(struct wsurf* s, struct tflayer* ly,
     int32_t sd = det < 0 ? -det : det;
     int32_t s0 = det < 0 ? -ly->m[0] : ly->m[0], s1 = det < 0 ? -ly->m[1] : ly->m[1];
     int32_t s2 = det < 0 ? -ly->m[2] : ly->m[2], s3 = det < 0 ? -ly->m[3] : ly->m[3];
-    int32_t ia = w_div64((int64_t)s3 << 16, sd);
-    int32_t ib = w_div64(-(int64_t)s1 << 16, sd);
-    int32_t ic = w_div64(-(int64_t)s2 << 16, sd);
-    int32_t id = w_div64((int64_t)s0 << 16, sd);
+    int32_t ia = w_div64((int64_t)s3 * 65536, sd);
+    int32_t ib = w_div64(-(int64_t)s1 * 65536, sd);
+    int32_t ic = w_div64(-(int64_t)s2 * 65536, sd);
+    int32_t id = w_div64((int64_t)s0 * 65536, sd);
     int32_t ie = -(int32_t)(((int64_t)ia * ly->m[4] + (int64_t)ic * ly->m[5]) >> 16);
     int32_t iff = -(int32_t)(((int64_t)ib * ly->m[4] + (int64_t)id * ly->m[5]) >> 16);
-    // destination bounds: the four corners of the layer rect through the forward matrix
-    int32_t cx[4] = { ox, ox + PX(bw), ox, ox + PX(bw) }, cy[4] = { oy, oy, oy + PX(bh), oy + PX(bh) };
-    int32_t x0 = 0x7FFFFFFF, y0 = 0x7FFFFFFF, x1 = -0x7FFFFFFF, y1 = -0x7FFFFFFF;
-    for (int k = 0; k < 4; k++) {
-        int32_t dx = (int32_t)((((int64_t)ly->m[0] * cx[k] + (int64_t)ly->m[2] * cy[k]) >> 16)
-                               + ly->m[4] - pox) >> 6;
-        int32_t dy = (int32_t)((((int64_t)ly->m[1] * cx[k] + (int64_t)ly->m[3] * cy[k]) >> 16)
-                               + ly->m[5] - poy) >> 6;
-        if (dx < x0) x0 = dx; if (dy < y0) y0 = dy;
-        if (dx > x1) x1 = dx; if (dy > y1) y1 = dy;
-    }
-    if (x0 < s->cx0) x0 = s->cx0;
-    if (y0 < s->cy0) y0 = s->cy0;
-    if (x1 > s->cx1) x1 = s->cx1;
-    if (y1 > s->cy1) y1 = s->cy1;
     for (int Y = y0; Y < y1; Y++) {
         int64_t dcy = poy + PX(Y) + 32;              // destination centre, LU
         uint32_t* row = dst + (size_t)Y * ds;
@@ -871,6 +919,8 @@ static uint32_t item_sig(const struct wlayout* L, const struct ditem* d, const c
         if (t) {
             h = hm(h, (uint32_t)t->a); h = hm(h, (uint32_t)t->b); h = hm(h, (uint32_t)t->c);
             h = hm(h, (uint32_t)t->d); h = hm(h, (uint32_t)t->e); h = hm(h, (uint32_t)t->f);
+            h = hm(h, (uint32_t)t->g); h = hm(h, (uint32_t)t->h); h = hm(h, (uint32_t)t->i);
+            h = hm(h, t->cull);
         }
         *always = 1;                                          // an animated transform repaints its area
         break;
@@ -907,12 +957,26 @@ static void item_rect(const struct wlayout* L, const struct ditem* d, int32_t sc
             int32_t xs[4] = { t->lx, t->lx + t->lw, t->lx, t->lx + t->lw };
             int32_t ys[4] = { t->ly, t->ly, t->ly + t->lh, t->ly + t->lh };
             int32_t bx0 = 0x7FFFFFFF, by0 = 0x7FFFFFFF, bx1 = -0x7FFFFFFF, by1 = -0x7FFFFFFF;
+            int proj = t->g || t->h || t->i != 65536, nok = 0;
             for (int k = 0; k < 4; k++) {
-                int32_t dx = (int32_t)(((int64_t)t->a * xs[k] + (int64_t)t->c * ys[k]) >> 16) + t->e;
-                int32_t dy = (int32_t)(((int64_t)t->b * xs[k] + (int64_t)t->d * ys[k]) >> 16) + t->f;
+                int32_t dx, dy;
+                if (proj) {
+                    int64_t w16 = (((int64_t)t->g * xs[k] + (int64_t)t->h * ys[k]) >> 16) + t->i;
+                    if (w16 < 16) continue;
+                    dx = (int32_t)tf_div(((((int64_t)t->a * xs[k] + (int64_t)t->c * ys[k]) >> 16) + t->e) * 65536, w16);
+                    dy = (int32_t)tf_div(((((int64_t)t->b * xs[k] + (int64_t)t->d * ys[k]) >> 16) + t->f) * 65536, w16);
+                } else {
+                    // int64 then clamp: a pathological matrix/offset overflows int32 here
+                    int64_t px = (((int64_t)t->a * xs[k] + (int64_t)t->c * ys[k]) >> 16) + t->e;
+                    int64_t py = (((int64_t)t->b * xs[k] + (int64_t)t->d * ys[k]) >> 16) + t->f;
+                    dx = (int32_t)(px > (1 << 28) ? (1 << 28) : px < -(1 << 28) ? -(1 << 28) : px);
+                    dy = (int32_t)(py > (1 << 28) ? (1 << 28) : py < -(1 << 28) ? -(1 << 28) : py);
+                }
                 if (dx < bx0) bx0 = dx; if (dy < by0) by0 = dy;
                 if (dx > bx1) bx1 = dx; if (dy > by1) by1 = dy;
+                nok++;
             }
+            if (nok < 4) { r->x0 = r->y0 = 0; r->x1 = sw; r->y1 = sh; return; }
             int m = margin > 8 ? margin : 8;
             r->x0 = LU_ROUND(bx0) - m; r->y0 = LU_ROUND(by0 - oy) - m;
             r->x1 = LU_ROUND(bx1) + m; r->y1 = LU_ROUND(by1 - oy) + m;

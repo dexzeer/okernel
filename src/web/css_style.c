@@ -165,6 +165,10 @@ struct wstyleset {
     int strhcap, nstr;
     struct wgrad* grads;
     int ngrad, capgrad;
+    int64_t* m4;              // 3D transforms (16 int64 each, 16.16, row-major), interned by value
+    int nm4, capm4;
+    int32_t* m4h;             // open-addressed table: bucket -> pool index + 1 (0 empty)
+    int capm4h;
     // custom property blocks (freed with the set)
     struct wcvars** vblocks;
     int nvb, capvb;
@@ -473,7 +477,7 @@ void css_set_free(struct wstyleset* ss) {
     csheet_free(&ss->hints);
     csheet_free(&ss->var_sh);
     w_free(ss->styles); w_free(ss->shash); w_free(ss->node_style); w_free(ss->node_pseudo);
-    wbuf_free(&ss->strpool); w_free(ss->strhash); w_free(ss->grads);
+    wbuf_free(&ss->strpool); w_free(ss->strhash); w_free(ss->grads); w_free(ss->m4); w_free(ss->m4h);
     for (int i = 0; i < ss->nvb; i++) w_free(ss->vblocks[i]);
     w_free(ss->vblocks);
     w_free(ss->refs); w_free(ss->bkeys); w_free(ss->bstart); w_free(ss->bcount);
@@ -1150,8 +1154,11 @@ static void initial_init(void) {
     s->translate_x = s->translate_y = wl_px(0);
     s->scale_x = s->scale_y = 65536;
     s->tfo_x = s->tfo_y = wl_px(0); s->tfo_x.pct = s->tfo_y.pct = 5000;
+    s->tfo_z = wl_px(0);
+    s->persp_x = s->persp_y = wl_px(0); s->persp_x.pct = s->persp_y.pct = 5000;
     s->tf_a = s->tf_d = 65536; s->tf_b = s->tf_c = s->tf_e = s->tf_f = 0;
     s->tf_gen = s->tf_decl = s->tfo_decl = s->tbox = 0;
+    s->tf_persp = 0; s->tf3d = -1; s->tf_pstyle = 0; s->tf_backface = 0;
     s->cstyle_idx = -1;
     s->vertical_align = VA_BASELINE;
     initial_ready = 1;
@@ -1837,6 +1844,192 @@ static void box_shadow(struct cctx* c, const char* s, int len) {
     }
 }
 
+// ---- 3D transform matrices ----------------------------------------------------------------
+// A transform list containing rotateX/rotateY/rotate3d/matrix3d/perspective() builds a 4x4
+// (row-major, 16.16, css layout: x' = m0*x + m1*y + m2*z + m3, ...). Layout flattens the z = 0
+// plane to a 2D homography, but a parent `perspective` consumes the z the transform produces,
+// so the whole matrix is kept in the styleset pool (interned by value, s->tf3d indexes it).
+struct wm4 { int64_t m[16]; };     // int64: a strong perspective times a large z overflows 16.16 int32
+
+static void m4_ident(struct wm4* o) { memset(o, 0, sizeof *o); o->m[0] = o->m[5] = o->m[10] = o->m[15] = 65536; }
+
+// a matrix entry beyond this is meaningless for a page and would overflow the products below
+#define M4_IN  (1 << 30)
+#define M4_OUT (1 << 26)
+
+static int64_t m4_cl(int64_t v, int64_t lim) { return v > lim ? lim : v < -lim ? -lim : v; }
+
+// o = a . b (b applies to the point first). Entries are clamped so a garbage matrix3d
+// (1e38 in a coefficient) cannot overflow the int64 products.
+static void m4_mul(struct wm4* o, const struct wm4* a, const struct wm4* b) {
+    struct wm4 r;
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++) {
+            int64_t s = 0;
+            for (int k = 0; k < 4; k++)
+                s += m4_cl(a->m[i * 4 + k], M4_IN) * m4_cl(b->m[k * 4 + j], M4_IN);
+            r.m[i * 4 + j] = m4_cl(s >> 16, M4_OUT);
+        }
+    *o = r;
+}
+
+// A page can carry thousands of distinct 3D transforms, so the pool is hashed: a linear
+// scan made interning quadratic (32k distinct matrices cost 1.4 s on a 0.18 s page).
+static uint32_t m4_hash(const struct wm4* v) {
+    uint32_t h = 2166136261u;
+    for (int i = 0; i < 16; i++) {
+        uint64_t x = (uint64_t)v->m[i];
+        h = (h ^ (uint32_t)x) * 16777619u;
+        h = (h ^ (uint32_t)(x >> 32)) * 16777619u;
+    }
+    return h;
+}
+
+// insert pool entry i into the table (capm4h is a power of two)
+static void m4_hput(struct wstyleset* ss, int i) {
+    uint32_t mask = (uint32_t)ss->capm4h - 1, b = m4_hash((const struct wm4*)&ss->m4[i * 16]) & mask;
+    while (ss->m4h[b]) b = (b + 1) & mask;
+    ss->m4h[b] = i + 1;
+}
+
+static void m4_hgrow(struct wstyleset* ss) {
+    int nc = ss->capm4h ? ss->capm4h * 2 : 64;
+    int32_t* n = (int32_t*)w_calloc((size_t)nc, sizeof(int32_t));
+    if (!n) return;
+    w_free(ss->m4h);
+    ss->m4h = n; ss->capm4h = nc;
+    for (int i = 0; i < ss->nm4; i++) m4_hput(ss, i);
+}
+
+static int m4_intern(struct wstyleset* ss, const struct wm4* v) {
+    if (ss->capm4h) {
+        uint32_t mask = (uint32_t)ss->capm4h - 1, b = m4_hash(v) & mask;
+        while (ss->m4h[b]) {
+            int idx = ss->m4h[b] - 1;
+            if (!memcmp(&ss->m4[idx * 16], v->m, sizeof v->m)) return idx;
+            b = (b + 1) & mask;
+        }
+    }
+    if (ss->nm4 >= ss->capm4) {
+        int nc = ss->capm4 ? ss->capm4 * 2 : 32;
+        int64_t* n = (int64_t*)w_realloc(ss->m4, (size_t)nc * 16 * sizeof(int64_t));
+        if (!n) return -1;
+        ss->m4 = n; ss->capm4 = nc;
+    }
+    memcpy(&ss->m4[ss->nm4 * 16], v->m, sizeof v->m);
+    int idx = ss->nm4++;
+    if (!ss->capm4h || (ss->nm4 + 1) * 2 > ss->capm4h) m4_hgrow(ss);
+    else m4_hput(ss, idx);
+    return idx;
+}
+
+const int64_t* css_m4(const struct wstyleset* ss, int idx) {
+    return (ss && idx >= 0 && idx < ss->nm4) ? &ss->m4[idx * 16] : 0;
+}
+
+int css_tf_flatten(const struct wstyleset* ss, const struct wstyle* s, int32_t ox, int32_t oy,
+                   int32_t psx, int32_t psy, int32_t poffx, int32_t poffy,
+                   int32_t persp, int32_t pox, int32_t poy, int32_t out[9], int* facing) {
+    if (!s) return 0;
+    const int64_t* src = s->tf3d >= 0 ? css_m4(ss, s->tf3d) : 0;
+    if (!src) return 0;
+    int32_t oz = wl_resolve(s->tfo_z, 0, 0);
+    struct wm4 A;
+    memcpy(A.m, src, sizeof A.m);
+    // transform-origin: A = T(o) . A . T(-o). The conjugation must also fold the origin
+    // into a perspective row already present in A (perspective() in the list, or a parent's
+    // perspective): a shortcut that only shifts the translation column anchors the vanishing
+    // point at the element's corner instead of its origin.
+    {
+        struct wm4 T1, T2;
+        m4_ident(&T1); T1.m[3] = -ox; T1.m[7] = -oy; T1.m[11] = -oz;
+        m4_ident(&T2); T2.m[3] =  ox; T2.m[7] =  oy; T2.m[11] =  oz;
+        m4_mul(&A, &A, &T1);
+        m4_mul(&A, &T2, &A);
+    }
+    // the parent's perspective projects the child's plane: A = T(po) . P . T(-po) . A
+    if (persp > 0) {
+        struct wm4 F, T1, T2;
+        m4_ident(&F);
+        int32_t dpx = persp >> 6;
+        if (dpx < 1) dpx = 1;
+        F.m[14] = -(int32_t)((int64_t)67108864 / dpx);   // w = 1 - z/d with z in LU, scaled so the row yields 16.16
+        m4_ident(&T1); T1.m[3] = -pox; T1.m[7] = -poy;
+        m4_ident(&T2); T2.m[3] = pox;  T2.m[7] = poy;
+        m4_mul(&A, &T1, &A);      // A = T(-po) . A
+        m4_mul(&A, &F, &A);       // A = F . T(-po) . A
+        m4_mul(&A, &T2, &A);      // A = T(po) . F . T(-po) . A
+    }
+    // the ancestor axis-aligned paint transform: A = P . A . P^-1
+    if (psx != 65536 || psy != 65536 || poffx || poffy) {
+        int32_t sx = psx ? psx : 65536, sy = psy ? psy : 65536;
+        struct wm4 P, Pi;
+        m4_ident(&P);  P.m[0] = sx;  P.m[5] = sy;  P.m[3] = poffx; P.m[7] = poffy;
+        m4_ident(&Pi); Pi.m[0] = (int32_t)w_div64((int64_t)65536 * 65536, sx);
+        Pi.m[5] = (int32_t)w_div64((int64_t)65536 * 65536, sy);
+        Pi.m[3] = -(int32_t)(((int64_t)Pi.m[0] * poffx) >> 16);
+        Pi.m[7] = -(int32_t)(((int64_t)Pi.m[5] * poffy) >> 16);
+        m4_mul(&A, &P, &A);
+        m4_mul(&A, &A, &Pi);
+    }
+    if (facing) *facing = A.m[10] > 0 ? 1 : -1;      // the transformed z axis: > 0 is the front side
+    for (int k = 0; k < 4; k++) {                    // keep the inverse well-conditioned
+        if (A.m[k] > (1 << 20)) A.m[k] = 1 << 20;
+        else if (A.m[k] < -(1 << 20)) A.m[k] = -(1 << 20);
+    }
+    // w = (g*x + h*y)/2^16 + i on the z = 0 plane: the z coefficient (m[14]) drops out
+    for (int k = 0; k < 3; k++) {
+        int64_t v = k < 2 ? A.m[12 + k] : A.m[15];
+        if (v > (1 << 26)) v = 1 << 26;
+        else if (v < -(1 << 26)) v = -(1 << 26);
+        out[6 + k] = (int32_t)v;
+    }
+    out[0] = (int32_t)A.m[0]; out[1] = (int32_t)A.m[4]; out[2] = (int32_t)A.m[1];
+    out[3] = (int32_t)A.m[5]; out[4] = (int32_t)A.m[3]; out[5] = (int32_t)A.m[7];
+    if (!out[8]) out[8] = 65536;
+    return 1;
+}
+
+// seed the 4x4 from the 2D state accumulated so far (the paint scale applies after the transform,
+// the same S . TF order emit_tf_push uses)
+static void m4_seed(struct wm4* M, const struct wstyle* st) {
+    m4_ident(M);
+    M->m[0] = (int32_t)(((int64_t)st->tf_a * st->scale_x) >> 16);
+    M->m[1] = (int32_t)(((int64_t)st->tf_c * st->scale_x) >> 16);
+    M->m[3] = (int32_t)(((int64_t)st->tf_e * st->scale_x) >> 16);
+    M->m[4] = (int32_t)(((int64_t)st->tf_b * st->scale_y) >> 16);
+    M->m[5] = (int32_t)(((int64_t)st->tf_d * st->scale_y) >> 16);
+    M->m[7] = (int32_t)(((int64_t)st->tf_f * st->scale_y) >> 16);
+}
+
+// compose a css 2D affine (a,b,c,d,e,f; e/f in LU) into the 4x4: x' = a*x + c*y + e
+static void m4_mul2d(struct wm4* M, int32_t ba, int32_t bb, int32_t bc, int32_t bd, int32_t be, int32_t bf) {
+    struct wm4 F;
+    m4_ident(&F);
+    F.m[0] = ba; F.m[1] = bc; F.m[3] = be;
+    F.m[4] = bb; F.m[5] = bd; F.m[7] = bf;
+    m4_mul(M, M, &F);
+}
+
+// compose a translation (LU) into the 4x4
+static void m4_mul_t(struct wm4* M, int32_t x, int32_t y, int32_t z) {
+    struct wm4 F;
+    m4_ident(&F);
+    F.m[3] = x; F.m[7] = y; F.m[11] = z;
+    m4_mul(M, M, &F);
+}
+
+static uint32_t m4_isqrt(uint64_t v) {
+    uint64_t r = 0, b = 1ULL << 62;
+    while (b > v) b >>= 2;
+    while (b) {
+        if (v >= r + b) { v -= r + b; r = (r >> 1) + b; }
+        else r >>= 1;
+        b >>= 2;
+    }
+    return (uint32_t)r;
+}
+
 // compose affine b (css matrix(a,b,c,d,e,f) argument order, applies first) into a
 // Layout convention (css-transforms-1 6.1): x' = a*x + c*y + e, y' = b*x + d*y + f.
 static void tf_mul(struct wstyle* st, int32_t ba, int32_t bb, int32_t bc, int32_t bd, int32_t be, int32_t bf) {
@@ -1850,6 +2043,21 @@ static void tf_mul(struct wstyle* st, int32_t ba, int32_t bb, int32_t bc, int32_
     st->tf_a = a2; st->tf_b = b2; st->tf_c = c2;
     st->tf_d = d2; st->tf_e = e2; st->tf_f = f2;
     st->tf_gen = 1;
+}
+
+// accumulate a length into a running translate: a list of huge translates overflows int32
+static void wl_acc(struct wlen* acc, struct wlen v) {
+    int64_t px = (int64_t)acc->px + v.px, pc = (int64_t)acc->pct + v.pct;
+    acc->px = (int32_t)(px > (1 << 28) ? (1 << 28) : px < -(1 << 28) ? -(1 << 28) : px);
+    acc->pct = (int32_t)(pc > (1 << 24) ? (1 << 24) : pc < -(1 << 24) ? -(1 << 24) : pc);
+}
+
+// One 2D function of a transform list: update the 2D state, and the 4x4 once a 3D function
+// has appeared (after that the 2D fields are dead weight, s->tf3d carries the transform).
+static void tf_op(struct wstyle* st, struct wm4* M, int* have3,
+                  int32_t ba, int32_t bb, int32_t bc, int32_t bd, int32_t be, int32_t bf) {
+    tf_mul(st, ba, bb, bc, bd, be, bf);
+    if (*have3) m4_mul2d(M, ba, bb, bc, bd, be, bf);
 }
 
 // an angle token in milli-degrees (deg/rad/grad/turn; bare numbers = deg)
@@ -1910,9 +2118,11 @@ static void anim_apply(struct cctx* c, const char* s, int len, int shorthand, in
 
 static void transform(struct cctx* c, const char* s, int len) {
     struct wstyle* st = c->s;
+    struct wm4 M; int have3 = 0;      // 4x4 accumulator: seeded by the first 3D function
     st->translate_x = st->translate_y = wl_px(0);
     st->tf_a = st->tf_d = 65536; st->tf_b = st->tf_c = st->tf_e = st->tf_f = 0;
     st->tf_gen = 0;
+    st->tf3d = -1;
     st->tf_decl = 1;
     cv_trim(&s, &len);
     if (w_ieq(s, len, "none")) return;
@@ -1954,12 +2164,31 @@ static void transform(struct cctx* c, const char* s, int len) {
             na++;
         }
         if (w_ieq(name, nl, "translate") || w_ieq(name, nl, "translate3d")) {
-            if (na >= 1) { st->translate_x.px += a[0].px; st->translate_x.pct += a[0].pct; }
-            if (na >= 2) { st->translate_y.px += a[1].px; st->translate_y.pct += a[1].pct; }
+            int32_t z = 0;
+            if (na >= 3 && w_ieq(name, nl, "translate3d")) z = wl_resolve(a[2], 0, 0);
+            if (z && !have3) { m4_seed(&M, st); have3 = 1; }
+            if (have3) {
+                // a percentage cannot be resolved here (the box size is a layout fact), so it
+                // stays in the layout offset, which shifts the whole layer: exact when the
+                // translate is the leftmost function, an approximation otherwise
+                int32_t tx = 0, ty = 0;
+                if (na >= 1) { tx = a[0].px; wl_acc(&st->translate_x, (struct wlen){ 0, a[0].pct }); }
+                if (na >= 2) { ty = a[1].px; wl_acc(&st->translate_y, (struct wlen){ 0, a[1].pct }); }
+                if (tx || ty || z) m4_mul_t(&M, tx, ty, z);
+            } else {
+                if (na >= 1) wl_acc(&st->translate_x, a[0]);
+                if (na >= 2) wl_acc(&st->translate_y, a[1]);
+            }
+        } else if (w_ieq(name, nl, "translatez")) {
+            int32_t z = na >= 1 ? wl_resolve(a[0], 0, 0) : 0;
+            if (z) {
+                if (!have3) { m4_seed(&M, st); have3 = 1; }
+                m4_mul_t(&M, 0, 0, z);
+            }
         } else if (w_ieq(name, nl, "translatex")) {
-            if (na >= 1) { st->translate_x.px += a[0].px; st->translate_x.pct += a[0].pct; }
+            if (na >= 1) wl_acc(&st->translate_x, a[0]);
         } else if (w_ieq(name, nl, "translatey")) {
-            if (na >= 1) { st->translate_y.px += a[0].px; st->translate_y.pct += a[0].pct; }
+            if (na >= 1) wl_acc(&st->translate_y, a[0]);
         } else if (w_ieq(name, nl, "scale") || w_ieq(name, nl, "scale3d")) {
             // scale(x [y]) / scale3d(x,y,z): unitless numbers (the args were
             // parsed as lengths above, so re-parse them here as numbers)
@@ -1972,15 +2201,77 @@ static void transform(struct cctx* c, const char* s, int len) {
                 else if (u == tl2 - 1 && t2[u] == '%') mv[nm++] = m / 100;   // a percentage: milli of the factor
                 else return;
             }
-            if (nm >= 1) st->scale_x = w_muldiv(st->scale_x, mv[0], 1000);
-            if (nm >= 2) st->scale_y = w_muldiv(st->scale_y, mv[1], 1000);
-            else if (nm == 1) st->scale_y = st->scale_x;
+            if (nm >= 3 && mv[2] != 1000 && !have3) { m4_seed(&M, st); have3 = 1; }
+            if (have3) {
+                struct wm4 F; m4_ident(&F);
+                int32_t sx = nm >= 1 ? mv[0] : 1000, sy = nm >= 2 ? mv[1] : sx, sz = nm >= 3 ? mv[2] : 1000;
+                F.m[0] = (int32_t)((int64_t)sx * 65536 / 1000);
+                F.m[5] = (int32_t)((int64_t)sy * 65536 / 1000);
+                F.m[10] = (int32_t)((int64_t)sz * 65536 / 1000);
+                m4_mul(&M, &M, &F);
+            } else {
+                if (nm >= 1) st->scale_x = w_muldiv(st->scale_x, mv[0], 1000);
+                if (nm >= 2) st->scale_y = w_muldiv(st->scale_y, mv[1], 1000);
+                else if (nm == 1) st->scale_y = st->scale_x;
+            }
         } else if (w_ieq(name, nl, "scalex")) {
             int32_t m; int u;
             if (na >= 1 && cv_number(args, al, &m, &u)) st->scale_x = w_muldiv(st->scale_x, m, 1000);
         } else if (w_ieq(name, nl, "scaley")) {
             int32_t m; int u;
             if (na >= 1 && cv_number(args, al, &m, &u)) st->scale_y = w_muldiv(st->scale_y, m, 1000);
+        } else if (w_ieq(name, nl, "scalez")) {
+            int32_t m; int u;
+            if (na >= 1 && cv_number(args, al, &m, &u) && m != 1000) {
+                if (!have3) { m4_seed(&M, st); have3 = 1; }
+                struct wm4 F; m4_ident(&F);
+                F.m[10] = (int32_t)((int64_t)m * 65536 / 1000);
+                m4_mul(&M, &M, &F);
+            }
+        } else if (w_ieq(name, nl, "perspective")) {
+            // perspective(d): w = 1 - z/d (css-transforms-2 6.2); z is 16.16 px, so the
+            // coefficient is 16.16 of 1/px
+            int32_t dpx = 0;
+            int32_t m; int u;
+            if (w_ieq_prefix(args, al, "calc(")) {
+                struct wlen w; if (calc_eval(c, args, al, st->font_size, &w, 0)) dpx = w.px >> 6;
+            } else if (cv_number(args, al, &m, &u)) {
+                int un = u < al ? cv_unit(args + u, al - u) : U_PX;
+                dpx = unit_lu(c, m, un < 0 ? U_PX : un, st->font_size) >> 6;
+            }
+            if (dpx < 1) dpx = 1;
+            if (dpx > 65536) dpx = 65536;
+            struct wm4 F; m4_ident(&F);
+            F.m[14] = -(int32_t)((int64_t)67108864 / dpx);   // w = 1 - z/d, z in LU (row yields 16.16)
+            if (!have3) { m4_seed(&M, st); have3 = 1; }
+            m4_mul(&M, &M, &F);
+        } else if (w_ieq(name, nl, "matrix3d")) {
+            // matrix3d(): 16 numbers, column-major (css-transforms-2 6.1) — the css matrix
+            // m41/m42/m43 are px, the rest are unitless
+            int32_t mv[16]; int nm = 0;
+            int q2 = 0; const char* t2; int tl2;
+            while (nm < 16 && cv_next_comma(args, al, &q2, &t2, &tl2)) {
+                int32_t m; int u;
+                if (!cv_number(t2, tl2, &m, &u) || u != tl2) return;
+                mv[nm++] = m;
+            }
+            if (nm == 16) {
+                struct wm4 F;
+                for (int r = 0; r < 4; r++)
+                    for (int k = 0; k < 4; k++) {
+                        int32_t v = mv[k * 4 + r];
+                        // the w row: the linear coefficients are per px but the painter's x,y
+                        // are LU, so they carry 65536 (16.16) x 65536 / 64 (px -> LU) = 2^26;
+                        // the constant is a plain 16.16 value (w = 1 at identity)
+                        F.m[r * 4 + k] = (r < 3 && k == 3)
+                            ? (int32_t)((int64_t)v * PX(1) / 1000)              // the translation column: px -> LU
+                            : (r == 3)
+                                ? (int32_t)((int64_t)v * (k == 3 ? 65536 : 67108864) / 1000)
+                                : (int32_t)((int64_t)v * 65536 / 1000);
+                    }
+                if (!have3) { m4_seed(&M, st); have3 = 1; }
+                m4_mul(&M, &M, &F);
+            }
         } else if (w_ieq(name, nl, "matrix")) {
             // matrix(a,b,c,d,e,f): translation and pure scale (b = c = 0, a/d > 0);
             // anything else (rotation/skew) is unsupported: the whole op is skipped
@@ -1996,11 +2287,11 @@ static void transform(struct cctx* c, const char* s, int len) {
                     // general matrix (rotation/skew): kept for svg painting
                     int32_t m6[6];
                     for (int k = 0; k < 6; k++) m6[k] = (int32_t)w_div64((int64_t)mv[k] * 65536, 1000);
-                    tf_mul(st, m6[0], m6[1], m6[2], m6[3], m6[4], m6[5]);
+                    tf_op(st, &M, &have3, m6[0], m6[1], m6[2], m6[3], m6[4], m6[5]);
                 } else {
                     // axis-aligned (negative a/d are 180-degree mirrors)
-                    st->translate_x.px += w_muldiv(mv[4], 65536, 1000);
-                    st->translate_y.px += w_muldiv(mv[5], 65536, 1000);
+                    wl_acc(&st->translate_x, (struct wlen){ w_muldiv(mv[4], 65536, 1000), 0 });
+                    wl_acc(&st->translate_y, (struct wlen){ w_muldiv(mv[5], 65536, 1000), 0 });
                     st->scale_x = w_muldiv(st->scale_x, mv[0], 1000);
                     st->scale_y = w_muldiv(st->scale_y, mv[3], 1000);
                 }
@@ -2023,17 +2314,17 @@ static void transform(struct cctx* c, const char* s, int len) {
                 cy = w_div64((int64_t)m3 * 65536, 1000);
                 have_c = 1;
             }
-            if (have_c) tf_mul(st, 65536, 0, 0, 65536, -cx, -cy);
-            tf_mul(st, ra, rb, rc, rd, re, rf);
-            if (have_c) tf_mul(st, 65536, 0, 0, 65536, cx, cy);
-            rot_sum += ang;
+            if (have_c) tf_op(st, &M, &have3, 65536, 0, 0, 65536, -cx, -cy);
+            tf_op(st, &M, &have3, ra, rb, rc, rd, re, rf);
+            if (have_c) tf_op(st, &M, &have3, 65536, 0, 0, 65536, cx, cy);
+            rot_sum = (int32_t)(((int64_t)rot_sum + ang) % 360000);
         } else if (w_ieq(name, nl, "skewx")) {
             int32_t ang = 0;
             int q2 = 0; const char* t2; int tl2;
             if (!cv_next_comma(args, al, &q2, &t2, &tl2) || !angle_of(t2, tl2, &ang)) return;
             int32_t sn = sin_deg[(ang / 1000 % 360 + 360) % 360];
             int32_t cs = sin_deg[((ang / 1000 + 90) % 360 + 360) % 360];
-            tf_mul(st, 65536, 0, cs ? (int32_t)w_div64((int64_t)sn * 65536, cs) : 0, 65536, 0, 0);   // matrix(1,0,tan,1)
+            tf_op(st, &M, &have3, 65536, 0, cs ? (int32_t)w_div64((int64_t)sn * 65536, cs) : 0, 65536, 0, 0);   // matrix(1,0,tan,1)
         } else if (w_ieq(name, nl, "skew")) {
             // skew(ax [, ay]) = skewX(ax) skewY(ay) (css-transforms-1 6.2): one composed matrix
             int32_t ang = 0, ang2 = 0;
@@ -2047,44 +2338,101 @@ static void transform(struct cctx* c, const char* s, int len) {
             cs = sin_deg[((ang2 / 1000 + 90) % 360 + 360) % 360];
             int32_t ty = cs ? (int32_t)w_div64((int64_t)sn * 65536, cs) : 0;
             // skewY(ay) . skewX(ax) = matrix(1+ty*tx, tx, ty, 1)
-            tf_mul(st, 65536 + (int32_t)(((int64_t)ty * tx) >> 16), tx, ty, 65536, 0, 0);
+            tf_op(st, &M, &have3, 65536 + (int32_t)(((int64_t)ty * tx) >> 16), tx, ty, 65536, 0, 0);
         } else if (w_ieq(name, nl, "rotate3d")) {
-            // rotate3d(x, y, z, a): a z-axis rotation is the 2D rotate (x = y = 0); other axes stay 3D
+            // rotate3d(x, y, z, a): a z-axis rotation is the 2D rotate (x = y = 0), any other
+            // axis is Rodrigues' rotation about the normalized axis (css-transforms-2 6.2)
             int32_t v[3]; int nv = 0, have_a = 0, ang = 0;
             int q2 = 0; const char* t2; int tl2;
             while (cv_next_comma(args, al, &q2, &t2, &tl2)) {
                 if (nv < 3) { int32_t m; int u; if (!cv_number(t2, tl2, &m, &u) || u != tl2) return; v[nv++] = m; }
                 else { if (!angle_of(t2, tl2, &ang)) return; have_a = 1; }
             }
-            if (nv == 3 && have_a && v[0] == 0 && v[1] == 0) {
+            if (nv == 3 && have_a) {
                 int32_t sn = sin_deg[(ang / 1000 % 360 + 360) % 360];
                 int32_t cs = sin_deg[((ang / 1000 + 90) % 360 + 360) % 360];
-                tf_mul(st, cs, sn, -sn, cs, 0, 0);
-                rot_sum += ang;
+                if (v[0] == 0 && v[1] == 0) {
+                    tf_op(st, &M, &have3, cs, sn, -sn, cs, 0, 0);
+                    rot_sum = (int32_t)(((int64_t)rot_sum + ang) % 360000);
+                } else {
+                    // only the axis direction matters: clamp the components so the squared
+                    // length cannot overflow int64 (rotate3d(1e9,1e9,1e9,a))
+                    for (int k = 0; k < 3; k++) v[k] = (int32_t)m4_cl(v[k], 32767);
+                    int64_t l2 = (int64_t)v[0] * v[0] + (int64_t)v[1] * v[1] + (int64_t)v[2] * v[2];
+                    uint32_t len = m4_isqrt((uint64_t)l2);
+                    if (len) {
+                        int32_t ux = (int32_t)((int64_t)v[0] * 65536 / (int32_t)len);
+                        int32_t uy = (int32_t)((int64_t)v[1] * 65536 / (int32_t)len);
+                        int32_t uz = (int32_t)((int64_t)v[2] * 65536 / (int32_t)len);
+                        int32_t C = 65536 - cs;
+                        int32_t xx = (int32_t)(((int64_t)C * ux >> 16) * ux >> 16);
+                        int32_t yy = (int32_t)(((int64_t)C * uy >> 16) * uy >> 16);
+                        int32_t zz = (int32_t)(((int64_t)C * uz >> 16) * uz >> 16);
+                        int32_t xy = (int32_t)(((int64_t)C * ux >> 16) * uy >> 16);
+                        int32_t xz = (int32_t)(((int64_t)C * ux >> 16) * uz >> 16);
+                        int32_t yz = (int32_t)(((int64_t)C * uy >> 16) * uz >> 16);
+                        int32_t sx = (int32_t)(((int64_t)sn * ux) >> 16);
+                        int32_t sy = (int32_t)(((int64_t)sn * uy) >> 16);
+                        int32_t sz = (int32_t)(((int64_t)sn * uz) >> 16);
+                        struct wm4 F;
+                        m4_ident(&F);
+                        F.m[0] = cs + xx;  F.m[1] = xy - sz;  F.m[2] = xz + sy;
+                        F.m[4] = xy + sz;  F.m[5] = cs + yy;  F.m[6] = yz - sx;
+                        F.m[8] = xz - sy;  F.m[9] = yz + sx;  F.m[10] = cs + zz;
+                        if (!have3) { m4_seed(&M, st); have3 = 1; }
+                        m4_mul(&M, &M, &F);
+                    }
+                }
             }
+        } else if (w_ieq(name, nl, "rotatex")) {
+            int32_t ang = 0;
+            int q2 = 0; const char* t2; int tl2;
+            if (!cv_next_comma(args, al, &q2, &t2, &tl2) || !angle_of(t2, tl2, &ang)) return;
+            int32_t sn = sin_deg[(ang / 1000 % 360 + 360) % 360];
+            int32_t cs = sin_deg[((ang / 1000 + 90) % 360 + 360) % 360];
+            struct wm4 F;
+            m4_ident(&F);
+            F.m[5] = cs; F.m[6] = -sn; F.m[9] = sn; F.m[10] = cs;
+            if (!have3) { m4_seed(&M, st); have3 = 1; }
+            m4_mul(&M, &M, &F);
+        } else if (w_ieq(name, nl, "rotatey")) {
+            int32_t ang = 0;
+            int q2 = 0; const char* t2; int tl2;
+            if (!cv_next_comma(args, al, &q2, &t2, &tl2) || !angle_of(t2, tl2, &ang)) return;
+            int32_t sn = sin_deg[(ang / 1000 % 360 + 360) % 360];
+            int32_t cs = sin_deg[((ang / 1000 + 90) % 360 + 360) % 360];
+            struct wm4 F;
+            m4_ident(&F);
+            F.m[0] = cs; F.m[2] = sn; F.m[8] = -sn; F.m[10] = cs;
+            if (!have3) { m4_seed(&M, st); have3 = 1; }
+            m4_mul(&M, &M, &F);
         } else if (w_ieq(name, nl, "rotatez")) {
             int32_t ang = 0;
             int q2 = 0; const char* t2; int tl2;
             if (!cv_next_comma(args, al, &q2, &t2, &tl2) || !angle_of(t2, tl2, &ang)) return;
             int32_t sn = sin_deg[(ang / 1000 % 360 + 360) % 360];
             int32_t cs = sin_deg[((ang / 1000 + 90) % 360 + 360) % 360];
-            tf_mul(st, cs, sn, -sn, cs, 0, 0);
-            rot_sum += ang;
+            tf_op(st, &M, &have3, cs, sn, -sn, cs, 0, 0);
+            rot_sum = (int32_t)(((int64_t)rot_sum + ang) % 360000);
         } else if (w_ieq(name, nl, "skewy")) {
             int32_t ang = 0;
             int q2 = 0; const char* t2; int tl2;
             if (!cv_next_comma(args, al, &q2, &t2, &tl2) || !angle_of(t2, tl2, &ang)) return;
             int32_t sn = sin_deg[(ang / 1000 % 360 + 360) % 360];
             int32_t cs = sin_deg[((ang / 1000 + 90) % 360 + 360) % 360];
-            tf_mul(st, 65536, cs ? (int32_t)w_div64((int64_t)sn * 65536, cs) : 0, 0, 65536, 0, 0);   // matrix(1,tan,0,1)
+            tf_op(st, &M, &have3, 65536, cs ? (int32_t)w_div64((int64_t)sn * 65536, cs) : 0, 0, 65536, 0, 0);   // matrix(1,tan,0,1)
         }
     }
     // axis-aligned total rotation folds into the html paint scale stack
     // (180 degrees +- the rounding of a radian-pi input)
     int32_t norm = ((rot_sum % 360000) + 360000) % 360000;
-    if (norm >= 180000 - 100 && norm <= 180000 + 100) {
+    if (!have3 && norm >= 180000 - 100 && norm <= 180000 + 100) {
         st->scale_x = -st->scale_x;
         st->scale_y = -st->scale_y;
+    }
+    if (have3) {
+        int idx = m4_intern(c->ss, &M);
+        st->tf3d = idx < 0 ? -1 : idx;
     }
 }
 
@@ -2808,8 +3156,13 @@ static void copy_prop(struct wstyle* dst, const struct wstyle* src, int p) {
         dst->shadow_color = src->shadow_color; dst->shadow_inset = src->shadow_inset; break;
     case P_TRANSFORM: dst->translate_x = src->translate_x; dst->translate_y = src->translate_y; dst->scale_x = src->scale_x; dst->scale_y = src->scale_y;
         dst->tf_a = src->tf_a; dst->tf_b = src->tf_b; dst->tf_c = src->tf_c; dst->tf_d = src->tf_d; dst->tf_e = src->tf_e; dst->tf_f = src->tf_f;
+        dst->tf3d = src->tf3d;
         dst->tf_gen = src->tf_gen; dst->tf_decl = src->tf_decl; break;
-    case P_TFO: dst->tfo_x = src->tfo_x; dst->tfo_y = src->tfo_y; dst->tfo_decl = src->tfo_decl; break;
+    case P_TFO: dst->tfo_x = src->tfo_x; dst->tfo_y = src->tfo_y; dst->tfo_z = src->tfo_z; dst->tfo_decl = src->tfo_decl; break;
+    case P_PERSP: dst->tf_persp = src->tf_persp; break;
+    case P_PERSP_ORIGIN: dst->persp_x = src->persp_x; dst->persp_y = src->persp_y; break;
+    case P_TSTYLE: dst->tf_pstyle = src->tf_pstyle; break;
+    case P_BACKFACE: dst->tf_backface = src->tf_backface; break;
     case P_ANIM: case P_ANIM_NAME: case P_ANIM_DUR: case P_ANIM_DELAY: case P_ANIM_ITER:
         dst->anim_name = src->anim_name; dst->anim_iter = src->anim_iter;
         dst->anim_dur = src->anim_dur; dst->anim_delay = src->anim_delay; break;
@@ -3250,13 +3603,13 @@ static void apply_decl(struct cctx* c, int p, const struct cdecl* d) {
         // one keyword the missing axis is center)
         raw = draw_of(c, d, &len);
         int q = 0; const char* t; int tl;
-        struct wlen vx = wl_px(0), vy = wl_px(0);
+        struct wlen vx = wl_px(0), vy = wl_px(0), vz = wl_px(0);
         vx.pct = 5000; vy.pct = 5000;
         int gotx = 0, goty = 0;
-        while ((!gotx || !goty) && cv_next(raw, len, &q, &t, &tl)) {
+        while ((!gotx || !goty || !vz.px) && cv_next(raw, len, &q, &t, &tl)) {
             struct wlen w = wl_px(0);
             int32_t m; int u;
-            int axis = 0;   // 1 = x, 2 = y
+            int axis = 0;   // 1 = x, 2 = y, 3 = z (a plain length: css-transforms-2 6.4)
             if (w_ieq(t, tl, "left")) { axis = 1; }
             else if (w_ieq(t, tl, "right")) { axis = 1; w.pct = 10000; }
             else if (w_ieq(t, tl, "top")) { axis = 2; }
@@ -3266,15 +3619,18 @@ static void apply_decl(struct cctx* c, int p, const struct cdecl* d) {
                 if (u < tl && t[u] == '%') { w.px = 0; w.pct = m / 10; }
                 else { int un = u < tl ? cv_unit(t + u, tl - u) : U_PX; w = wl_px(unit_lu(c, m, un < 0 ? U_PX : un, s->font_size)); }
                 axis = gotx ? 2 : 1;   // first bare length = x, second = y
+                if (gotx && goty) axis = 3;
             } else break;
             if (axis == 1 && !gotx) { vx = w; gotx = 1; }
             else if (axis == 2 && !goty) { vy = w; goty = 1; }
+            else if (axis == 3 && !vz.px && w.pct == 0) vz = w;
             else break;
         }
         if (gotx || goty) {
             if (!gotx) { vx.pct = 5000; vx.px = 0; }
             s->tfo_x = vx;
             s->tfo_y = vy;
+            s->tfo_z = vz;
             s->tfo_decl = 1;
         }
         break;
@@ -3287,6 +3643,47 @@ static void apply_decl(struct cctx* c, int p, const struct cdecl* d) {
         else if (w_ieq(raw, len, "content-box")) s->tbox = 3;
         else if (w_ieq(raw, len, "border-box")) s->tbox = 4;
         else s->tbox = 0;
+        break;
+    }
+    case P_TSTYLE: if (d->kind == VK_KW) s->tf_pstyle = (uint8_t)(d->a ? 1 : 0); break;
+    case P_BACKFACE: if (d->kind == VK_KW) s->tf_backface = (uint8_t)(d->a ? 1 : 0); break;
+    case P_PERSP: {
+        raw = draw_of(c, d, &len);
+        cv_trim(&raw, &len);
+        s->tf_persp = 0;
+        if (len && !w_ieq(raw, len, "none")) {
+            struct wlen w;
+            if (w_ieq_prefix(raw, len, "calc(")) { if (calc_eval(c, raw, len, s->font_size, &w, 0)) s->tf_persp = w.px; }
+            else { int32_t m; int u; if (cv_number(raw, len, &m, &u)) { int un = u < len ? cv_unit(raw + u, len - u) : U_PX; s->tf_persp = unit_lu(c, m, un < 0 ? U_PX : un, s->font_size); } }
+            if (s->tf_persp < PX(1)) s->tf_persp = 0;      // < 1px (or 0) is no perspective
+        }
+        break;
+    }
+    case P_PERSP_ORIGIN: {
+        // perspective-origin: [left|center|right|<lp>] [top|center|bottom|<lp>] (same shape as transform-origin)
+        raw = draw_of(c, d, &len);
+        int q = 0; const char* t; int tl;
+        struct wlen vx = wl_px(0), vy = wl_px(0);
+        vx.pct = 5000; vy.pct = 5000;
+        int gotx = 0, goty = 0;
+        while ((!gotx || !goty) && cv_next(raw, len, &q, &t, &tl)) {
+            struct wlen w = wl_px(0);
+            int32_t m; int u;
+            int axis = 0;
+            if (w_ieq(t, tl, "left")) axis = 1;
+            else if (w_ieq(t, tl, "right")) { axis = 1; w.pct = 10000; }
+            else if (w_ieq(t, tl, "top")) axis = 2;
+            else if (w_ieq(t, tl, "bottom")) { axis = 2; w.pct = 10000; }
+            else if (w_ieq(t, tl, "center")) { axis = gotx ? 2 : 1; w.pct = 5000; }
+            else if (cv_number(t, tl, &m, &u)) {
+                if (u < tl && t[u] == '%') { w.px = 0; w.pct = m / 10; }
+                else { int un = u < tl ? cv_unit(t + u, tl - u) : U_PX; w = wl_px(unit_lu(c, m, un < 0 ? U_PX : un, s->font_size)); }
+                axis = gotx ? 2 : 1;
+            }
+            if (axis == 1 && !gotx) { vx = w; gotx = 1; }
+            else if (axis == 2 && !goty) { vy = w; goty = 1; }
+        }
+        s->persp_x = vx; s->persp_y = vy;
         break;
     }
     case P_ASPECT_RATIO: raw = draw_of(c, d, &len); aspect_ratio(c, raw, len); break;
@@ -3948,6 +4345,8 @@ void css_compute_all(struct wstyleset* ss, int vw, int vh) {
     eval_mqs(ss);
     // reset computed data (styles are re-interned each pass)
     ss->nstyles = 0;
+    ss->nm4 = 0;
+    if (ss->m4h) memset(ss->m4h, 0, (size_t)ss->capm4h * sizeof(int32_t));
     for (int i = 0; i < ss->shcap; i++) ss->shash[i] = -1;
     for (int i = 0; i < ss->nvb; i++) w_free(ss->vblocks[i]);
     ss->nvb = 0;

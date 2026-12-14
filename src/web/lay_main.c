@@ -1903,15 +1903,27 @@ int wlay_hit_inv(const struct wlayout* L, int tfi, int32_t* x, int32_t* y) {
     for (int t = tfi; t >= 0 && t < L->ntf && nc < 16; t = L->tf[t].parent) chain[nc++] = t;
     for (int k = nc - 1; k >= 0; k--) {                 // outermost first
         const struct dtf* m = &L->tf[chain[k]];
-        int32_t det = (int32_t)(((int64_t)m->a * m->d - (int64_t)m->b * m->c) >> 16);
+        if (m->g || m->h || m->i != 65536) {
+            // projective: solve (a - X*g) u + (c - X*h) v = X*i - e*2^16 for (u,v)
+            int64_t a11 = m->a - (((int64_t)*x * m->g) >> 16), a12 = m->c - (((int64_t)*x * m->h) >> 16);
+            int64_t a21 = m->b - (((int64_t)*y * m->g) >> 16), a22 = m->d - (((int64_t)*y * m->h) >> 16);
+            int64_t rx = (int64_t)*x * m->i - ((int64_t)m->e * 65536), ry = (int64_t)*y * m->i - ((int64_t)m->f * 65536);
+            int64_t u, v;
+            if (!tf_solve2(a11, a12, a21, a22, rx, ry, &u, &v)) return 0;   // at the horizon
+            *x = (int32_t)u;
+            *y = (int32_t)v;
+            continue;
+        }
+        int64_t det64 = (((int64_t)m->a * m->d - (int64_t)m->b * m->c) >> 16);
+        int32_t det = (int32_t)(det64 > (1 << 26) ? (1 << 26) : det64 < -(1 << 26) ? -(1 << 26) : det64);
         if (det > -16 && det < 16) return 0;
         int32_t sd = det < 0 ? -det : det;
         int32_t s0 = det < 0 ? -m->a : m->a, s1 = det < 0 ? -m->b : m->b;
         int32_t s2 = det < 0 ? -m->c : m->c, s3 = det < 0 ? -m->d : m->d;
-        int32_t ia = w_div64((int64_t)s3 << 16, sd);
-        int32_t ib = w_div64(-(int64_t)s1 << 16, sd);
-        int32_t ic = w_div64(-(int64_t)s2 << 16, sd);
-        int32_t id = w_div64((int64_t)s0 << 16, sd);
+        int32_t ia = w_div64((int64_t)s3 * 65536, sd);
+        int32_t ib = w_div64(-(int64_t)s1 * 65536, sd);
+        int32_t ic = w_div64(-(int64_t)s2 * 65536, sd);
+        int32_t id = w_div64((int64_t)s0 * 65536, sd);
         int32_t ie = -(int32_t)(((int64_t)ia * m->e + (int64_t)ic * m->f) >> 16);
         int32_t iff = -(int32_t)(((int64_t)ib * m->e + (int64_t)id * m->f) >> 16);
         int32_t nx = (int32_t)(((int64_t)ia * *x + (int64_t)ic * *y) >> 16) + ie;

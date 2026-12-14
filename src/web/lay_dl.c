@@ -9,6 +9,13 @@
         (arr) = na_; (cap) = nc_; \
     } } while (0)
 
+// A pathological layout (scale(1e9), transform-origin: -1e9px) can push a coordinate or an
+// offset past int32; the paint-transform arithmetic below is done in int64 and clamped here
+// (2^28 LU = 4.2M px, far outside any surface, so clamping only keeps the math defined).
+static int32_t dl_cl64(int64_t v) {
+    return v > (1 << 28) ? (1 << 28) : v < -(1 << 28) ? -(1 << 28) : (int32_t)v;
+}
+
 static int di_add(struct wlayout* L, int kind, int32_t x, int32_t y, int32_t w, int32_t h, uint32_t color) {
     GROWARR(L->di, L->ndi, L->capdi, struct ditem);
     struct ditem* d = &L->di[L->ndi];
@@ -17,12 +24,12 @@ static int di_add(struct wlayout* L, int kind, int32_t x, int32_t y, int32_t w, 
     d->alpha = L->alpha;
     d->_pad = 0;
     if (L->psx != 65536 || L->psy != 65536 || L->poff_x || L->poff_y) {
-        x = w_muldiv(x, L->psx, 65536) + L->poff_x;
-        y = w_muldiv(y, L->psy, 65536) + L->poff_y;
-        w = w_muldiv(w, L->psx, 65536);
-        h = w_muldiv(h, L->psy, 65536);
-        if (w < 0) { x += w; w = -w; }      // a mirrored scale (180deg rotations) inverts the rect
-        if (h < 0) { y += h; h = -h; }
+        int64_t nx = (int64_t)w_muldiv(x, L->psx, 65536) + L->poff_x;
+        int64_t ny = (int64_t)w_muldiv(y, L->psy, 65536) + L->poff_y;
+        int64_t nw = w_muldiv(w, L->psx, 65536), nh = w_muldiv(h, L->psy, 65536);
+        if (nw < 0) { nx += nw; nw = -nw; }      // a mirrored scale (180deg rotations) inverts the rect
+        if (nh < 0) { ny += nh; nh = -nh; }
+        x = dl_cl64(nx); y = dl_cl64(ny); w = dl_cl64(nw); h = dl_cl64(nh);
     }
     d->x = x; d->y = y; d->w = w; d->h = h;
     d->color = color;
@@ -792,7 +799,7 @@ static int is_layer(struct wlayout* L, int bi) {
     struct lbox* b = &L->b[bi];
     if (!b->pst || (b->kind != LB_BLOCK && b->kind != LB_REPLACED)) return 0;
     if (b->pst->position != POS_STATIC) return 1;
-    return b->pst->tf_b || b->pst->tf_c;      // a general transform is a stacking context of its own
+    return b->pst->tf3d >= 0 || b->pst->tf_b || b->pst->tf_c || b->pst->tf_persp;   // a transform / perspective is a stacking context of its own
 }
 
 // Does this positioned box start a stacking context? (z-index other than auto, opacity < 1, fixed/sticky.) One that does not
@@ -801,7 +808,7 @@ static int is_layer(struct wlayout* L, int bi) {
 static int creates_ctx(struct wlayout* L, int bi) {
     const struct wstyle* s = L->b[bi].st;
     return !s->z_auto || s->opacity < 255 || s->position == POS_FIXED || s->position == POS_STICKY ||
-           s->tf_b || s->tf_c;                // transform: a stacking context (css-transforms-1 3)
+           s->tf3d >= 0 || s->tf_b || s->tf_c || s->tf_persp;   // transform / perspective: a stacking context (css-transforms-1 3)
 }
 
 struct layers { int* v; int n, cap; };
@@ -957,44 +964,66 @@ static void tf_bounds(struct wlayout* L, int bi, int depth, int32_t* x0, int32_t
 static int emit_tf_push(struct wlayout* L, int bi) {
     struct lbox* b = &L->b[bi];
     const struct wstyle* s = b->pst;
-    if (!s || (!s->tf_b && !s->tf_c)) return 0;
-    int32_t x0 = b->ax, y0 = b->ay, x1 = b->ax + b->w, y1 = b->ay + b->h;
+    if (!s || (s->tf3d < 0 && !s->tf_b && !s->tf_c)) return 0;
+    int32_t x0 = dl_cl64(b->ax), y0 = dl_cl64(b->ay);
+    int32_t x1 = dl_cl64((int64_t)b->ax + b->w), y1 = dl_cl64((int64_t)b->ay + b->h);
     tf_bounds(L, bi, 0, &x0, &y0, &x1, &y1);
     int32_t slack = PX(24);
-    x0 -= slack; y0 -= slack; x1 += slack; y1 += slack;
-    int32_t lw = x1 - x0, lh = y1 - y0;
+    x0 = dl_cl64((int64_t)x0 - slack); y0 = dl_cl64((int64_t)y0 - slack);
+    x1 = dl_cl64((int64_t)x1 + slack); y1 = dl_cl64((int64_t)y1 + slack);
+    int32_t lw = (int32_t)((int64_t)x1 - x0), lh = (int32_t)((int64_t)y1 - y0);
     // keep a pathological layer from eating the heap: such a box keeps the untransformed picture
     if (lw <= 0 || lh <= 0 || lw > PX(4096) || lh > PX(4096) || (int64_t)lw * lh > (int64_t)PX(4096) * PX(2048)) return 0;
-    // local matrix: M = S . TF in the css layout (x' = a*x + c*y + e, y' = b*x + d*y + f)
-    int32_t m[6];
-    m[0] = (int32_t)(((int64_t)s->tf_a * s->scale_x) >> 16);
-    m[1] = (int32_t)(((int64_t)s->tf_b * s->scale_y) >> 16);
-    m[2] = (int32_t)(((int64_t)s->tf_c * s->scale_x) >> 16);
-    m[3] = (int32_t)(((int64_t)s->tf_d * s->scale_y) >> 16);
-    int32_t ox = b->ax + wl_resolve(s->tfo_x, b->w, 0);
-    int32_t oy = b->ay + wl_resolve(s->tfo_y, b->h, 0);
-    m[4] = ox - (int32_t)(((int64_t)m[0] * ox + (int64_t)m[2] * oy) >> 16);
-    m[5] = oy - (int32_t)(((int64_t)m[1] * ox + (int64_t)m[3] * oy) >> 16);
-    // conjugate by the active axis-aligned paint transform (an ancestor scale): the
-    // subtree's items are emitted scaled, so the blit must be too.
-    if (L->psx != 65536 || L->psy != 65536 || L->poff_x || L->poff_y) {
-        int32_t psx = L->psx ? L->psx : 65536, psy = L->psy ? L->psy : 65536;
-        int32_t P[6], Pi[6], t1[6], t2[6];
-        P[0] = psx; P[1] = 0; P[2] = 0; P[3] = psy; P[4] = L->poff_x; P[5] = L->poff_y;
-        Pi[0] = (int32_t)w_div64((int64_t)65536 * 65536, psx); Pi[1] = 0; Pi[2] = 0;
-        Pi[3] = (int32_t)w_div64((int64_t)65536 * 65536, psy);
-        Pi[4] = (int32_t)(-((int64_t)L->poff_x * Pi[0] >> 16));
-        Pi[5] = (int32_t)(-((int64_t)L->poff_y * Pi[3] >> 16));
-        tf3_mul(t1, P, m);
-        tf3_mul(t2, t1, Pi);
-        for (int k = 0; k < 6; k++) m[k] = t2[k];
-    }
-    for (int k = 0; k < 4; k++) {                       // keep the inverse well-conditioned
-        if (m[k] > (1 << 20)) m[k] = 1 << 20;
-        else if (m[k] < -(1 << 20)) m[k] = -(1 << 20);
-    }
+    int32_t ox = dl_cl64((int64_t)b->ax + wl_resolve(s->tfo_x, b->w, 0));
+    int32_t oy = dl_cl64((int64_t)b->ay + wl_resolve(s->tfo_y, b->h, 0));
     struct dtf t;
-    t.a = m[0]; t.b = m[1]; t.c = m[2]; t.d = m[3]; t.e = m[4]; t.f = m[5];
+    t.g = t.h = 0; t.i = 65536; t.cull = 0;
+    int facing = 1;
+    if (s->tf3d >= 0) {
+        // a 3D transform: flatten the element's plane to a homography, through the parent's
+        // perspective when there is one (css-transforms-2 6.3)
+        int32_t h9[9];
+        int32_t persp = 0, pox = 0, poy = 0;
+        const struct wstyle* ps = b->parent >= 0 ? L->b[b->parent].pst : 0;
+        if (ps && ps->tf_persp > 0) {
+            const struct lbox* pb = &L->b[b->parent];
+            persp = ps->tf_persp;
+            pox = pb->ax + wl_resolve(ps->persp_x, pb->w, 0);
+            poy = pb->ay + wl_resolve(ps->persp_y, pb->h, 0);
+        }
+        if (!css_tf_flatten(L->ss, s, ox, oy, L->psx, L->psy, L->poff_x, L->poff_y, persp, pox, poy, h9, &facing)) return 0;
+        t.a = h9[0]; t.b = h9[1]; t.c = h9[2]; t.d = h9[3]; t.e = h9[4]; t.f = h9[5];
+        t.g = h9[6]; t.h = h9[7]; t.i = h9[8];
+    } else {
+        // local matrix: M = S . TF in the css layout (x' = a*x + c*y + e, y' = b*x + d*y + f)
+        int32_t m[6];
+        m[0] = (int32_t)(((int64_t)s->tf_a * s->scale_x) >> 16);
+        m[1] = (int32_t)(((int64_t)s->tf_b * s->scale_y) >> 16);
+        m[2] = (int32_t)(((int64_t)s->tf_c * s->scale_x) >> 16);
+        m[3] = (int32_t)(((int64_t)s->tf_d * s->scale_y) >> 16);
+        m[4] = ox - (int32_t)(((int64_t)m[0] * ox + (int64_t)m[2] * oy) >> 16);
+        m[5] = oy - (int32_t)(((int64_t)m[1] * ox + (int64_t)m[3] * oy) >> 16);
+        // conjugate by the active axis-aligned paint transform (an ancestor scale): the
+        // subtree's items are emitted scaled, so the blit must be too.
+        if (L->psx != 65536 || L->psy != 65536 || L->poff_x || L->poff_y) {
+            int32_t psx = L->psx ? L->psx : 65536, psy = L->psy ? L->psy : 65536;
+            int32_t P[6], Pi[6], t1[6], t2[6];
+            P[0] = psx; P[1] = 0; P[2] = 0; P[3] = psy; P[4] = L->poff_x; P[5] = L->poff_y;
+            Pi[0] = (int32_t)w_div64((int64_t)65536 * 65536, psx); Pi[1] = 0; Pi[2] = 0;
+            Pi[3] = (int32_t)w_div64((int64_t)65536 * 65536, psy);
+            Pi[4] = (int32_t)(-((int64_t)L->poff_x * Pi[0] >> 16));
+            Pi[5] = (int32_t)(-((int64_t)L->poff_y * Pi[3] >> 16));
+            tf3_mul(t1, P, m);
+            tf3_mul(t2, t1, Pi);
+            for (int k = 0; k < 6; k++) m[k] = t2[k];
+        }
+        for (int k = 0; k < 4; k++) {                   // keep the inverse well-conditioned
+            if (m[k] > (1 << 20)) m[k] = 1 << 20;
+            else if (m[k] < -(1 << 20)) m[k] = -(1 << 20);
+        }
+        t.a = m[0]; t.b = m[1]; t.c = m[2]; t.d = m[3]; t.e = m[4]; t.f = m[5];
+    }
+    if (facing < 0 && s->tf_backface) t.cull = 1;       // backface-visibility: hidden
     t.lx = t.ly = t.lw = t.lh = 0;
     t.parent = L->hit_tf;
     int idx = tf_add(L, &t);
@@ -1058,8 +1087,11 @@ static void emit_atomic_or_block(struct wlayout* L, int bi) {
         int32_t oy = b->ay + wl_resolve(s->tfo_y, b->h, 0);
         int32_t nsx = w_muldiv(L->psx, s->scale_x, 65536);
         int32_t nsy = w_muldiv(L->psy, s->scale_y, 65536);
-        L->poff_x = w_muldiv(o, L->psx, 65536) + L->poff_x - w_muldiv(o, nsx, 65536);
-        L->poff_y = w_muldiv(oy, L->psy, 65536) + L->poff_y - w_muldiv(oy, nsy, 65536);
+        // int64: a pathological scale (scale(1e6)) saturates the products, and the sum would overflow
+        int64_t px = (int64_t)w_muldiv(o, L->psx, 65536) + L->poff_x - w_muldiv(o, nsx, 65536);
+        int64_t py = (int64_t)w_muldiv(oy, L->psy, 65536) + L->poff_y - w_muldiv(oy, nsy, 65536);
+        L->poff_x = (int32_t)(px > (1 << 30) ? (1 << 30) : px < -(1 << 30) ? -(1 << 30) : px);
+        L->poff_y = (int32_t)(py > (1 << 30) ? (1 << 30) : py < -(1 << 30) ? -(1 << 30) : py);
         L->psx = nsx; L->psy = nsy;
     }
     emit_bg_border(L, bi);

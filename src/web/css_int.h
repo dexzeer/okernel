@@ -43,6 +43,7 @@ enum {
     P_BG_ATTACH, P_TW, P_TWM, P_TWS,                       // text-wrap, text-wrap-mode, text-wrap-style
     P_EMPH_STYLE, P_EMPH_POS, P_EMPH, P_RUBY_POS,          // text-emphasis-*; ruby-position
     P_TFO, P_SCALE, P_TBOX,                                // transform-origin; scale; transform-box
+    P_PERSP, P_PERSP_ORIGIN, P_TSTYLE, P_BACKFACE,         // perspective; perspective-origin; transform-style; backface-visibility
     P_UBIDI,                                               // unicode-bidi
 
     P_BI_SRC, P_BI_SLICE, P_BI_WIDTH, P_BI_OUTSET, P_BI_REPEAT,      // border-image longhands (raw text)
