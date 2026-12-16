@@ -3,7 +3,7 @@
 #define K32_H
 #include "winbase.h"
 
-enum { OB_FREE = 0, OB_FILE, OB_EVENT, OB_MUTEX, OB_SEM, OB_THREAD, OB_PROCESS, OB_FIND, OB_PIPE, OB_STDCON, OB_MAP };
+enum { OB_FREE = 0, OB_FILE, OB_EVENT, OB_MUTEX, OB_SEM, OB_THREAD, OB_PROCESS, OB_FIND, OB_PIPE, OB_STDCON, OB_MAP, OB_TIMER };
 
 struct obj {
     int type;
@@ -20,6 +20,8 @@ struct obj {
     int dirfd; char dirpath[272]; int dirpos; char wild[272];
     int is_console;
     ULONGLONG mapsize;            // OB_MAP
+    long long due_ns;             // OB_TIMER: when it becomes signalled (monotonic ns, 0 = disarmed)
+    long period_ms;               // OB_TIMER: auto-rearm period
 };
 
 HANDLE k32_new_obj(int type, struct obj **out);

@@ -606,7 +606,37 @@ struct lx_task *lx_clone(struct lx_task *p, uint32_t flags, uint64_t stack, uint
     return c;
 }
 
+// KAnarchy's /k: grammar names the same tree the Linux/Windows subsystem sees from its root:
+// /k:games:deltarune/DELTARUNE.exe and /games/deltarune/DELTARUNE.exe are the same file.
+int lx_kpath_to_lx(const char *path, char *out, int cap) {
+    if (!(path && path[0] == '/' && path[1] == 'k' && (path[2] == ':' || path[2] == 0))) return 0;
+    const char *p = path + 2;
+    int o = 0;
+    if (cap < 2) return 1;
+    out[o++] = '/';
+    while (*p && o + 1 < cap) {
+        char c = *p++;
+        if (c == ':' || c == '/') c = '/';
+        if (c == '/' && o > 0 && out[o - 1] == '/') continue;
+        out[o++] = c;
+    }
+    out[o] = 0;
+    return 1;
+}
+
+int lx_launch(const char *path, int term_win) {
+    static const char *const env[] = { "PATH=/bin:/usr/bin:/sbin:/usr/sbin", "HOME=/root", "TERM=xterm", "USER=root", "SHELL=/bin/sh", "LANG=C", 0 };
+    lx_refresh_resolv();
+    char kbuf[LX_PATH_MAX];
+    const char *p = path;
+    if (lx_kpath_to_lx(path, kbuf, sizeof kbuf)) p = kbuf;
+    const char *av[2] = { p, 0 };
+    return lx_spawn(p, av, env, term_win);
+}
+
 int lx_spawn(const char *path, const char *const *argv, const char *const *envp, int term_win) {
+    char kbuf[LX_PATH_MAX];
+    if (lx_kpath_to_lx(path, kbuf, sizeof kbuf)) path = kbuf;
     struct lx_task *t = task_alloc();
     if (!t) return -LX_ENOMEM;
     t->ppid = 0;
@@ -616,6 +646,19 @@ int lx_spawn(const char *path, const char *const *argv, const char *const *envp,
         struct lx_file *f = lx_file_new(LXF_TTY, i == 0 ? LX_O_RDONLY : LX_O_WRONLY, 0);
         if (!f) { lx_task_exit(t, 0); return -LX_ENOMEM; }
         t->files->fds[i] = f;
+    }
+    // A Windows program started by the shell gets its own directory as the current directory, the way Explorer (and
+    // Wine) start one; games and their launchers resolve data files against it.
+    {
+        int err = 0;
+        struct lx_node *n = lxfs_resolve(t->cwd, path, 1, &err);
+        if (n && n->type == LXN_REG && n->size > 0x40 && n->data[0] == 'M' && n->data[1] == 'Z') {
+            char dir[LX_PATH_MAX];
+            int dl = 0; while (path[dl] && dl < LX_PATH_MAX - 1) { dir[dl] = path[dl]; dl++; } dir[dl] = 0;
+            while (dl > 0 && dir[dl - 1] != '/') dl--;
+            if (dl > 0) { dir[dl - 1] = 0; if (!dir[0]) { dir[0] = '/'; dir[1] = 0; } } else dir[0] = 0;
+            if (dir[0]) { struct lx_node *dn = lxfs_resolve(t->cwd, dir, 1, &err); if (dn && dn->type == LXN_DIR) t->cwd = dn; }
+        }
     }
     int r = lx_exec_load(t, path, argv, envp);
     if (r) { serial_printf("[lx] cannot start %s: error %d", path, r); serial_putchar(10); t->ppid = 0; lx_task_exit(t, 127 << 8); return r; }
@@ -836,6 +879,7 @@ void lx_init(void) {
     mk_node("/dev/okwin", LXN_CHR, 0666, LXDEV_OKWIN);
     mk_node("/dev/snd/controlC0", LXN_CHR, 0666, LXDEV_SND_CTL);
     mk_node("/dev/snd/pcmC0D0p", LXN_CHR, 0666, LXDEV_SND_PCM);
+    mk_node("/dev/dsp", LXN_CHR, 0666, LXDEV_DSP);
     mk_text("/etc/passwd", "root:x:0:0:root:/root:/bin/sh\n");
     mk_text("/etc/group", "root:x:0:\n");
     mk_text("/etc/hostname", "kanarchy\n");

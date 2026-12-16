@@ -37,6 +37,18 @@ if [ -d lx/win/user32 ]; then
     $PEB $SYS/user32.dll dll 0x6E000000 lx/win/user32/imports.txt $T/user.exp lx/win/user32/*.c
 fi
 
+if [ -d lx/win/d3d11 ]; then
+    exports lx/win/d3d11/*.c > $T/d3d.exp
+    sort -u $T/d3d.exp -o $T/d3d.exp
+    $PEB $SYS/d3d11.dll dll 0x70000000 lx/win/d3d11/imports.txt $T/d3d.exp lx/win/d3d11/*.c
+fi
+
+if [ -d lx/win/dxgi ]; then
+    exports lx/win/dxgi/*.c > $T/dxgi.exp
+    sort -u $T/dxgi.exp -o $T/dxgi.exp
+    $PEB $SYS/dxgi.dll dll 0x71000000 lx/win/dxgi/imports.txt $T/dxgi.exp lx/win/dxgi/*.c
+fi
+
 # the import list of the test programs: everything our two DLLs export (memcpy & co. come from msvcrt)
 grep -vx -e memcpy -e memmove -e memset -e memcmp -e strlen $T/k32.exp > $T/k32_imp.exp
 for d in lx/win/tests/*/; do

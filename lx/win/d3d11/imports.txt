@@ -1,0 +1,2 @@
+kernel32.dll: HeapAlloc HeapFree GetProcessHeap memcpy memset
+user32.dll: __u32_client_surface __u32_present_client

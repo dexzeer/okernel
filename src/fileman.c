@@ -15,8 +15,20 @@
 #include "memory.h"
 #include "serial.h"
 #include "string.h"
+#include "lx.h"
 
 extern uint32_t tick_count;
+
+static int fm_is_exe(const char* name) {
+    int n = 0;
+    while (name[n]) n++;
+    if (n < 5 || name[n - 4] != '.') return 0;
+    char a = name[n - 3], b = name[n - 2], c = name[n - 1];
+    if (a >= 'A' && a <= 'Z') a += 32;
+    if (b >= 'A' && b <= 'Z') b += 32;
+    if (c >= 'A' && c <= 'Z') c += 32;
+    return a == 'e' && b == 'x' && c == 'e';
+}
 
 #define FM_WIN_W 980
 #define FM_WIN_H 680
@@ -457,6 +469,12 @@ static void fm_open_entry(int idx) {
     if (idx < 0 || idx >= G.n) return;
     if (G.ent[idx].type == FS_DIR) {
         fm_nav(G.ent[idx].id, 1);
+        return;
+    }
+    if (fm_is_exe(G.ent[idx].name)) {
+        serial_printf("[files] launch=%s\n", G.ent[idx].path);
+        int pid = lx_launch(G.ent[idx].path, -1);
+        if (pid < 0) serial_printf("[files] launch failed: %d\n", pid);
         return;
     }
     serial_printf("[files] open=%s\n", G.ent[idx].path);

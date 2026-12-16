@@ -563,7 +563,13 @@ EXPORT UINT RealizePalette(HDC d) { (void)d; return 0; }
 EXPORT int GdiFlush(void) { return 1; }
 EXPORT COLORREF GetNearestColor(HDC h, COLORREF c) { (void)h; return c; }
 EXPORT HGDIOBJ CreateRectRgn(int a, int b, int c, int d) { (void)a; (void)b; (void)c; (void)d; return new_obj(OBJ_REGION); }
+EXPORT HGDIOBJ CreateRectRgnIndirect(const void *r) { (void)r; return new_obj(OBJ_REGION); }
+EXPORT int GetRgnBox(HGDIOBJ o, void *box) { (void)o; if (box) { int *b = box; b[0] = b[1] = b[2] = b[3] = 0; } return 1; }
 EXPORT int CombineRgn(HGDIOBJ d, HGDIOBJ a, HGDIOBJ b, int m) { (void)d; (void)a; (void)b; (void)m; return 2; }
+
+// GDI+ startup: accepted; nothing is drawn through it (games only use it for a few UI bitmaps)
+EXPORT LONG GdiplusStartup(ULONG_PTR *token, const void *input, void *output) { (void)input; (void)output; if (token) *token = 1; return 0; }
+EXPORT void GdiplusShutdown(ULONG_PTR token) { (void)token; }
 
 BOOL DllMain(HMODULE m, DWORD reason, LPVOID res) { (void)m; (void)reason; (void)res; return TRUE; }
 

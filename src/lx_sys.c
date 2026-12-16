@@ -41,6 +41,7 @@ struct lx_file *lx_file_new(int kind, int flags, struct lx_node *node) {
 void lx_file_put(struct lx_file *f) {
     if (--f->refs > 0) return;
     if (f->node && f->node->type == LXN_CHR && f->node->dev == LXDEV_SND_PCM) { extern void lx_snd_close_pcm(void); lx_snd_close_pcm(); }
+    if (f->node && f->node->type == LXN_CHR && f->node->dev == LXDEV_DSP) { extern void lx_dsp_close(struct lx_file*); lx_dsp_close(f); }
     if (f->node) lxfs_unref(f->node);
     if (f->sock) lx_sock_close(f->sock);
     if (f->ev) lx_event_free(f->ev);
@@ -282,6 +283,10 @@ static int64_t file_write(struct lx_task *t, struct lx_file *f, uint64_t uaddr, 
                 }
                 return done;
             }
+            if (dev == LXDEV_DSP) {
+                extern int64_t lx_dsp_write(struct lx_task*, struct lx_file*, uint64_t, uint64_t);
+                return lx_dsp_write(t, f, uaddr, len);
+            }
             return -LX_EIO;
         }
         uint64_t o = use_off ? off : ((f->flags & LX_O_APPEND) ? n->size : f->off);
@@ -400,12 +405,20 @@ static int64_t do_openat(struct lx_task *t, int64_t dirfd, uint64_t upath, uint3
         if (!lx_snd_present()) return -LX_ENODEV;
         if (n->dev == LXDEV_SND_PCM) { int sr = lx_snd_open_pcm(); if (sr) return sr; }
     }
+    if (n->type == LXN_CHR && n->dev == LXDEV_DSP) {
+        extern int lx_snd_present(void);
+        if (!lx_snd_present()) return -LX_ENODEV;
+    }
     f = lx_file_new(LXF_NODE, (int)flags, n);
     if (!f) return -LX_ENOMEM;
     if (n->type == LXN_CHR && n->dev == LXDEV_OKWIN) {
         extern void *lx_okwin_open(struct lx_task*);
         f->priv = lx_okwin_open(t);
         if (!f->priv) { lx_file_put(f); return -LX_ENOMEM; }
+    }
+    if (n->type == LXN_CHR && n->dev == LXDEV_DSP) {
+        extern void lx_dsp_open(struct lx_file*);
+        lx_dsp_open(f);
     }
     int fd = lx_fd_alloc(t, f, 0, (flags & LX_O_CLOEXEC) != 0);
     if (fd < 0) lx_file_put(f);

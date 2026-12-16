@@ -189,6 +189,56 @@ static int64_t hw_params(struct lx_task *t, uint64_t arg, int commit) {
 
 // ---- transfer -------------------------------------------------------------------------------------------------------
 
+// /dev/dsp: raw 48 kHz, 16-bit stereo frames. Several processes can hold it open (a launcher and its game);
+// the most recently opened one owns the card (the game), and older streams' writes report no progress so they
+// wait without interleaving into the ring. On close ownership falls back to the previous opener.
+// The queue target follows the card backend's burst size (audio_burst_frames): QEMU's SDL backend pulls one
+// whole backend-buffer burst from the card ring at each callback (40 ms in run-windows.bat), so a fixed
+// shallow queue ran dry every callback and stretched the stream.
+static struct lx_file *dsp_stack[8];
+static int dsp_n;
+
+void lx_dsp_open(struct lx_file *f) {
+    if (dsp_n < 8) dsp_stack[dsp_n++] = f;
+    else dsp_stack[dsp_n - 1] = f;
+    audio_flush();
+}
+
+void lx_dsp_close(struct lx_file *f) {
+    for (int i = 0; i < dsp_n; i++) if (dsp_stack[i] == f) {
+        for (int j = i; j + 1 < dsp_n; j++) dsp_stack[j] = dsp_stack[j + 1];
+        dsp_n--;
+        audio_flush();
+        return;
+    }
+}
+
+int64_t lx_dsp_write(struct lx_task *t, struct lx_file *f, uint64_t uaddr, uint64_t len) {
+    int16_t tmp[2 * 1024];
+    uint32_t frames = (uint32_t)(len / 4);
+    if (dsp_n <= 0 || dsp_stack[dsp_n - 1] != f) return 0;   // not the current owner: freeze its stream without touching the card
+    uint32_t cap = audio_burst_frames() + 1440;                // burst plus 30 ms nominal (40 ms actual after a callback)
+    if (cap < 2400) cap = 2400;
+    if (cap > 16384) cap = 16384;
+    uint32_t done = 0;
+    while (done < frames) {
+        uint32_t q = audio_queued();
+        uint32_t room = audio_space();
+        if (q >= cap) break;
+        uint32_t lean = cap - q;
+        if (room > lean) room = lean;
+        if (!room) break;
+        uint32_t k = frames - done;
+        if (k > 1024) k = 1024;
+        if (k > room) k = room;
+        if (lx_copy_in(t, tmp, uaddr + (uint64_t)done * 4, (uint64_t)k * 4)) return done ? (int64_t)done * 4 : -LX_EFAULT;
+        uint32_t w = audio_write(tmp, k);
+        done += w;
+        if (w < k) break;
+    }
+    return (int64_t)done * 4;
+}
+
 static int wait_space(struct lx_task *t) { (void)t; return !P.open || avail_frames() > 0; }
 static int wait_drained(struct lx_task *t) { (void)t; return !P.open || audio_queued() == 0; }
 

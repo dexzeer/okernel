@@ -209,6 +209,11 @@ void lx_signal_group(int tgid, int sig);
 void lx_init(void);
 // Start a program (path in the Linux file system) with argv/envp; returns the pid or a negative errno.
 int lx_spawn(const char *path, const char *const *argv, const char *const *envp, int term_win);
+// Launch one program with the standard shell environment (no arguments).
+int lx_launch(const char *path, int term_win);
+// Translate a KAnarchy "/k:a:b/file" path to the subsystem path "/a/b/file"; returns 1 if it was a /k: path.
+int lx_kpath_to_lx(const char *path, char *out, int cap);
+void lx_refresh_resolv(void);
 // Main-loop hook: runs every runnable task for a slice. Returns 1 if any task is alive (the loop must not sleep long).
 int lx_poll(void);
 int lx_alive(void);

@@ -181,7 +181,7 @@ void k32_tls_init_thread(void *tebp) {
 static __attribute__((noreturn, used)) void thread_main(struct tstart *ts) {
     DWORD (*fn)(void*) = ts->fn; void *param = ts->param;
     DWORD r = fn(param);
-    if (ts->obj) ts->obj->exitcode = r;
+    if (ts->obj) { ts->obj->exitcode = r; ts->obj->tidword = 0; k32_futex_wake(&ts->obj->tidword, 0x7fffffff); }
     SC1(LX_exit, 0);
     for (;;) {}
 }
@@ -238,7 +238,7 @@ EXPORT HANDLE CreateThread(SECURITY_ATTRIBUTES *sa, SIZE_T stack, DWORD (*fn)(vo
 }
 
 EXPORT void ExitThread(DWORD code) {
-    for (int i = 0; i < NOBJ; i++) if (objs[i].type == OB_THREAD && objs[i].pid == (int)k32_tid()) objs[i].exitcode = code;
+    for (int i = 0; i < NOBJ; i++) if (objs[i].type == OB_THREAD && objs[i].pid == (int)k32_tid()) { objs[i].exitcode = code; objs[i].tidword = 0; k32_futex_wake(&objs[i].tidword, 0x7fffffff); }
     SC1(LX_exit, code);
     for (;;) {}
 }
@@ -299,6 +299,7 @@ static void call_dllmain(HMODULE base, DWORD reason) {
 
 EXPORT HMODULE LoadLibraryA(LPCSTR name) {
     HMODULE m = (HMODULE)SC1(0x1000, name);
+
     if (!m) { set_error(ERROR_MOD_NOT_FOUND); return 0; }
     static volatile int inited[64]; static HMODULE seen[64];
     for (int i = 0; i < 64; i++) { if (seen[i] == m) return m; if (!seen[i]) { seen[i] = m; break; } }

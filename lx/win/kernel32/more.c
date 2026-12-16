@@ -191,7 +191,18 @@ EXPORT LONG CoInitialize(void *res) { (void)res; return 0; }
 EXPORT void CoUninitialize(void) {}
 EXPORT void *CoTaskMemAlloc(SIZE_T n) { return k32_alloc(n ? n : 1); }
 EXPORT void CoTaskMemFree(void *p) { k32_free(p); }
-EXPORT LONG CoCreateInstance(const void *clsid, void *outer, DWORD ctx, const void *iid, void **out) { (void)clsid; (void)outer; (void)ctx; (void)iid; if (out) *out = 0; return REGDB_E_CLASSNOTREG; }
+extern int k32_is_clsid_mmdev(const void *clsid);
+extern void *k32_mmdev_create(const void *iid);
+EXPORT LONG CoCreateInstance(const void *clsid, void *outer, DWORD ctx, const void *iid, void **out) {
+    (void)outer; (void)ctx;
+    if (out) *out = 0;
+    if (clsid && iid && k32_is_clsid_mmdev(clsid)) {
+        void *p = k32_mmdev_create(iid);
+        if (p) { *out = p; return 0; }
+        return 0x80004002;                          // E_NOINTERFACE
+    }
+    return REGDB_E_CLASSNOTREG;
+}
 EXPORT LONG CoCreateFreeThreadedMarshaler(void *outer, void **out) { (void)outer; if (out) *out = 0; return E_NOTIMPL; }
 EXPORT LONG PropVariantClear(void *pv) { if (pv) memset(pv, 0, 16); return 0; }
 EXPORT LONG CoWaitForMultipleHandles(DWORD flags, DWORD ms, DWORD n, HANDLE *h, DWORD *idx) { (void)flags; (void)ms; (void)n; (void)h; if (idx) *idx = 0; return 0; }

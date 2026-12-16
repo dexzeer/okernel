@@ -420,6 +420,8 @@ void audio_trace(int cmd) {
     tr_state = 0;
 }
 
+static volatile uint32_t burst_measured;
+
 // Called from the timer IRQ: lap counting (lpib wraps) and wiping what has been
 // played, so an underrun plays silence instead of looping stale audio. Only
 // positions the writer cannot have reused are wiped: an absolute position `a`
@@ -456,6 +458,16 @@ void audio_tick(void) {
         lo += chunk;
     }
     if (pl > H.clean_abs) H.clean_abs = pl;
+    {   // largest play-position jump over the last 2 s (a backend with a big buffer consumes in bursts)
+        static uint64_t dbg_last_pl;
+        static uint32_t burst_cur, burst_prev, burst_ticks;
+        uint64_t d = pl > dbg_last_pl ? pl - dbg_last_pl : 0;
+        dbg_last_pl = pl;
+        uint32_t df = (uint32_t)(d >> 2);
+        if (df > burst_cur) burst_cur = df;
+        if (++burst_ticks >= 200) { burst_prev = burst_cur; burst_cur = 0; burst_ticks = 0; }
+        burst_measured = burst_prev > burst_cur ? burst_prev : burst_cur;
+    }
     // the card's speed against real time (see audio_rate.h): the TSC is the reference where it can be trusted
     {
         static uint32_t tsc_khz;
@@ -552,6 +564,8 @@ uint32_t audio_queued(void) {
     uint32_t q = queued_bytes();
     return q > RESYNC_MARGIN ? arate_to_nominal(&H.rate, (q - RESYNC_MARGIN) / 4) : 0;   // real audio only
 }
+
+uint32_t audio_burst_frames(void) { return burst_measured; }
 
 // Drop everything queued (seek, pause): the writer restarts just ahead of the read pointer and
 // the audio that was queued behind it is silenced before the hardware reaches it.

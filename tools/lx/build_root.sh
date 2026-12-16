@@ -19,5 +19,7 @@ done
 sh lx/win/build.sh > /dev/null
 cp -a build-host/winroot/. "$OUT/"
 find "$OUT" -name "*.elf" -delete           # the linked ELF next to each PE (pebuild keeps it for nm)
+# Optional local Windows games/programs (e.g. build-host/gamedir, filled by hand or build_tests.sh's extra root).
+if [ -d build-host/gamedir ]; then cp -a build-host/gamedir/. "$OUT"/; fi
 tar --format=ustar -cf "$OUT.tar" -C "$OUT" .
 echo built "$OUT.tar"

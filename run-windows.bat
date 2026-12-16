@@ -13,13 +13,15 @@ rem host its position ran 1.0-1.24x too fast (varying from run to run) and whole
 rem were off and the video could not keep up with the clock. The AC'97 model only takes what the backend plays: 0.999x and no skips.
 rem The kernel has drivers for both (HD Audio on real PCs).
 rem CPUs: 4 (-smp 4): the kernel runs video decoding on a second CPU, which is what keeps 720p60 smooth; one CPU still works.
-rem Sound buffer: 120 ms (out.buffer-length): QEMU's default is tiny, and any stall of its main loop then shows up as dropouts / a clock that runs ahead of what you hear.
+rem Sound buffer: 40 ms (out.buffer-length): QEMU's default is tiny, and any stall of its main loop then shows up as dropouts. It is not larger
+rem than needed: QEMU's audio core queues several backend buffers ahead of the AC97 position, so with 120 ms the sound lagged by over half a
+rem second; 40 ms keeps the lag around 100-200 ms while still covering main-loop stalls.
 rem Memory: 8120 MB, because browsing real sites (YouTube) needs it; lower it with -m on the command line if you must.
 rem
-rem Networking: by default this boots over TAP + Windows ICS (IP NAT). QEMU's
-rem slirp (-netdev user) reassembles TCP and erases the kernel's desync, so
-rem YouTube stays blocked through it. ICS forwards the real segments. Pass
-rem -Slirp as the FIRST argument for the old QEMU-user path.
+rem Networking: by default this uses QEMU's user network (slirp), no admin
+rem rights needed. Pass -Ics as the FIRST argument for the TAP + Windows ICS
+rem setup (used when testing the TCP desync engine: it needs real segments,
+rem a UAC prompt and types dhcp into the guest).
 rem
 rem Extra arguments are passed to QEMU (e.g. -serial stdio for the log).
 
@@ -47,9 +49,10 @@ rem it off QEMU locks the window to the guest size). Once the guest matches the
 rem window, QEMU's scale is exactly 1.0. keep-aspect-ratio stays on so a
 rem transient mismatch letterboxes instead of stretching.
 rem Ctrl+Alt+G is no longer needed for the pointer.
-set "MODE=ics"
-if /I "%~1"=="-Slirp" (
-    set "MODE=slirp"
+set "MODE=slirp"
+if /I "%~1"=="-Slirp" shift
+if /I "%~1"=="-Ics" (
+    set "MODE=ics"
     shift
 )
 set "QARGS="
@@ -66,7 +69,7 @@ start "" /b powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -F
 "%QEMU%" -accel whpx -accel tcg -smp 4 -m 8120 -cdrom "%~dp0kanarchy-desktop.iso" -boot d -vga virtio -display gtk,zoom-to-fit=on,keep-aspect-ratio=on ^
     -device qemu-xhci -device usb-tablet ^
     -device e1000,netdev=net0 -netdev user,id=net0 ^
-    -audiodev sdl,id=snd0,out.buffer-length=120000,in.voices=0,out.frequency=48000 -device AC97,audiodev=snd0 %QARGS%
+    -audiodev sdl,id=snd0,out.buffer-length=40000,in.voices=0,out.frequency=48000 -device AC97,audiodev=snd0 %QARGS%
 exit /b %ERRORLEVEL%
 
 :useics

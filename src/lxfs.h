@@ -48,6 +48,7 @@ struct lx_node {
 #define LXDEV_OKWIN   LXDEV(10, 200)
 #define LXDEV_SND_CTL LXDEV(116, 0)
 #define LXDEV_SND_PCM LXDEV(116, 16)
+#define LXDEV_DSP     LXDEV(14, 3)      // simple PCM out: write 48 kHz s16 stereo frames
 
 void lxfs_init(void);
 struct lx_node *lxfs_root(void);

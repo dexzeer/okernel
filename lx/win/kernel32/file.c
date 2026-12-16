@@ -15,7 +15,11 @@ int k32_to_linux_path(const char *win, char *out, int cap) {
     if (((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':') p += 2;      // drive letter: the one volume is the root
     if (ci_eq(p, "nul")) { memcpy(out, "/dev/null", 10); return 9; }
     if (ci_eq(p, "con") || ci_eq(p, "conin$") || ci_eq(p, "conout$")) { memcpy(out, "/dev/tty", 9); return 8; }
-    for (; *p && n < cap - 1; p++) out[n++] = *p == '\\' ? '/' : *p;
+    for (; *p && n < cap - 1; p++) {
+        char c = *p == '\\' ? '/' : *p;
+        if (c == '/' && n > 0 && out[n - 1] == '/') continue;
+        out[n++] = c;
+    }
     out[n] = 0;
     if (n == 0) { out[0] = '.'; out[1] = 0; n = 1; }
     return n;

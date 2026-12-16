@@ -25,6 +25,10 @@ void audio_flush(void);
 uint32_t audio_space(void);
 // Frames queued but not yet played.
 uint32_t audio_queued(void);
+// Largest single jump the card's play position has made recently (frames): an audio backend with a large
+// buffer (QEMU SDL, 120 ms) pulls a whole buffer from the card ring at each callback, and writers must stay
+// ahead of that burst or the ring runs dry every callback.
+uint32_t audio_burst_frames(void);
 // Frames played since the stream started (monotonic).
 uint64_t audio_clock(void);
 

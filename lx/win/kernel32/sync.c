@@ -178,6 +178,17 @@ static int try_take(struct obj *o) {
         return c > 0 && __sync_val_compare_and_swap(&o->state, c, c - 1) == c;
     }
     case OB_THREAD: return o->tidword == 0;
+    case OB_TIMER: {
+        if (!o->state) {
+            if (!o->due_ns || k32_now_ns(1) < o->due_ns) return 0;
+            o->state = 1;
+        }
+        if (!o->manual) {
+            o->state = 0;
+            o->due_ns = o->period_ms > 0 ? k32_now_ns(1) + (long long)o->period_ms * 1000000 : 0;
+        }
+        return 1;
+    }
     case OB_PROCESS: {
         if (o->state) return 1;
         int st = 0;
@@ -201,6 +212,14 @@ EXPORT DWORD WaitForSingleObjectEx(HANDLE h, DWORD ms, BOOL alertable) {
         if (o->type == OB_PROCESS) {                                       // block in the kernel
             if (ms == INFINITE) { int st = 0; long r = SC4(LX_wait4, o->pid, &st, 0, 0); if (r == o->pid) { o->exitcode = (DWORD)((st >> 8) & 0xFF); o->state = 1; return WAIT_OBJECT_0; } }
             else { struct { long long s, n; } ts = { 0, 2000000 }; SC2(LX_nanosleep, &ts, 0); }
+        } else if (o->type == OB_TIMER) {
+            long long now = k32_now_ns(1);
+            long long rem = -1;
+            if (o->due_ns) { long long d = (o->due_ns - now) / 1000000 + 1; if (d < 0) d = 0; rem = d; }
+            if (deadline >= 0) { long long dl = (deadline - now) / 1000000 + 1; if (dl < 0) dl = 0; if (rem < 0 || dl < rem) rem = dl; }
+            if (rem == 0) { }
+            else if (rem < 0) k32_futex_wait(&o->state, 0, -1);
+            else { struct { long long s, n; } ts = { rem / 1000, (rem % 1000) * 1000000 }; SC2(LX_nanosleep, &ts, 0); }
         } else {
             long rem = -1;
             if (deadline >= 0) { long long left = deadline - k32_now_ns(1); if (left <= 0) return WAIT_TIMEOUT; rem = (long)(left / 1000000) + 1; }
@@ -219,7 +238,7 @@ EXPORT DWORD WaitForMultipleObjectsEx(DWORD n, const HANDLE *hs, BOOL all, DWORD
     for (;;) {
         if (all) {
             int ready = 1;
-            for (DWORD i = 0; i < n && ready; i++) { struct obj *o = k32_obj(hs[i]); if (!o) { set_error(ERROR_INVALID_HANDLE); return WAIT_FAILED; } if (o->type == OB_EVENT && !o->state) ready = 0; if (o->type == OB_THREAD && o->tidword) ready = 0; if (o->type == OB_SEM && o->state <= 0) ready = 0; if (o->type == OB_MUTEX && o->state && o->state != (int)k32_tid()) ready = 0; }
+            for (DWORD i = 0; i < n && ready; i++) { struct obj *o = k32_obj(hs[i]); if (!o) { set_error(ERROR_INVALID_HANDLE); return WAIT_FAILED; } if (o->type == OB_EVENT && !o->state) ready = 0; if (o->type == OB_THREAD && o->tidword) ready = 0; if (o->type == OB_SEM && o->state <= 0) ready = 0; if (o->type == OB_MUTEX && o->state && o->state != (int)k32_tid()) ready = 0; if (o->type == OB_TIMER && !o->state && !(o->due_ns && k32_now_ns(1) >= o->due_ns)) ready = 0; }
             if (ready) { for (DWORD i = 0; i < n; i++) try_take(k32_obj(hs[i])); return WAIT_OBJECT_0; }
         } else {
             for (DWORD i = 0; i < n; i++) { struct obj *o = k32_obj(hs[i]); if (!o) { set_error(ERROR_INVALID_HANDLE); return WAIT_FAILED; } if (try_take(o)) return WAIT_OBJECT_0 + i; }
@@ -253,7 +272,7 @@ static char **split_cmdline(char *cl, int *argc) {
     return av;
 }
 
-static BOOL create_process(const char *app, char *cmdline, BOOL inherit, STARTUPINFOA *si, PROCESS_INFORMATION *pi) {
+static BOOL create_process(const char *app, char *cmdline, BOOL inherit, STARTUPINFOA *si, PROCESS_INFORMATION *pi, const char *dir) {
     (void)inherit;
     char *cl = (char*)k32_alloc(strlen(cmdline ? cmdline : "") + 2);
     strcpy_(cl, cmdline ? cmdline : "");
@@ -261,6 +280,8 @@ static BOOL create_process(const char *app, char *cmdline, BOOL inherit, STARTUP
     const char *prog = app ? app : (argc ? av[0] : 0);
     if (!prog) { set_error(ERROR_FILE_NOT_FOUND); k32_free(cl); k32_free(av); return FALSE; }
     char lp[4096]; k32_to_linux_path(prog, lp, sizeof lp);
+    char cdir[4096];
+    if (dir && *dir) k32_to_linux_path(dir, cdir, sizeof cdir); else cdir[0] = 0;
     struct { long s; } probe;
     (void)probe;
     // add ".exe" when the name has no extension and does not exist
@@ -276,6 +297,7 @@ static BOOL create_process(const char *app, char *cmdline, BOOL inherit, STARTUP
     long pid = SC0(LX_fork);
     if (pid < 0) { set_error(ERROR_NOT_ENOUGH_MEMORY); k32_free(cl); k32_free(av); k32_free(ev); return FALSE; }
     if (pid == 0) {
+        if (cdir[0]) SC1(LX_chdir, cdir);
         if (si && (si->dwFlags & 0x100)) {                                  // STARTF_USESTDHANDLES
             struct obj *o;
             if ((o = k32_obj(si->hStdInput)) && o->fd >= 0) SC2(LX_dup2, o->fd, 0);
@@ -293,17 +315,18 @@ static BOOL create_process(const char *app, char *cmdline, BOOL inherit, STARTUP
     return TRUE;
 }
 EXPORT BOOL CreateProcessA(LPCSTR app, LPSTR cmd, SECURITY_ATTRIBUTES *pa, SECURITY_ATTRIBUTES *ta, BOOL inh, DWORD flags, LPVOID env, LPCSTR dir, STARTUPINFOA *si, PROCESS_INFORMATION *pi) {
-    (void)pa; (void)ta; (void)flags; (void)env; (void)dir;
-    return create_process(app, cmd, inh, si, pi);
+    (void)pa; (void)ta; (void)flags; (void)env;
+    return create_process(app, cmd, inh, si, pi, dir);
 }
 EXPORT BOOL CreateProcessW(LPCWSTR app, LPWSTR cmd, SECURITY_ATTRIBUTES *pa, SECURITY_ATTRIBUTES *ta, BOOL inh, DWORD flags, LPVOID env, LPCWSTR dir, STARTUPINFOW *si, PROCESS_INFORMATION *pi) {
-    (void)pa; (void)ta; (void)flags; (void)env; (void)dir;
-    char a[1024], c[4096];
+    (void)pa; (void)ta; (void)flags; (void)env;
+    char a[1024], c[4096], d[4096];
     if (app) k32_wide_to_utf8(app, -1, a, sizeof a);
     if (cmd) k32_wide_to_utf8(cmd, -1, c, sizeof c);
+    if (dir) k32_wide_to_utf8(dir, -1, d, sizeof d);
     STARTUPINFOA sa; memset(&sa, 0, sizeof sa);
     if (si) { sa.dwFlags = si->dwFlags; sa.hStdInput = si->hStdInput; sa.hStdOutput = si->hStdOutput; sa.hStdError = si->hStdError; }
-    return create_process(app ? a : 0, cmd ? c : 0, inh, &sa, pi);
+    return create_process(app ? a : 0, cmd ? c : 0, inh, &sa, pi, dir ? d : 0);
 }
 EXPORT void GetStartupInfoA(STARTUPINFOA *si) { memset(si, 0, sizeof *si); si->cb = sizeof *si; si->hStdInput = GetStdHandle(STD_INPUT_HANDLE); si->hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE); si->hStdError = GetStdHandle(STD_ERROR_HANDLE); }
 EXPORT void GetStartupInfoW(STARTUPINFOW *si) { memset(si, 0, sizeof *si); si->cb = sizeof *si; si->hStdInput = GetStdHandle(STD_INPUT_HANDLE); si->hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE); si->hStdError = GetStdHandle(STD_ERROR_HANDLE); }

@@ -57,9 +57,12 @@ static void map_dll(const char *imported, char *out, int cap) {
     const char *r = n;
     if (has_prefix(n, "api-ms-win-crt-") || has_prefix(n, "ucrtbase") || has_prefix(n, "msvcr") || has_prefix(n, "vcruntime") || has_prefix(n, "libgcc") || has_prefix(n, "libstdc")) r = "msvcrt.dll";
     else if (has_prefix(n, "api-ms-") || has_prefix(n, "ext-ms-") || has_prefix(n, "kernelbase") || has_prefix(n, "ntdll") || has_prefix(n, "advapi32") ||
-             has_prefix(n, "kernel32") || has_prefix(n, "sechost") || has_prefix(n, "rpcrt4") || has_prefix(n, "bcrypt") || has_prefix(n, "version") || has_prefix(n, "ole32") || has_prefix(n, "oleaut32") || has_prefix(n, "shlwapi") || has_prefix(n, "shcore") || has_prefix(n, "combase") || has_prefix(n, "propsys") || has_prefix(n, "ws2_32") || has_prefix(n, "psapi") || has_prefix(n, "wtsapi32") || has_prefix(n, "userenv") || has_prefix(n, "crypt32") || has_prefix(n, "winspool") || has_prefix(n, "urlmon")) r = "kernel32.dll";
+             has_prefix(n, "kernel32") || has_prefix(n, "sechost") || has_prefix(n, "rpcrt4") || has_prefix(n, "bcrypt") || has_prefix(n, "version") || has_prefix(n, "ole32") || has_prefix(n, "oleaut32") || has_prefix(n, "shlwapi") || has_prefix(n, "shcore") || has_prefix(n, "combase") || has_prefix(n, "propsys") || has_prefix(n, "ws2_32") || has_prefix(n, "psapi") || has_prefix(n, "wtsapi32") || has_prefix(n, "userenv") || has_prefix(n, "crypt32") || has_prefix(n, "winspool") || has_prefix(n, "urlmon") ||
+             has_prefix(n, "wininet") || has_prefix(n, "winhttp") || has_prefix(n, "winmm") || has_prefix(n, "dbghelp") || has_prefix(n, "iphlpapi") || has_prefix(n, "setupapi") || has_prefix(n, "imm32") || has_prefix(n, "hid") || has_prefix(n, "uiautomationcore") || has_prefix(n, "mfplat") || has_prefix(n, "mf.dll") || has_prefix(n, "mfreadwrite") || has_prefix(n, "msdmo") || has_prefix(n, "dsound")) r = "kernel32.dll";
     else if (has_prefix(n, "user32") || has_prefix(n, "win32u") || has_prefix(n, "comctl32") || has_prefix(n, "shell32") || has_prefix(n, "comdlg32") || has_prefix(n, "uxtheme") || has_prefix(n, "dwmapi")) r = "user32.dll";
-    else if (has_prefix(n, "gdi32")) r = "gdi32.dll";
+    else if (has_prefix(n, "gdi32") || has_prefix(n, "gdiplus")) r = "gdi32.dll";
+    else if (has_prefix(n, "d3d11")) r = "d3d11.dll";
+    else if (has_prefix(n, "dxgi")) r = "dxgi.dll";
     int i = 0;
     for (; r[i] && i < cap - 1; i++) out[i] = r[i];
     out[i] = 0;
@@ -249,6 +252,16 @@ static int bind_imports(struct lx_task *t, struct lx_win *w, int mi, int depth) 
             if (ord && has_prefix(dn, "COMCTL32")) {                      // the few comctl32 functions programs import by number
                 static const struct { uint32_t o; const char *n; } cc[] = { {345, "TaskDialogIndirect"}, {381, "LoadIconWithScaleDown"}, {410, "SetWindowSubclass"}, {411, "GetWindowSubclass"}, {412, "RemoveWindowSubclass"}, {413, "DefSubclassProc"} };
                 for (int k = 0; k < 6; k++) if (cc[k].o == ord) { fname = cc[k].n; ord = 0; break; }
+            }
+            if (ord && has_prefix(dn, "WS2_32")) {
+                static const struct { uint32_t o; const char *n; } ws[] = {
+                    {1, "accept"}, {2, "bind"}, {3, "closesocket"}, {4, "connect"}, {5, "getpeername"}, {6, "getsockname"}, {7, "getsockopt"},
+                    {8, "htonl"}, {9, "htons"}, {10, "ioctlsocket"}, {11, "inet_addr"}, {12, "inet_ntoa"}, {13, "listen"}, {14, "ntohl"}, {15, "ntohs"},
+                    {16, "recv"}, {17, "recvfrom"}, {18, "select"}, {19, "send"}, {20, "sendto"}, {21, "setsockopt"}, {22, "shutdown"}, {23, "socket"},
+                    {41, "WSAAddressToStringA"}, {51, "gethostbyname"}, {52, "gethostbyname"}, {57, "gethostname"}, {87, "WSAPoll"},
+                    {110, "WSASetLastError"}, {111, "WSAGetLastError"}, {115, "WSAStartup"}, {116, "WSACleanup"}, {118, "WSASocketA"}, {119, "WSASocketW"},
+                    {151, "__WSAFDIsSet"}, {190, "freeaddrinfo"}, {191, "freeaddrinfo"}, {192, "getaddrinfo"}, {193, "getnameinfo"}, {194, "inet_ntop"} };
+                for (int k = 0; k < (int)(sizeof ws / sizeof ws[0]); k++) if (ws[k].o == ord) { fname = ws[k].n; ord = 0; break; }
             }
             if (ord && has_prefix(dn, "api-ms-win-shcore-path") && ord == 170) { fname = "__shcore_170"; ord = 0; }      // an unnamed shcore export (adds a path to the recent documents)
             addr = ord ? 0 : export_lookup(t, w, &w->mod[di], fname, ord, 0);                                           // our DLLs have no ordinals: a number alone is an unknown function
